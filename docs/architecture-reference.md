@@ -111,7 +111,7 @@ server/
 │   ├── hardware_profile.py / mirror_manager.py / proxy_config.py
 │   ├── conversation_manager.py / entity_recognition.py / context_understanding.py
 │   ├── error_handling.py / file_parser.py / tesseract.py / user_experience.py
-│   ├── inference/                # 推理引擎实现（hf/llama_cpp/ollama/vllm 等）
+│   ├── inference/                # 推理引擎实现（hf/llama_cpp/ollama，与引擎工厂注册一致）
 │   └── interfaces/               # 抽象接口（vector_store / inference_engine / embedder / cache）
 ├── training_engine/              # 训练引擎（pipeline/callbacks/checkpoint/loader/strategies）
 │   ├── pipeline.py / training_thread.py / callbacks.py
