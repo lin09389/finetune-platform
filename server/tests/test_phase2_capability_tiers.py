@@ -48,6 +48,35 @@ def test_capability_registry_tiers_are_complete():
     assert all(c.tier in {"ga", "beta", "experimental"} for c in list_capabilities())
 
 
+def test_frontend_capability_contract_export_in_sync():
+    """跨端契约：导出的 capability-contract.json 必须与注册表一致。
+
+    前端测试（client/src/test/capabilityTiers.test.ts）以该导出清单为基准校验
+    ROUTE_CAPABILITY；注册表变更后需重新导出，否则此测试阻断漂移。
+    """
+    import json
+    from pathlib import Path
+
+    from apps.capability_registry import capability_ids_by_tier
+
+    contract_path = (
+        Path(__file__).resolve().parents[2]
+        / "client"
+        / "src"
+        / "capability"
+        / "capability-contract.json"
+    )
+    assert contract_path.exists(), (
+        f"missing exported contract {contract_path}; "
+        "run: python scripts/export_capability_contract.py"
+    )
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    assert contract["capability_tiers"] == capability_ids_by_tier(), (
+        "capability-contract.json drifted from apps.capability_registry; "
+        "re-run: python scripts/export_capability_contract.py"
+    )
+
+
 def test_info_payload_matches_registry_and_flags_disabled(monkeypatch):
     from apps.capability_registry import (
         build_info_capability_payload,
