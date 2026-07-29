@@ -259,9 +259,9 @@ uv run --extra all python -m uvicorn server.main:app --host 127.0.0.1 --port 801
 - `test_openai_compatible_api.py`（导入 `aiohttp`，属 inference extra）
 - `test_inference_service_boundary.py` 的 native 服务用例与 `test_phase0_capability_fact_source.py` 的 backend-aware 工具事实用例（运行时需 torch；确切 nodeid 见 `ci.yml` 的 `--deselect` 参数）
 
-**CI lint 门控口径（阻断 vs advisory）**：lint job 的**阻断**门控为：encoding 检查、focused ruff 5 规则门控（`--select W291,W293,I001,UP015,UP012`，作用于整个 `server/`）、以及 `server/security/` 的独立 ruff + mypy 全量门控（含 mypy follow-imports 连带的 `server/core/*`、`server/memory/*` 模块，必须保持零错误）。全量 ruff、black、全量 mypy（`server/` 整体）仍是 **advisory**（`continue-on-error: true`，历史 backlog 未清零前不阻断）。门控清单以 `ci.yml` lint job 为单一事实源，修改时须与本节同步。
+**CI lint 门控口径（阻断 vs advisory）**：阻断与 advisory 门控的步骤清单、命令参数与清偿节奏注释，均以 `.github/workflows/ci.yml` lint job 为单一事实源，本文档不复述参数。当前已收口为阻断的子树：`server/security/`、`server/core/`（core 的 mypy 用 `--follow-imports=silent` 限定在 core 自身文件）；其余全量 ruff / black / 全量 mypy 仍为 advisory。
 
-**Advisory 清偿节奏（下一个待收口子树）**：advisory 门控按子树逐个清零后升级为阻断，**下一个待收口子树是 `server/core/`**——security 门控的 mypy follow-imports 已连带覆盖其被 security 引用的模块（config、db_manager、logging、storage、training_state、utils 等，当前零错误），但 standalone 检查仍有余量（ruff 约 17 处、多为可自动修复的 UP038/SIM105；mypy 除 core 自身错误外还会 follow-imports 连带 `server/agent_session/*`）。**升级为阻断的条件**：`uv run --extra dev --extra agent python -m ruff check server/core/` 与 `uv run --extra dev --extra agent python -m mypy server/core/`（含 follow-imports 连带模块）两条命令本地实跑零错误后，在 `ci.yml` lint job 增加对应阻断步骤并同步本节。
+**Advisory 清偿节奏**：advisory 门控按子树逐个清零后升级为阻断：某子树的 standalone ruff + mypy 本地实跑零错误后，在 `ci.yml` lint job 按 `server/security` / `server/core` 现有阻断步骤的模式新增对应步骤，无需回写本节。
 
 主要测试覆盖（按主题，非穷举）：设备/模型/数据集、安全阶段 0（`test_phase0_security.py`、`test_global_auth_middleware.py`）、韧性阶段 1（`test_phase1_resilience.py`）、能力分层阶段 2（`test_phase2_capability_tiers.py`）、依赖 profile/边界、训练控制面与 worker、推理、Agent Session（`test_agent_session_*`、`test_agent_execution_plan*`、`test_agent_trajectory.py` 等）、云端模型、评估/发布、Gateway/Heartbeat/MCP/CUA、上下文/记忆/工作区、存储/架构守卫、Phase 9 桌面与能力评测（`electron/test/*.test.js`、`test_agent_eval_*.py`）。
 

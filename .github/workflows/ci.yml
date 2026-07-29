@@ -54,14 +54,24 @@ jobs:
       - name: MyPy (server/security blocking gate)
         run: uv run --extra dev --extra agent python -m mypy server/security/
 
+      # Blocking: server/core/ is fully ruff-clean and must stay that way.
+      - name: Ruff (server/core blocking gate)
+        run: uv run --extra dev --extra agent python -m ruff check server/core/ --output-format=github
+
+      # Blocking: server/core/ itself is mypy-clean. --follow-imports=silent
+      # scopes errors to server/core files only; sibling subtrees imported by
+      # core (e.g. agent_session, services) stay on the advisory track until
+      # they are promoted in their own right.
+      - name: MyPy (server/core blocking gate)
+        run: uv run --extra dev --extra agent python -m mypy server/core/ --follow-imports=silent
+
       # Advisory (non-blocking): the full ruff surface still reports
-      # pre-existing violations (I001/W293/UP*, 200+) beyond the focused
-      # blocking gate above. Kept advisory until the backlog is remediated.
-      # Remediation cadence (single source of truth mirrored in AGENTS.md
-      # 「CI lint 门控口径」): next subtree to promote to blocking is
-      # server/core/ (already partially covered via the security gate's
-      # mypy follow-imports); promote once its standalone ruff + mypy runs
-      # are zero-error locally.
+      # pre-existing violations beyond the blocking gates above. Kept advisory
+      # until the backlog is remediated. Remediation cadence (single source of
+      # truth; AGENTS.md 「CI lint 门控口径」 links here): promote one subtree at a
+      # time — once its standalone ruff + mypy runs are zero-error locally, add
+      # blocking steps following the server/security and server/core pattern
+      # above.
       - name: Ruff (full lint) [advisory / non-blocking]
         run: uv run ruff check server --output-format=github
         continue-on-error: true
