@@ -12,7 +12,6 @@ from typing import Any
 class InferenceBackend(str, Enum):
     HUGGINGFACE = "huggingface"
     OLLAMA = "ollama"
-    VLLM = "vllm"
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
     CUSTOM = "custom"
@@ -80,7 +79,6 @@ class InferenceEngineInterface(ABC):
     定义文本生成和对话的标准接口，支持多种后端：
     - HuggingFace Transformers
     - Ollama
-    - vLLM
     - OpenAI API
     - Anthropic API
     """

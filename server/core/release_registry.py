@@ -15,6 +15,9 @@ from core.storage import APP_DB_PATH
 
 ReleaseKind = Literal["evaluation", "deployment"]
 
+# `ReleaseRegistry.list` 方法名遮蔽了内置 `list`，类体内的注解需用此别名
+ReleaseRows = list[dict[str, Any]]
+
 _RELEASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS release_runs (
     run_id TEXT PRIMARY KEY,
@@ -192,7 +195,7 @@ class ReleaseRegistry:
         self,
         target_payload: dict[str, Any],
         alias: str,
-    ) -> list[dict[str, Any]]:
+    ) -> ReleaseRows:
         """Activate one deployment and deactivate every active peer for its alias atomically."""
         now = _iso(_now())
         package_id = str(target_payload["package_id"])

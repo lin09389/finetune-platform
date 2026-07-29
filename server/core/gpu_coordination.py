@@ -111,13 +111,17 @@ class GpuCoordinator:
 
         now = time.time()
         state = self._read()
-        if not self._expired(state, now) and state.holder and state.holder != holder:
-            if not force:
-                raise GpuCoordinationError(
-                    f"GPU leased by {state.holder!r} (owner={state.owner!r}); "
-                    f"cannot claim for {holder!r}",
-                    code="gpu_lease_conflict",
-                )
+        if (
+            not self._expired(state, now)
+            and state.holder
+            and state.holder != holder
+            and not force
+        ):
+            raise GpuCoordinationError(
+                f"GPU leased by {state.holder!r} (owner={state.owner!r}); "
+                f"cannot claim for {holder!r}",
+                code="gpu_lease_conflict",
+            )
         if (
             not self._expired(state, now)
             and state.holder == holder

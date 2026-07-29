@@ -110,7 +110,18 @@ class InProcessTrainingGateway(TrainingGateway):
             if current_record is not None and getattr(current_record, "id", None) != task_id:
                 # Requested task is not the active one — return idle progress.
                 from training_engine.schemas import TrainingProgressResponse as _PR
-                idle = _PR(status="idle", message="Task not active")
+                idle = _PR(
+                    epoch=0,
+                    step=0,
+                    total_steps=0,
+                    loss=0.0,
+                    lr=0.0,
+                    vram_used=0.0,
+                    elapsed_time=0.0,
+                    eta=0.0,
+                    status="idle",
+                    message="Task not active",
+                )
                 return idle.model_dump()
 
         progress = state.get_progress()
@@ -154,7 +165,7 @@ class InProcessTrainingGateway(TrainingGateway):
         return resolve_training_output_dir(task_id)
 
     def is_training_in_progress(self) -> bool:
-        return self.context.state.is_training()
+        return bool(self.context.state.is_training())
 
     def start(
         self,
@@ -183,12 +194,12 @@ class InProcessTrainingGateway(TrainingGateway):
         )
 
     def get_history(self) -> list[Any]:
-        return self.context.state.get_history()
+        return list(self.context.state.get_history())
 
     def get_status(self) -> dict[str, Any]:
         from services.training.policy import history_authority
 
-        status = self.context.get_status()
+        status: dict[str, Any] = self.context.get_status()
         if isinstance(status, dict):
             status["history_authority"] = history_authority()
             progress = (status.get("training") or {}).get("progress")
@@ -228,7 +239,7 @@ class WorkerTrainingGateway(TrainingGateway):
         payload = dict(event.payload) if event else {}
         raw_status = payload.get("status") or (job.status if job else "idle")
         status = map_progress_status(str(raw_status), job_status=job.status if job else None)
-        defaults = {
+        defaults: dict[str, Any] = {
             "epoch": 0,
             "step": 0,
             "total_steps": 0,
@@ -317,7 +328,7 @@ class WorkerTrainingGateway(TrainingGateway):
     def get_status(self) -> dict[str, Any]:
         from services.training.policy import history_authority
 
-        status = self.repo.queue_status()
+        status: dict[str, Any] = self.repo.queue_status()
         job = self.repo.active_job()
         status["is_training"] = job is not None
         raw = job.status if job else "idle"

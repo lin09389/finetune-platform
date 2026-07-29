@@ -274,7 +274,8 @@ class OllamaEngine(BaseInferenceEngine):
             )
 
             if response.status_code == 200:
-                return response.json()
+                info: dict[str, Any] = response.json()
+                return info
         except Exception:
             pass
 
@@ -306,4 +307,4 @@ class OllamaEngine(BaseInferenceEngine):
                     raise RuntimeError(f"Ollama 嵌入请求失败: {response.status}")
 
                 data = await response.json()
-                return data.get("embedding", [])
+                return list(data.get("embedding", []))

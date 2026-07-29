@@ -199,7 +199,7 @@ class DynamicBatcher:
 
     async def _collect_batch(self) -> list[BatchRequest]:
         """收集一批请求"""
-        batch = []
+        batch: list[BatchRequest] = []
         deadline = time.time() + self.max_wait_time
 
         while len(batch) < self.max_batch_size:

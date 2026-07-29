@@ -229,7 +229,7 @@ class ProxyManager:
                 proxies={"http": proxy_url, "https": proxy_url},
                 timeout=10
             )
-            return response.status_code == 200
+            return bool(response.status_code == 200)
         except Exception as e:
             logger.warning(f"代理测试失败: {proxy_url} - {e}")
             return False

@@ -350,9 +350,9 @@ def create_sse_event(data: dict[str, Any], event_type: str = "message") -> str:
 
 async def stream_generator(
     llm_generator: AsyncGenerator[str, None],
-    on_chunk: Callable[[str], Any] = None,
-    on_complete: Callable[[], Any] = None,
-    on_error: Callable[[Exception], Any] = None
+    on_chunk: Callable[[str], Any] | None = None,
+    on_complete: Callable[[], Any] | None = None,
+    on_error: Callable[[Exception], Any] | None = None
 ) -> AsyncGenerator[str, None]:
     """
     流式生成器包装器
@@ -398,9 +398,9 @@ async def optimized_stream_generator(
     buffer_size: int | None = None,
     flush_interval_ms: int | None = None,
     enable_backpressure: bool | None = None,
-    on_chunk: Callable[[str], Any] = None,
-    on_complete: Callable[[], Any] = None,
-    on_error: Callable[[Exception], Any] = None
+    on_chunk: Callable[[str], Any] | None = None,
+    on_complete: Callable[[], Any] | None = None,
+    on_error: Callable[[Exception], Any] | None = None
 ) -> AsyncGenerator[str, None]:
     """
     优化的流式生成器，支持批量推送和延迟监控
@@ -456,10 +456,10 @@ class StreamStats:
     """流式统计信息"""
 
     def __init__(self):
-        self.total_tokens = 0
-        self.start_time = 0
-        self.end_time = 0
-        self.chunks = []
+        self.total_tokens: int = 0
+        self.start_time: float = 0
+        self.end_time: float = 0
+        self.chunks: list[str] = []
 
     def add_chunk(self, chunk: str):
         """添加 chunk 统计"""

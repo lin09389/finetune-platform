@@ -27,7 +27,7 @@ class EngineConfig:
     load_in_8bit: bool = False
     load_in_4bit: bool = False
     timeout: int = 300
-    extra: dict[str, Any] = None
+    extra: dict[str, Any] | None = None
 
     def __post_init__(self):
         if self.extra is None:
@@ -130,7 +130,7 @@ class InferenceEngineFactory:
         Returns:
             引擎实例
         """
-        kwargs = {}
+        kwargs: dict[str, Any] = {}
 
         if config.backend == InferenceBackend.HUGGINGFACE:
             kwargs.update({
@@ -148,7 +148,7 @@ class InferenceEngineFactory:
                 "default_model": config.model_id,
             })
 
-        kwargs.update(config.extra)
+        kwargs.update(config.extra or {})
 
         return cls.create(config.backend.value, **kwargs)
 

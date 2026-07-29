@@ -264,7 +264,7 @@ class LocalInferenceGateway(InferenceGateway):
                     response = await backend_instance.chat(msgs, config)
                     return response.text if hasattr(response, "text") else str(response)
 
-            return await asyncio.gather(*(_single(msgs) for msgs in messages_list))
+            return list(await asyncio.gather(*(_single(msgs) for msgs in messages_list)))
         finally:
             if leased_model is not None and hasattr(scheduler, "release_model"):
                 await scheduler.release_model(model)

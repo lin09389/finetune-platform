@@ -11,7 +11,7 @@ import threading
 import uuid
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
@@ -87,7 +87,7 @@ class TrainingEventHubV2:
             sequence = self._sequence
             event = TrainingEventV2(
                 event_id=f"tev2-{sequence}-{uuid.uuid4().hex[:8]}",
-                ts=datetime.now(timezone.utc).isoformat(),
+                ts=datetime.now(UTC).isoformat(),
                 task_id=task_id,
                 phase=phase,
                 kind=kind,

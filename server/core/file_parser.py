@@ -96,7 +96,8 @@ class FileParser:
         if self._metadata_file.exists():
             try:
                 with open(self._metadata_file, encoding='utf-8') as f:
-                    return json.load(f)
+                    metadata: dict[str, dict[str, Any]] = json.load(f)
+                    return metadata
             except Exception as e:
                 logger.warning(f"加载文件元数据失败: {e}")
         return {}
@@ -238,8 +239,8 @@ class FileParser:
 
                 reader = PdfReader(file_path)
                 text_parts = []
-                for i, page in enumerate(reader.pages):
-                    page_text = page.extract_text()
+                for i, pdf_page in enumerate(reader.pages):
+                    page_text = pdf_page.extract_text()
                     if page_text:
                         text_parts.append(f"[第 {i+1} 页]\n{page_text}")
 
@@ -349,21 +350,21 @@ class FileParser:
         with open(file_path, encoding='utf-8') as f:
             data = json.load(f)
 
-        def json_to_text(obj, indent=0):
+        def json_to_text(obj: Any, indent: int = 0) -> str:
             """将 JSON 转换为文本"""
             parts = []
             prefix = "  " * indent
 
             if isinstance(obj, dict):
                 for key, value in obj.items():
-                    if isinstance(value, (dict, list)):
+                    if isinstance(value, dict | list):
                         parts.append(f"{prefix}{key}:")
                         parts.append(json_to_text(value, indent + 1))
                     else:
                         parts.append(f"{prefix}{key}: {value}")
             elif isinstance(obj, list):
                 for i, item in enumerate(obj):
-                    if isinstance(item, (dict, list)):
+                    if isinstance(item, dict | list):
                         parts.append(f"{prefix}[{i}]:")
                         parts.append(json_to_text(item, indent + 1))
                     else:
@@ -545,12 +546,12 @@ class FileVectorService:
         embedder = self._get_embedder()
         vector_store = self._get_vector_store()
 
-        return vector_store.search_by_text(
+        return list(vector_store.search_by_text(
             collection_name=collection_name,
             query_text=query,
             embedder=embedder,
             top_k=top_k
-        )
+        ))
 
     async def search_all_files(
         self,

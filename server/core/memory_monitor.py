@@ -47,17 +47,17 @@ class MemoryMonitor:
         self.check_interval = check_interval
         self.auto_cleanup = auto_cleanup
 
-        self._callbacks: list[Callable[[MemoryStatus], None]] = []
+        self._callbacks: list[Callable[[MemoryStatus], Any]] = []
         self._running = False
         self._task: asyncio.Task | None = None
         self._last_status: MemoryStatus | None = None
         self._history: list[MemoryStatus] = []
         self._max_history = 100
 
-    def register_callback(self, callback: Callable[[MemoryStatus], None]):
+    def register_callback(self, callback: Callable[[MemoryStatus], Any]):
         self._callbacks.append(callback)
 
-    def unregister_callback(self, callback: Callable[[MemoryStatus], None]):
+    def unregister_callback(self, callback: Callable[[MemoryStatus], Any]):
         if callback in self._callbacks:
             self._callbacks.remove(callback)
 

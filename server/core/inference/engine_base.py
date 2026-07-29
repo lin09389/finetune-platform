@@ -16,7 +16,6 @@ logger = logging.getLogger(__name__)
 class InferenceBackend(str, Enum):
     HUGGINGFACE = "huggingface"
     OLLAMA = "ollama"
-    VLLM = "vllm"
     LLAMACPP = "llama-cpp"
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
@@ -235,8 +234,8 @@ class TimeMeasurer:
     """时间测量工具"""
 
     def __init__(self):
-        self.start_time = None
-        self.end_time = None
+        self.start_time: float | None = None
+        self.end_time: float | None = None
 
     def __enter__(self):
         self.start_time = time.time()

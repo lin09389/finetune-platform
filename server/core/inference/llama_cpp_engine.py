@@ -6,6 +6,7 @@ llama.cpp 推理引擎
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from .engine_base import (
     BaseInferenceEngine,
@@ -74,11 +75,11 @@ class LlamaCppEngine(BaseInferenceEngine):
         try:
             # 如果已有模型，先卸载
             if self._llm:
-                self.unload_model(self.default_model)
+                self.unload_model(self.default_model or "")
 
             logger.info(f"正在加载 GGUF 模型: {model_id}, GPU layers: {self.n_gpu_layers}")
 
-            load_kwargs = {
+            load_kwargs: dict[str, Any] = {
                 "model_path": model_id,
                 "n_gpu_layers": self.n_gpu_layers,
                 "n_ctx": self.n_ctx,
@@ -129,9 +130,7 @@ class LlamaCppEngine(BaseInferenceEngine):
         return True
 
     def _ensure_model(self, model_id: str):
-        if not self._llm:
-            self.load_model(model_id)
-        elif self.default_model != model_id:
+        if not self._llm or self.default_model != model_id:
             self.load_model(model_id)
 
         if not self._llm:

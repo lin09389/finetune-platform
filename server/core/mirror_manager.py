@@ -228,7 +228,7 @@ class MirrorManager:
             )
 
             logger.info(f"ModelScope 下载完成: {model_id} -> {path}")
-            return path
+            return str(path)
 
         except ImportError:
             raise RuntimeError("ModelScope SDK 未安装，请运行: pip install modelscope")

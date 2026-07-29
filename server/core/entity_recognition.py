@@ -14,7 +14,7 @@ class Entity:
     start: int
     end: int
     confidence: float = 1.0
-    metadata: dict[str, Any] = None
+    metadata: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -141,7 +141,7 @@ class EntityRecognizer:
 
     def recognize(self, text: str) -> list[Entity]:
         entities = []
-        seen_ranges = set()
+        seen_ranges: set[tuple[int, int]] = set()
 
         for label, patterns in self.compiled_patterns.items():
             for pattern in patterns:
@@ -197,7 +197,7 @@ class EntityRecognizer:
         return "".join(result)
 
     def get_entity_stats(self, entities: list[Entity]) -> dict[str, int]:
-        stats = {}
+        stats: dict[str, int] = {}
         for entity in entities:
             label = self.ENTITY_LABELS_ZH.get(entity.label, entity.label)
             stats[label] = stats.get(label, 0) + 1
@@ -210,6 +210,8 @@ class EntityRecognizer:
     ) -> list[Entity]:
         for entity in entities:
             if entity.text in memory_entities:
+                if entity.metadata is None:
+                    entity.metadata = {}
                 entity.metadata["memory_linked"] = True
                 entity.metadata["memory_data"] = memory_entities[entity.text]
         return entities
@@ -226,7 +228,7 @@ class EntityHighlighter:
         text: str,
         highlight: bool = True,
         link_memory: bool = False,
-        memory_entities: dict[str, Any] = None,
+        memory_entities: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         entities = self.recognizer.recognize(text)
 

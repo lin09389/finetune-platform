@@ -292,6 +292,12 @@ class StateManager:
     _instance = None
     _lock = threading.Lock()
 
+    model_cache: ModelCache
+    session_manager: SessionManager
+    _memory_states: dict[str, MemoryState]
+    _memory_lock: threading.RLock
+    _initialized: bool
+
     def __new__(cls):
         if cls._instance is None:
             with cls._lock:

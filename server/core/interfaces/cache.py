@@ -18,7 +18,7 @@ class CacheEntry(Generic[T]):
     last_accessed: datetime
     access_count: int = 0
     size_bytes: int = 0
-    metadata: dict[str, Any] = None
+    metadata: dict[str, Any] | None = None
 
 
 class CacheInterface(ABC, Generic[T]):

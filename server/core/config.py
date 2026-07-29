@@ -96,7 +96,7 @@ class Settings(BaseSettings):
     ollama_num_thread: int | None = Field(default=None, description="Ollama 使用的 CPU 线程数 (默认自动)")
     ollama_num_gpu: int | None = Field(default=None, description="Ollama 强制使用 GPU 的层数 (默认自动)")
 
-    inference_engine: Literal["huggingface", "vllm", "llamacpp", "ollama"] = Field(
+    inference_engine: Literal["huggingface", "llamacpp", "ollama"] = Field(
         default="huggingface",
         description="推理引擎类型"
     )
@@ -112,15 +112,6 @@ class Settings(BaseSettings):
         description="KV Cache 数据类型"
     )
     enable_prefix_caching: bool = Field(default=True, description="启用前缀缓存优化")
-
-    vllm_gpu_memory_utilization: float = Field(
-        default=0.9,
-        ge=0.1,
-        le=1.0,
-        description="vLLM GPU 显存利用率"
-    )
-    vllm_max_model_len: int = Field(default=4096, ge=256, description="vLLM 最大序列长度")
-    vllm_tensor_parallel_size: int = Field(default=1, ge=1, le=8, description="vLLM 张量并行大小")
 
     stream_buffer_size: int = Field(default=10, ge=1, le=100, description="流式输出缓冲区大小")
     stream_flush_interval_ms: int = Field(default=8, ge=1, le=1000, description="流式输出刷新间隔 (毫秒)")

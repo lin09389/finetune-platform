@@ -20,9 +20,10 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable, List, TypeVar
+from typing import Any, TypeVar
 
 import anyio
 
@@ -89,7 +90,7 @@ class DatabaseConnectionPool:
                 resolved = str(candidate.resolve())
         self._db_path = str(resolved)
         self._max_connections = max_connections
-        self._connections: List[sqlite3.Connection] = []
+        self._connections: list[sqlite3.Connection] = []
         self._active_connections: set[int] = set()  # 追踪借出连接的 id
         self._connections_lock = threading.Lock()
         self._closed = False  # 池是否已关闭
@@ -214,10 +215,8 @@ class DatabaseConnectionPool:
             except Exception as commit_err:
                 poisoned = True
                 logger.error(f"COMMIT 失败，连接已污染：{commit_err}")
-                try:
+                with suppress(Exception):
                     conn.rollback()
-                except Exception:
-                    pass
                 raise commit_err
         finally:
             if poisoned:
@@ -269,10 +268,8 @@ class DatabaseConnectionPool:
             conn.execute("COMMIT")
         except Exception as e:
             logger.error(f"执行 SQL 脚本失败：{e}")
-            try:
+            with suppress(Exception):
                 conn.execute("ROLLBACK")
-            except Exception:
-                pass
             self._destroy_connection(conn)
             raise
         else:
@@ -344,7 +341,7 @@ class DatabaseConnectionPool:
 
 def _serialize_value(value: Any) -> Any:
     """将 dict/list 类型的值自动序列化为 JSON 字符串，防止 SQLite InterfaceError。"""
-    if isinstance(value, (dict, list)):
+    if isinstance(value, dict | list):
         import json
         return json.dumps(value, ensure_ascii=False)
     return value

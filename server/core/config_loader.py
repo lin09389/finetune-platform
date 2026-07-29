@@ -5,6 +5,7 @@
 import json
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,7 @@ class ConfigLoader:
         self.config_dir = Path(config_dir) if config_dir else Path("config")
         self._sources: dict[str, ConfigSource] = {}
         self._config: dict[str, Any] = {}
-        self._watchers: list[callable] = []
+        self._watchers: list[Callable[[str, Any], Any]] = []
 
         self._register_default_sources()
 
@@ -56,7 +57,7 @@ class ConfigLoader:
 
     def _load_from_env(self) -> dict[str, Any]:
         """从环境变量加载配置"""
-        config = {}
+        config: dict[str, Any] = {}
 
         env_mappings = {
             "HOST": "server.host",
@@ -172,7 +173,7 @@ class ConfigLoader:
 
     def _parse_custom_format(self, content: str) -> dict[str, Any]:
         """解析自定义格式配置"""
-        config = {}
+        config: dict[str, Any] = {}
 
         for line in content.splitlines():
             line = line.strip()
@@ -205,7 +206,7 @@ class ConfigLoader:
 
         self._notify_watchers(key, value)
 
-    def watch(self, callback: callable):
+    def watch(self, callback: Callable[[str, Any], Any]):
         """注册配置变更监听器"""
         self._watchers.append(callback)
 
@@ -234,10 +235,10 @@ class ConfigLoader:
                     if not isinstance(value, expected_type):
                         errors.append(f"配置类型错误: {key}, 期望 {expected_type.__name__}")
 
-                if "min" in rules and isinstance(value, (int, float)) and value < rules["min"]:
+                if "min" in rules and isinstance(value, int | float) and value < rules["min"]:
                         errors.append(f"配置值过小: {key}, 最小值 {rules['min']}")
 
-                if "max" in rules and isinstance(value, (int, float)) and value > rules["max"]:
+                if "max" in rules and isinstance(value, int | float) and value > rules["max"]:
                         errors.append(f"配置值过大: {key}, 最大值 {rules['max']}")
 
                 if "options" in rules and value not in rules["options"]:
@@ -249,7 +250,7 @@ class ConfigLoader:
 _config_loader: ConfigLoader | None = None
 
 
-def get_config_loader(config_dir: str = None) -> ConfigLoader:
+def get_config_loader(config_dir: str | None = None) -> ConfigLoader:
     """获取配置加载器实例"""
     global _config_loader
     if _config_loader is None:

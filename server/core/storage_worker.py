@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 
 from core.storage import (
@@ -50,10 +51,8 @@ class StorageOutboxWorker:
         self._stop_event.set()
         if not self._task:
             return
-        try:
+        with contextlib.suppress(asyncio.CancelledError):
             await self._task
-        except asyncio.CancelledError:
-            pass
         logger.info("Storage outbox worker stopped")
 
     async def process_once(self) -> dict:

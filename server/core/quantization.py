@@ -84,7 +84,9 @@ class QuantizedModelInfo:
         self.model_type = model_type
 
         if original_size and quantized_size:
-            self.compression_ratio = (original_size - quantized_size) / original_size
+            self.compression_ratio: float | None = (
+                original_size - quantized_size
+            ) / original_size
         else:
             self.compression_ratio = None
 
@@ -193,10 +195,10 @@ class QuantizationDetector:
                         config = json.load(f)
 
                     if "model_type" in config:
-                        return config["model_type"]
+                        return str(config["model_type"])
 
                     if "architectures" in config:
-                        return config["architectures"][0].lower()
+                        return str(config["architectures"][0]).lower()
                 except Exception:
                     pass
 
@@ -268,8 +270,7 @@ class QuantizationLoader:
 
         model_info = QuantizationDetector.get_model_info(model_path)
 
-        base_vram = 4 * 1024 * 1024 * 1024
-
+        base_vram: float = 4 * 1024 * 1024 * 1024
         if model_info.quantized_size:
             if model_info.quant_type == QuantizationType.GPTQ:
                 base_vram = model_info.quantized_size * 1.2

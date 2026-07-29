@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -105,13 +106,13 @@ class KVCache:
 
     def _estimate_size(self, value: Any) -> int:
         """估算值的大小"""
-        if isinstance(value, (str, bytes)):
+        if isinstance(value, str | bytes):
             return len(value)
-        elif isinstance(value, (list, tuple)):
+        elif isinstance(value, list | tuple):
             return sum(self._estimate_size(v) for v in value)
         elif isinstance(value, dict):
             return sum(self._estimate_size(k) + self._estimate_size(v) for k, v in value.items())
-        elif isinstance(value, (int, float)):
+        elif isinstance(value, int | float):
             return 8
         else:
             try:
@@ -242,7 +243,7 @@ class KVCache:
     def get_or_set(
         self,
         key: str,
-        factory: callable,
+        factory: Callable[[], Any],
         ttl: float | None = None,
     ) -> Any:
         """获取或设置缓存值"""

@@ -442,7 +442,7 @@ class ConversationSummarizer:
         """抽取式摘要"""
         key_points = []
         entities = set()
-        topics = set()
+        topics: set[str] = set()
 
         for message in messages:
             importance = self._calculate_importance(message)

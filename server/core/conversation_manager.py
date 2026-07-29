@@ -745,7 +745,7 @@ class ConversationManager:
         Returns:
             匹配的消息列表
         """
-        results = []
+        results: list[dict[str, Any]] = []
         query_lower = query.lower()
 
         for _msg_id, msg in self._messages.items():
@@ -764,15 +764,14 @@ class ConversationManager:
             if branch_ids and msg.branch_id not in branch_ids:
                 continue
 
-            if session_ids:
-                branch = self._branches.get(msg.branch_id) if msg.branch_id else None
-                if not branch or branch.session_id not in session_ids:
-                    continue
+            msg_branch = self._branches.get(msg.branch_id) if msg.branch_id else None
+            if session_ids and (not msg_branch or msg_branch.session_id not in session_ids):
+                continue
 
             results.append({
                 "message": msg.to_dict(),
                 "branch_id": msg.branch_id,
-                "session_id": self._branches.get(msg.branch_id).session_id if msg.branch_id else None,
+                "session_id": msg_branch.session_id if msg_branch else None,
                 "highlight": self._highlight_text(msg.content, query)
             })
 
@@ -1061,7 +1060,7 @@ class ConversationManager:
         branch_ids = self._session_branches.get(session_id, [])
         branches = [self._branches[bid] for bid in branch_ids if bid in self._branches]
 
-        tree = {
+        tree: dict[str, Any] = {
             "session_id": session_id,
             "branches": [],
             "root_branches": []
@@ -1070,7 +1069,7 @@ class ConversationManager:
         branch_map = {b.id: b for b in branches}
 
         for branch in branches:
-            branch_data = {
+            branch_data: dict[str, Any] = {
                 "id": branch.id,
                 "name": branch.name,
                 "parent_id": branch.parent_branch_id,

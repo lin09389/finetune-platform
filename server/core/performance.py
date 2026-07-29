@@ -151,7 +151,7 @@ class PerformanceMonitor:
             history = [m for m in history if m.model_id == model_id]
 
         if not history:
-            payload = {
+            payload: dict[str, Any] = {
                 "total_requests": total_requests,
                 "error_count": error_count,
                 "cancel_count": cancel_count,

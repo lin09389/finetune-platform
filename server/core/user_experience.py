@@ -153,7 +153,7 @@ class EnvironmentDetector:
 
         import sys
         info.python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-        info.cpu_count = os.cpu_count()
+        info.cpu_count = os.cpu_count() or 0
 
         try:
             import psutil
@@ -217,7 +217,7 @@ class EnvironmentDetector:
         """获取已安装的库"""
         libraries = [
             "torch", "transformers", "peft", "accelerate",
-            "bitsandbytes", "vllm", "auto_gptq", "autoawq",
+            "bitsandbytes", "auto_gptq", "autoawq",
             "sentence_transformers", "chromadb", "langchain",
         ]
 
@@ -343,18 +343,6 @@ class ConfigAdvisor:
 
         installed = EnvironmentDetector.get_installed_libraries()
 
-        if not installed.get("vllm", False) and self.system_info.gpu_available:
-            suggestions.append(ConfigSuggestion(
-                category="library",
-                name="安装 vLLM",
-                description="vLLM 可显著提升推理性能",
-                current_value="未安装",
-                suggested_value="pip install vllm",
-                reason="GPU 可用，vLLM 可提升 2-3x 性能",
-                impact="high",
-                auto_applicable=False,
-            ))
-
         if not installed.get("accelerate", False):
             suggestions.append(ConfigSuggestion(
                 category="library",
@@ -383,7 +371,7 @@ class QuickSetup:
 
     def auto_configure(self) -> dict[str, Any]:
         """自动配置"""
-        config = {}
+        config: dict[str, Any] = {}
 
         if self.system_info.gpu_available:
             config["device"] = "cuda"
