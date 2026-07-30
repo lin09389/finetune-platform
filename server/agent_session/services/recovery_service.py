@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 class RecoveryService:
     def __init__(self, service: AgentSessionService) -> None:
         self.service = service
+        self._typed_work_unit_recovery_scheduled: set[str] = set()
 
     async def recover_execution_node(
         self,
@@ -146,7 +147,22 @@ class RecoveryService:
                 continue
             status = str(session.get("status") or "")
             try:
-                if status in WAITING_SESSION_STATUSES:
+                orchestration = metadata.get("work_unit_orchestration")
+                typed_work_units_active = (
+                    metadata.get("phase_boundary_driver") == "typed_work_unit.v1"
+                    and isinstance(orchestration, dict)
+                    and orchestration.get("status") == "active"
+                )
+                if typed_work_units_active:
+                    if session_id not in self._typed_work_unit_recovery_scheduled:
+                        self._typed_work_unit_recovery_scheduled.add(session_id)
+                        self.service.background_manager.schedule_work_unit_reconcile(
+                            session_id,
+                            recover_running=status
+                            in EXECUTOR_BOUND_SESSION_STATUSES,
+                        )
+                    preserved += 1
+                elif status in WAITING_SESSION_STATUSES:
                     self._preserve_waiting_session_after_restart(session)
                     preserved += 1
                 elif status in EXECUTOR_BOUND_SESSION_STATUSES:

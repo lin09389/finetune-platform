@@ -387,11 +387,53 @@ class WorkUnitOrchestrator:
         self.notify_event = notify_event
         self.parent_runner = parent_runner
 
-    async def reconcile(self, parent_session_id: str) -> OrchestrationReconcileResult:
+    async def reconcile(
+        self,
+        parent_session_id: str,
+        *,
+        recover_running: bool = False,
+    ) -> OrchestrationReconcileResult:
         records = self.repository.list_work_unit_records(parent_session_id)
         work_units = tuple(_work_unit_from_record(record) for record in records)
         by_id = _record_map(records)
         blocked: list[str] = []
+
+        if recover_running:
+            recovered_children = 0
+            recovered_parents = 0
+            for unit in work_units:
+                record = by_id[unit.work_unit_id]
+                if str(record.get("status") or "") != "running":
+                    continue
+                attempt = int(record.get("work_unit_attempt") or 0)
+                if attempt < 1:
+                    continue
+                if unit.owner == "parent_build":
+                    if self.parent_runner is None:
+                        continue
+                    await self._run_parent_action(
+                        parent_session_id,
+                        OrchestrationAction(
+                            kind="dispatch_parent",
+                            work_unit=unit,
+                            attempt=attempt,
+                            reason_code="process_restart",
+                        ),
+                    )
+                    recovered_parents += 1
+                else:
+                    await self.async_subagents.start_work_unit(
+                        unit,
+                        attempt=attempt,
+                    )
+                    recovered_children += 1
+            if recovered_children or recovered_parents:
+                return OrchestrationReconcileResult(
+                    dispatched_children=recovered_children,
+                    dispatched_parents=recovered_parents,
+                    pending_parent_actions=(),
+                    blocked_units=(),
+                )
 
         for unit in work_units:
             record = by_id[unit.work_unit_id]
@@ -583,6 +625,25 @@ class WorkUnitOrchestrator:
                 },
                 result=decision.result,
             )
+            self.notify_event(
+                parent_session_id,
+                {
+                    "id": _event_id(
+                        action.work_unit_id,
+                        action.attempt,
+                        decision.target_status,
+                    ),
+                    "event_type": f"work_unit_{decision.target_status}",
+                    "message": f"Parent WorkUnit {decision.target_status}.",
+                    "payload": {
+                        "work_unit_id": action.work_unit_id,
+                        "attempt": action.attempt,
+                        "phase": action.work_unit.phase,
+                        "reason_code": decision.reason_code,
+                        "plan_fingerprint": action.work_unit.plan_fingerprint,
+                    },
+                },
+            )
             return
         latest = self.repository.get_work_unit_record(action.work_unit_id)
         if (
@@ -590,21 +651,37 @@ class WorkUnitOrchestrator:
             and latest is not None
             and str(latest.get("status") or "") == "running"
         ):
+            event_id = _event_id(
+                action.work_unit_id,
+                action.attempt,
+                "completed",
+            )
             self.repository.transition_work_unit(
                 action.work_unit_id,
                 expected_attempt=action.attempt,
                 target_status="completed",
-                event_id=_event_id(
-                    action.work_unit_id,
-                    action.attempt,
-                    "completed",
-                ),
+                event_id=event_id,
                 event_type="work_unit_completed",
                 payload={
                     "phase": action.work_unit.phase,
                     "verdict": result.verdict,
                 },
                 result=result,
+            )
+            self.notify_event(
+                parent_session_id,
+                {
+                    "id": event_id,
+                    "event_type": "work_unit_completed",
+                    "message": "Parent WorkUnit completed.",
+                    "payload": {
+                        "work_unit_id": action.work_unit_id,
+                        "attempt": action.attempt,
+                        "phase": action.work_unit.phase,
+                        "verdict": result.verdict,
+                        "plan_fingerprint": action.work_unit.plan_fingerprint,
+                    },
+                },
             )
 
     def _pending_review_fallback(
@@ -671,6 +748,25 @@ class WorkUnitOrchestrator:
                 parent_session_id,
                 instruction,
                 scope=scope,
+            )
+            event_id = _event_id(
+                action.work_unit_id,
+                action.attempt,
+                "parent_fallback_completed",
+            )
+            self.notify_event(
+                parent_session_id,
+                {
+                    "id": event_id,
+                    "event_type": "work_unit_parent_fallback_completed",
+                    "message": "Parent Review fallback completed.",
+                    "payload": {
+                        "work_unit_id": action.work_unit_id,
+                        "attempt": action.attempt,
+                        "phase": "review",
+                        "plan_fingerprint": action.work_unit.plan_fingerprint,
+                    },
+                },
             )
         except Exception as exc:
             self.repository.add_work_unit_event_once(

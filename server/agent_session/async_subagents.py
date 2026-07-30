@@ -643,16 +643,17 @@ class AsyncSubagentService:
                         summary=f"Child returned an invalid WorkUnitResult: {str(exc)[:400]}",
                     )
                     return
+                event_id = self._work_unit_event_id(
+                    work_unit_id,
+                    attempt,
+                    "completed",
+                    child_session_id,
+                )
                 self.repository.transition_work_unit(
                     work_unit_id,
                     expected_attempt=attempt,
                     target_status="completed",
-                    event_id=self._work_unit_event_id(
-                        work_unit_id,
-                        attempt,
-                        "completed",
-                        child_session_id,
-                    ),
+                    event_id=event_id,
                     event_type="work_unit_completed",
                     payload={
                         "phase": work_unit.phase,
@@ -661,6 +662,17 @@ class AsyncSubagentService:
                     },
                     result=result,
                     expected_child_session_id=child_session_id,
+                )
+                self._publish_parent_work_unit_event(
+                    work_unit,
+                    event_id=event_id,
+                    event_type="work_unit_completed",
+                    attempt=attempt,
+                    payload={
+                        "phase": work_unit.phase,
+                        "verdict": result.verdict,
+                        "recovered": recovered,
+                    },
                 )
             except asyncio.CancelledError:
                 raise
@@ -819,19 +831,27 @@ class AsyncSubagentService:
         }
         try:
             if attempt < work_unit.budget.max_attempts:
+                event_id = self._work_unit_event_id(
+                    work_unit.work_unit_id,
+                    attempt,
+                    "retrying",
+                    child_session_id,
+                )
                 self.repository.transition_work_unit(
                     work_unit.work_unit_id,
                     expected_attempt=attempt,
                     target_status="retrying",
-                    event_id=self._work_unit_event_id(
-                        work_unit.work_unit_id,
-                        attempt,
-                        "retrying",
-                        child_session_id,
-                    ),
+                    event_id=event_id,
                     event_type="work_unit_retrying",
                     payload=payload,
                     expected_child_session_id=child_session_id,
+                )
+                self._publish_parent_work_unit_event(
+                    work_unit,
+                    event_id=event_id,
+                    event_type="work_unit_retrying",
+                    attempt=attempt,
+                    payload=payload,
                 )
                 return
             degraded_result = WorkUnitResult(
@@ -842,20 +862,28 @@ class AsyncSubagentService:
                 summary=summary,
                 diagnostic=payload,
             )
+            event_id = self._work_unit_event_id(
+                work_unit.work_unit_id,
+                attempt,
+                "degraded",
+                child_session_id,
+            )
             self.repository.transition_work_unit(
                 work_unit.work_unit_id,
                 expected_attempt=attempt,
                 target_status="degraded",
-                event_id=self._work_unit_event_id(
-                    work_unit.work_unit_id,
-                    attempt,
-                    "degraded",
-                    child_session_id,
-                ),
+                event_id=event_id,
                 event_type="work_unit_degraded",
                 payload=payload,
                 result=degraded_result,
                 expected_child_session_id=child_session_id,
+            )
+            self._publish_parent_work_unit_event(
+                work_unit,
+                event_id=event_id,
+                event_type="work_unit_degraded",
+                attempt=attempt,
+                payload=payload,
             )
         except WorkUnitStateConflict:
             self._record_stale_work_unit_result(
@@ -863,6 +891,32 @@ class AsyncSubagentService:
                 attempt=attempt,
                 child_session_id=child_session_id,
             )
+
+    def _publish_parent_work_unit_event(
+        self,
+        work_unit: WorkUnit,
+        *,
+        event_id: str,
+        event_type: str,
+        attempt: int,
+        payload: dict[str, Any],
+    ) -> None:
+        self.notify_event(
+            work_unit.parent_session_id,
+            {
+                "id": event_id,
+                "session_id": work_unit.parent_session_id,
+                "event_type": event_type,
+                "message": f"WorkUnit {work_unit.title}: {event_type}",
+                "payload": {
+                    "session_id": work_unit.parent_session_id,
+                    "work_unit_id": work_unit.work_unit_id,
+                    "attempt": attempt,
+                    "plan_fingerprint": work_unit.plan_fingerprint,
+                    **payload,
+                },
+            },
+        )
 
     def _record_stale_work_unit_result(
         self,

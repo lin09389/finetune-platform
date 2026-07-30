@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from tool_platform.builtins import platform_builtin_registry_singleton
+from tool_platform.models import CanonicalToolMeta
 from tool_platform.taxonomy import ToolKind
 
 from agent_session.agent_registry import AgentRegistry
 from agent_session.phase_controller import (
+    PHASE_ORDER,
     PhaseId,
     PhaseRoutingMode,
     PhaseState,
     controlled_phase_routing_requires_fail_closed,
 )
 from agent_session.tool_projection import compile_session_tool_projection
+from agent_session.work_unit import WorkUnitToolProjection
 
 PHASE_PROJECTION_SCHEMA_VERSION = "agent.execution.phase_projection.v1"
 PHASE_BOUNDARY_DRIVER_KEY = "phase_boundary_driver"
@@ -215,6 +221,78 @@ def persist_phase_tool_projection(metadata: dict[str, Any], projection: PhaseToo
     return updated
 
 
+def compile_work_unit_tool_inputs(
+    *,
+    agent_registry: AgentRegistry,
+    agent_id: str,
+    metadata: dict[str, Any],
+    session: dict[str, Any],
+    phase_state: PhaseState,
+    provider: str | None,
+    model: str | None,
+) -> tuple[
+    dict[str, WorkUnitToolProjection],
+    dict[str, CanonicalToolMeta],
+]:
+    """Compile trusted canonical tool facts for every WorkUnit phase.
+
+    The Goal Plan never contributes authority. Each phase projection is
+    derived from the existing manifest/policy intersection and then resolved
+    through the platform-owned canonical registry. Missing runtime facts fail
+    closed before any WorkUnit is persisted.
+    """
+
+    registry = platform_builtin_registry_singleton()
+    catalog_payload = registry.snapshot().model_dump(mode="json")
+    catalog_fingerprint = hashlib.sha256(
+        json.dumps(
+            catalog_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    metadata_by_name = {
+        entry.canonical_name: entry.metadata for entry in registry.catalog()
+    }
+    projections: dict[str, WorkUnitToolProjection] = {}
+    for phase in PHASE_ORDER:
+        projected = compile_phase_tool_projection(
+            agent_registry=agent_registry,
+            agent_id=agent_id,
+            metadata=metadata,
+            session=session,
+            phase_state=phase_state.model_copy(update={"current_phase": phase}),
+            orchestration_mode="controlled",
+            provider=provider,
+            model=model,
+        )
+        if projected.application == "blocked":
+            raise ValueError(
+                "typed WorkUnit projection is blocked: "
+                + ", ".join(projected.blocked_reasons)
+            )
+        canonical_names: list[str] = []
+        for requested_name in projected.allowed_tools:
+            definition = registry.resolve(requested_name)
+            if definition is None:
+                continue
+            canonical_name = definition.meta.canonical_name
+            if canonical_name not in canonical_names:
+                canonical_names.append(canonical_name)
+        projections[phase] = WorkUnitToolProjection(
+            catalog_fingerprint=catalog_fingerprint,
+            allowed_tools=tuple(canonical_names),
+            facts={
+                "phase": phase,
+                "projection_schema_version": projected.schema_version,
+                "routing_mode": projected.routing_mode,
+                "authority": "phase_candidates∩manifest∩policy_snapshot",
+            },
+        )
+    return projections, metadata_by_name
+
+
 def bootstrap_build_phase_routing(
     *,
     metadata: dict[str, Any],
@@ -265,6 +343,7 @@ __all__ = [
     "PhaseProjectionApplication",
     "PhaseToolProjection",
     "compile_phase_tool_projection",
+    "compile_work_unit_tool_inputs",
     "parse_phase_tool_projection",
     "persist_phase_tool_projection",
     "serialize_phase_tool_projection",

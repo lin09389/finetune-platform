@@ -20,6 +20,7 @@ from agent_session.models import (
 from agent_session.repository import AgentSessionRepository
 from agent_session.session_state_machine import AgentSessionStateMachine
 from agent_session.status import ACTIVE_SESSION_STATUSES, TERMINAL_SESSION_STATUSES
+from agent_session.subagent_orchestrator import WorkUnitOrchestrator
 from agent_session.workspace_view import AgentWorkspaceViewService
 
 from .services import (
@@ -70,6 +71,12 @@ class AgentSessionService:
             model_call=self.model_call,
             async_subagent_service=self.async_subagent_service,
             interrupt_session=self.background_manager.interrupt_session,
+        )
+        self.work_unit_orchestrator = WorkUnitOrchestrator(
+            self.repository,
+            self.async_subagent_service,
+            self.event_service._notify_event,
+            parent_runner=self.deepagents_runner,
         )
         self.workspace_view_service = AgentWorkspaceViewService(self)
         self.state_machine = AgentSessionStateMachine(self.repository)

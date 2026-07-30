@@ -41,6 +41,24 @@ def _service(tmp_path: Path) -> AgentSessionService:
     return AgentSessionService(AgentSessionRepository(str(tmp_path / "agents.db")), model_call=model_call)
 
 
+def _mark_typed_work_unit_graph_active(
+    service: AgentSessionService,
+    session_id: str,
+) -> None:
+    session = service.repository.get_session(session_id)
+    assert session
+    metadata = dict(session.get("metadata") or {})
+    metadata["phase_boundary_driver"] = "typed_work_unit.v1"
+    metadata["work_unit_orchestration"] = {
+        "schema_version": "agent.work_unit.orchestration.v1",
+        "status": "active",
+        "plan_fingerprint": "a" * 64,
+        "work_unit_ids": [],
+        "diagnostics": {},
+    }
+    service.repository.update_session(session_id, status="running", metadata=metadata)
+
+
 def _session_with_plan(service: AgentSessionService, tmp_path: Path) -> str:
     session = service.create_session(AgentSessionCreate(title="recover", project_path=str(Path.cwd())))
     service.start_prompt_background(session.id, AgentPromptRequest(content="ship it"), BackgroundTasks())
@@ -88,6 +106,35 @@ def test_recover_missing_node_is_rejected(tmp_path: Path):
                 BackgroundTasks(),
             )
         )
+
+
+def test_restart_preserves_active_typed_graph_and_schedules_one_reconcile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    service = _service(tmp_path)
+    session = service.create_session(
+        AgentSessionCreate(title="typed recovery", project_path=str(Path.cwd()))
+    )
+    _mark_typed_work_unit_graph_active(service, session.id)
+    scheduled: list[tuple[str, bool]] = []
+
+    monkeypatch.setattr(
+        service.background_manager,
+        "schedule_work_unit_reconcile",
+        lambda session_id, *, recover_running=False: scheduled.append(
+            (session_id, recover_running)
+        ),
+    )
+
+    first = service.recover_active_sessions_after_restart()
+    second = service.recover_active_sessions_after_restart()
+
+    assert first["preserved"] == 1
+    assert first["recovered"] == 0
+    assert second["preserved"] == 1
+    assert service.repository.get_session(session.id)["status"] == "running"
+    assert scheduled == [(session.id, True)]
 
 
 def test_recover_completed_node_is_rejected(tmp_path: Path):

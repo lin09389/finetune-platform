@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from agent_session.agent_registry import AgentRegistry
 from agent_session.goal_plan import GOAL_PLAN_SCHEMA_VERSION, parse_goal_plan, serialize_goal_plan
 from agent_session.goal_planner import GOAL_PLAN_STATUS_ATTACHED
 from agent_session.models import AgentPromptRequest, AgentSessionCreate
+from agent_session.phase_control_events import reconcile_work_unit_phase_boundary
 from agent_session.phase_controller import (
     PHASE_ORDER,
     PhaseEvidenceRef,
@@ -29,6 +31,11 @@ from agent_session.phase_tool_router import compile_phase_tool_projection
 from agent_session.repository import AgentSessionRepository
 from agent_session.runtime_contract import AgentRuntimeContract
 from agent_session.service import AgentSessionService
+from agent_session.subagent_orchestrator import OrchestrationReconcileResult
+from agent_session.work_unit import (
+    WORK_UNIT_RESULT_SCHEMA_VERSION,
+    WorkUnitResult,
+)
 from fastapi import BackgroundTasks
 
 
@@ -43,6 +50,51 @@ def _valid_goal_plan_payload() -> dict[str, Any]:
         "file_scopes": [{"path": "outside-manifest.txt", "mode": "read_write"}],
         "verification_requirements": [{"id": "t", "description": "tests", "required": True}],
         "risk_summaries": [{"id": "r", "summary": "risk", "severity": "low"}],
+        "retry_policy": {"max_replan_attempts": 1, "max_phase_retries": 1},
+    }
+
+
+def _typed_work_unit_goal_plan_payload() -> dict[str, Any]:
+    phases = [
+        ("inspect", "Inspect"),
+        ("plan", "Plan"),
+        ("implement", "Implement"),
+        ("verify", "Verify"),
+        ("review", "Review"),
+        ("deliver", "Deliver"),
+    ]
+    return {
+        "schema_version": GOAL_PLAN_SCHEMA_VERSION,
+        "goal": "Ship a controlled Build through typed WorkUnits",
+        "constraints": ["Preserve parent-only write ownership"],
+        "phases": [
+            {
+                "id": phase_id,
+                "title": title,
+                "summary": f"Complete {title.lower()} work.",
+                "order": index,
+            }
+            for index, (phase_id, title) in enumerate(phases)
+        ],
+        "work_unit_candidates": [
+            {
+                "id": f"{phase_id}_unit",
+                "phase_id": phase_id,
+                "title": title,
+                "summary": f"Complete {title.lower()} work.",
+            }
+            for phase_id, title in phases
+        ],
+        "dependencies": [],
+        "file_scopes": [
+            {"path": "server/agent_session", "mode": "read_write"},
+        ],
+        "verification_requirements": [
+            {"id": "tests", "description": "Run focused tests", "required": True},
+        ],
+        "risk_summaries": [
+            {"id": "scope", "summary": "Do not widen authority", "severity": "high"},
+        ],
         "retry_policy": {"max_replan_attempts": 1, "max_phase_retries": 1},
     }
 
@@ -444,3 +496,264 @@ def test_summary_completed_marks_phase_state_terminal(tmp_path: Path):
     stored = service.repository.get_session(session.id)
     assert stored["metadata"]["phase_state"]["terminal"] is True
     assert stored["metadata"]["phase_state"]["lifecycle_status"] == "completed"
+
+
+def test_controlled_build_persists_work_unit_graph_before_activating_driver(
+    tmp_path: Path,
+):
+    async def model_call(_messages: list[dict[str, str]]) -> str:
+        return json.dumps(_typed_work_unit_goal_plan_payload(), ensure_ascii=False)
+
+    service = AgentSessionService(
+        AgentSessionRepository(str(tmp_path / "agents.db")),
+        model_call=model_call,
+    )
+    session = service.create_session(
+        AgentSessionCreate(
+            title="controlled build",
+            project_path=str(Path.cwd()),
+            metadata={"orchestration_mode": "controlled"},
+        )
+    )
+    background_tasks = BackgroundTasks()
+
+    response = service.start_prompt_background(
+        session.id,
+        AgentPromptRequest(content="ship controlled build"),
+        background_tasks,
+    )
+
+    records = service.repository.list_work_unit_records(session.id)
+    assert len(records) == 6
+    assert response.metadata["phase_boundary_driver"] == "typed_work_unit.v1"
+    assert response.metadata["work_unit_orchestration"]["status"] == "active"
+    assert response.metadata["work_unit_orchestration"]["work_unit_ids"] == [
+        record["id"] for record in records
+    ]
+    assert response.metadata["phase_tool_projection"]["application"] == (
+        "next_runtime_contract"
+    )
+    assert len(background_tasks.tasks) == 1
+    assert background_tasks.tasks[0].func == service.background_manager.reconcile_work_units
+
+
+def test_controlled_build_compile_failure_keeps_parent_only_gateway(
+    tmp_path: Path,
+):
+    async def model_call(_messages: list[dict[str, str]]) -> str:
+        return json.dumps(_valid_goal_plan_payload(), ensure_ascii=False)
+
+    service = AgentSessionService(
+        AgentSessionRepository(str(tmp_path / "agents.db")),
+        model_call=model_call,
+    )
+    session = service.create_session(
+        AgentSessionCreate(
+            title="controlled fallback",
+            project_path=str(Path.cwd()),
+            metadata={"orchestration_mode": "controlled"},
+        )
+    )
+    background_tasks = BackgroundTasks()
+
+    response = service.start_prompt_background(
+        session.id,
+        AgentPromptRequest(content="continue safely"),
+        background_tasks,
+    )
+
+    assert service.repository.list_work_unit_records(session.id) == []
+    assert "phase_boundary_driver" not in response.metadata
+    assert response.metadata["work_unit_orchestration"]["status"] == "parent_only"
+    assert response.metadata["phase_tool_projection"]["application"] == "shadow"
+    assert len(background_tasks.tasks) == 1
+    assert background_tasks.tasks[0].func == service.background_manager._run_prompt_background
+
+
+def test_typed_work_unit_boundary_advances_phase_exactly_once(tmp_path: Path):
+    async def model_call(_messages: list[dict[str, str]]) -> str:
+        return json.dumps(_typed_work_unit_goal_plan_payload(), ensure_ascii=False)
+
+    service = AgentSessionService(
+        AgentSessionRepository(str(tmp_path / "agents.db")),
+        model_call=model_call,
+    )
+    session = service.create_session(
+        AgentSessionCreate(
+            title="controlled boundary",
+            project_path=str(Path.cwd()),
+            metadata={"orchestration_mode": "controlled"},
+        )
+    )
+    service.start_prompt_background(
+        session.id,
+        AgentPromptRequest(content="advance once"),
+        BackgroundTasks(),
+    )
+    record = service.repository.list_work_unit_records(session.id)[0]
+    work_unit_id = str(record["id"])
+    record = service.repository.advance_work_unit_attempt(
+        work_unit_id,
+        expected_attempt=0,
+        event_id=f"{work_unit_id}:attempt:1",
+    )
+    record = service.repository.transition_work_unit(
+        work_unit_id,
+        expected_attempt=1,
+        target_status="ready",
+        event_id=f"{work_unit_id}:ready:1",
+        event_type="work_unit_ready",
+        payload={"phase": "inspect"},
+    )
+    record = service.repository.transition_work_unit(
+        work_unit_id,
+        expected_attempt=1,
+        target_status="running",
+        event_id=f"{work_unit_id}:running:1",
+        event_type="work_unit_started",
+        payload={"phase": "inspect"},
+    )
+    service.repository.transition_work_unit(
+        work_unit_id,
+        expected_attempt=1,
+        target_status="completed",
+        event_id=f"{work_unit_id}:completed:1",
+        event_type="work_unit_completed",
+        payload={"phase": "inspect"},
+        result=WorkUnitResult(
+            schema_version=WORK_UNIT_RESULT_SCHEMA_VERSION,
+            work_unit_id=work_unit_id,
+            attempt=1,
+            verdict="pass",
+            summary="Inspect complete.",
+        ),
+    )
+
+    assert reconcile_work_unit_phase_boundary(
+        service.repository,
+        session.id,
+        agent_registry=service.agent_registry,
+    )
+    first = service.repository.get_session(session.id)
+    assert first["metadata"]["phase_state"]["current_phase"] == "plan"
+    revision = first["metadata"]["phase_state"]["revision"]
+
+    assert not reconcile_work_unit_phase_boundary(
+        service.repository,
+        session.id,
+        agent_registry=service.agent_registry,
+    )
+    second = service.repository.get_session(session.id)
+    assert second["metadata"]["phase_state"]["revision"] == revision
+
+
+@pytest.mark.asyncio
+async def test_interrupting_controlled_build_cascades_to_work_unit_graph(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def model_call(_messages: list[dict[str, str]]) -> str:
+        return json.dumps(_typed_work_unit_goal_plan_payload(), ensure_ascii=False)
+
+    service = AgentSessionService(
+        AgentSessionRepository(str(tmp_path / "agents.db")),
+        model_call=model_call,
+    )
+    session = service.create_session(
+        AgentSessionCreate(
+            title="controlled cancellation",
+            project_path=str(Path.cwd()),
+            metadata={"orchestration_mode": "controlled"},
+        )
+    )
+    await asyncio.to_thread(
+        service.start_prompt_background,
+        session.id,
+        AgentPromptRequest(content="cancel graph"),
+        BackgroundTasks(),
+    )
+    cancelled: list[tuple[str, str]] = []
+
+    async def fake_cancel(parent_session_id: str, *, reason: str):
+        cancelled.append((parent_session_id, reason))
+        return ()
+
+    monkeypatch.setattr(service.work_unit_orchestrator, "cancel_graph", fake_cancel)
+
+    response = service.interrupt_session(session.id, "stop controlled build")
+    await asyncio.sleep(0)
+
+    assert response.status == "interrupted"
+    assert cancelled == [(session.id, "stop controlled build")]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_replays_event_that_arrives_while_session_is_active(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    service = AgentSessionService(
+        AgentSessionRepository(str(tmp_path / "agents.db")),
+    )
+    calls = 0
+
+    async def fake_reconcile(
+        parent_session_id: str,
+        *,
+        recover_running: bool = False,
+    ) -> OrchestrationReconcileResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            service.background_manager.schedule_work_unit_reconcile(
+                parent_session_id
+            )
+        return OrchestrationReconcileResult(
+            dispatched_children=0,
+            dispatched_parents=0,
+            pending_parent_actions=(),
+            blocked_units=(),
+        )
+
+    monkeypatch.setattr(service.work_unit_orchestrator, "reconcile", fake_reconcile)
+
+    await service.background_manager.reconcile_work_units("session-race")
+
+    assert calls == 2
+
+
+def test_interrupting_controlled_build_without_event_loop_cascades_synchronously(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def model_call(_messages: list[dict[str, str]]) -> str:
+        return json.dumps(_typed_work_unit_goal_plan_payload(), ensure_ascii=False)
+
+    service = AgentSessionService(
+        AgentSessionRepository(str(tmp_path / "agents.db")),
+        model_call=model_call,
+    )
+    session = service.create_session(
+        AgentSessionCreate(
+            title="controlled synchronous cancellation",
+            project_path=str(Path.cwd()),
+            metadata={"orchestration_mode": "controlled"},
+        )
+    )
+    service.start_prompt_background(
+        session.id,
+        AgentPromptRequest(content="cancel graph synchronously"),
+        BackgroundTasks(),
+    )
+    cancelled: list[tuple[str, str]] = []
+
+    async def fake_cancel(parent_session_id: str, *, reason: str):
+        cancelled.append((parent_session_id, reason))
+        return ()
+
+    monkeypatch.setattr(service.work_unit_orchestrator, "cancel_graph", fake_cancel)
+
+    response = service.interrupt_session(session.id, "stop controlled build")
+
+    assert response.status == "interrupted"
+    assert cancelled == [(session.id, "stop controlled build")]

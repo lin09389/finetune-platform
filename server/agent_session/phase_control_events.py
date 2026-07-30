@@ -11,6 +11,7 @@ from agent_session.phase_controller import (
     persist_phase_state,
 )
 from agent_session.phase_tool_router import (
+    PHASE_BOUNDARY_DRIVER_KEY,
     compile_phase_tool_projection,
     persist_phase_tool_projection,
 )
@@ -161,7 +162,86 @@ def apply_phase_control_event_to_session(
         logger.exception("Failed to apply phase control event for session %s", session_id)
 
 
+def reconcile_work_unit_phase_boundary(
+    repository: Any,
+    session_id: str,
+    *,
+    agent_registry: Any | None = None,
+) -> bool:
+    """Advance one phase from durable WorkUnit facts, exactly once."""
+
+    session = repository.get_session(session_id)
+    if not session:
+        return False
+    metadata = ensure_session_state(dict(session.get("metadata") or {}))
+    orchestration = metadata.get("work_unit_orchestration")
+    if (
+        metadata.get(PHASE_BOUNDARY_DRIVER_KEY) != "typed_work_unit.v1"
+        or not isinstance(orchestration, dict)
+        or orchestration.get("status") != "active"
+    ):
+        return False
+    plan_fingerprint = str(orchestration.get("plan_fingerprint") or "")
+    state = parse_phase_state(metadata.get("phase_state"))
+    if not plan_fingerprint or state is None or state.terminal:
+        return False
+
+    records = repository.list_work_unit_records(
+        session_id,
+        plan_fingerprint=plan_fingerprint,
+    )
+    phase_records: list[dict[str, Any]] = []
+    for record in records:
+        raw_unit = dict((record.get("input_json") or {}).get("work_unit") or {})
+        if str(raw_unit.get("phase") or "") == state.current_phase:
+            phase_records.append(record)
+    if not phase_records:
+        return False
+
+    for record in phase_records:
+        status = str(record.get("status") or "")
+        if status == "completed":
+            continue
+        if status != "degraded":
+            return False
+        raw_unit = dict((record.get("input_json") or {}).get("work_unit") or {})
+        if str(raw_unit.get("phase") or "") != "review":
+            continue
+        event_types = {
+            str(event.get("event_type") or "")
+            for event in repository.list_work_unit_events(str(record["id"]))
+        }
+        if "work_unit_parent_fallback_completed" not in event_types:
+            return False
+
+    event_id = f"work_unit_boundary:{plan_fingerprint}:{state.current_phase}"
+    synthetic = {
+        "id": event_id,
+        "event_type": "phase_boundary_complete",
+        "message": f"Typed WorkUnits completed phase {state.current_phase}.",
+        "payload": {
+            "session_id": session_id,
+            "phase": state.current_phase,
+            "phase_boundary_driver": "typed_work_unit.v1",
+            "plan_fingerprint": plan_fingerprint,
+            "work_unit_ids": [str(record["id"]) for record in phase_records],
+            "summary": f"Typed WorkUnits completed phase {state.current_phase}.",
+        },
+    }
+    prior_revision = state.revision
+    apply_phase_control_event_to_session(
+        repository,
+        session_id,
+        synthetic,
+        agent_registry=agent_registry,
+    )
+    updated = repository.get_session(session_id) or {}
+    next_state = parse_phase_state((updated.get("metadata") or {}).get("phase_state"))
+    return next_state is not None and next_state.revision > prior_revision
+
+
 __all__ = [
     "PHASE_CONTROL_EVENT_TYPES",
     "apply_phase_control_event_to_session",
+    "reconcile_work_unit_phase_boundary",
 ]

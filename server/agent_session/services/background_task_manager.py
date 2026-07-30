@@ -18,11 +18,17 @@ from agent_session.goal_planner import (
     build_goal_plan_diagnostics,
 )
 from agent_session.models import AgentPromptRequest, AgentSessionResponse
-from agent_session.phase_tool_router import bootstrap_build_phase_routing
+from agent_session.phase_controller import parse_phase_state
+from agent_session.phase_tool_router import (
+    PHASE_BOUNDARY_DRIVER_KEY,
+    bootstrap_build_phase_routing,
+    compile_work_unit_tool_inputs,
+)
 from agent_session.runtime_contract import resolve_orchestration_mode
 from agent_session.runtime_policy import build_agent_runtime_policy
 from agent_session.services.utils import ensure_failed_metadata
 from agent_session.state import ensure_session_state
+from agent_session.work_unit import compile_work_units
 from context.deepagents import build_deepagents_context_pack
 from core.db_manager import run_sync
 
@@ -39,6 +45,9 @@ class BackgroundTaskManagerService:
         self._prompt_tasks: dict[str, PromptTaskRecord] = {}
         self._prompt_tasks_lock = threading.Lock()
         self._prompt_threads: dict[str, threading.Thread] = {}
+        self._work_unit_reconcile_tasks: dict[str, PromptTaskRecord] = {}
+        self._work_unit_active_sessions: set[str] = set()
+        self._work_unit_pending_sessions: set[str] = set()
         self._shutdown_started = threading.Event()
         self._session_start_locks: dict[str, threading.Lock] = {}
         self._session_start_locks_lock = threading.Lock()
@@ -50,6 +59,273 @@ class BackgroundTaskManagerService:
                 lock = threading.Lock()
                 self._session_start_locks[session_id] = lock
             return lock
+
+    @staticmethod
+    def _typed_work_unit_orchestration_active(metadata: dict[str, Any]) -> bool:
+        orchestration = metadata.get("work_unit_orchestration")
+        return (
+            isinstance(orchestration, dict)
+            and orchestration.get("status") == "active"
+            and metadata.get(PHASE_BOUNDARY_DRIVER_KEY) == "typed_work_unit.v1"
+        )
+
+    def _prepare_controlled_work_units(
+        self,
+        *,
+        session: dict[str, Any],
+        metadata: dict[str, Any],
+        provider: str | None,
+        model: str | None,
+    ) -> dict[str, Any]:
+        """Compile and durably activate a Controlled Build WorkUnit graph."""
+
+        updated = dict(metadata)
+        if (
+            str(session.get("agent_id") or "build") != "build"
+            or str(updated.get("task_mode") or session.get("task_mode") or "build")
+            in {"train", "hybrid"}
+            or resolve_orchestration_mode(updated) != "controlled"
+        ):
+            return updated
+
+        state = parse_phase_state(updated.get("phase_state"))
+        execution_plan = updated.get("execution_plan")
+        goal_plan = (
+            execution_plan.get("goal_plan")
+            if isinstance(execution_plan, dict)
+            else None
+        )
+        try:
+            if state is None:
+                raise ValueError("phase state is unavailable")
+            phase_projections, tool_metadata = compile_work_unit_tool_inputs(
+                agent_registry=self.service.agent_registry,
+                agent_id="build",
+                metadata=updated,
+                session={**session, "metadata": updated},
+                phase_state=state,
+                provider=provider,
+                model=model,
+            )
+            outcome = compile_work_units(
+                goal_plan,
+                parent_session_id=str(session["id"]),
+                parent_file_scopes=({"path": ".", "mode": "read_write"},),
+                phase_tool_projections=phase_projections,
+                tool_metadata_by_name=tool_metadata,
+            )
+        except Exception as exc:
+            outcome = None
+            diagnostics = {
+                "reason_code": "work_unit_compilation_error",
+                "summary": str(exc)[:1000],
+            }
+        else:
+            diagnostics = dict(outcome.diagnostics)
+
+        if outcome is None or outcome.mode != "compiled":
+            if outcome is not None:
+                diagnostics = dict(outcome.diagnostics)
+            updated.pop(PHASE_BOUNDARY_DRIVER_KEY, None)
+            updated["work_unit_orchestration"] = {
+                "schema_version": "agent.work_unit.orchestration.v1",
+                "status": "parent_only",
+                "plan_fingerprint": (
+                    outcome.plan_fingerprint if outcome is not None else None
+                ),
+                "work_unit_ids": [],
+                "diagnostics": diagnostics,
+            }
+            return bootstrap_build_phase_routing(
+                metadata=updated,
+                session={**session, "metadata": updated},
+                agent_registry=self.service.agent_registry,
+                orchestration_mode="controlled",
+                provider=provider,
+                model=model,
+            )
+
+        created_records: list[dict[str, Any]] = []
+        try:
+            for existing in self.service.repository.list_work_unit_records(
+                str(session["id"])
+            ):
+                if (
+                    str(existing.get("plan_fingerprint") or "")
+                    == outcome.plan_fingerprint
+                ):
+                    continue
+                if str(existing.get("status") or "") in {
+                    "completed",
+                    "degraded",
+                    "cancelled",
+                }:
+                    continue
+                work_unit_id = str(existing["id"])
+                self.service.repository.transition_work_unit(
+                    work_unit_id,
+                    expected_attempt=int(existing.get("work_unit_attempt") or 0),
+                    target_status="cancelled",
+                    event_id=(
+                        f"{work_unit_id}:{outcome.plan_fingerprint}:"
+                        "stale_plan_cancelled"
+                    ),
+                    event_type="work_unit_cancelled",
+                    payload={
+                        "reason_code": "stale_plan_fingerprint",
+                        "replacement_plan_fingerprint": outcome.plan_fingerprint,
+                    },
+                    expected_child_session_id=(
+                        str(existing.get("child_session_id"))
+                        if existing.get("child_session_id")
+                        else None
+                    ),
+                )
+            for work_unit in outcome.work_units:
+                created_records.append(
+                    self.service.repository.create_work_unit_if_absent(work_unit)
+                )
+        except Exception as exc:
+            updated.pop(PHASE_BOUNDARY_DRIVER_KEY, None)
+            updated["work_unit_orchestration"] = {
+                "schema_version": "agent.work_unit.orchestration.v1",
+                "status": "parent_only",
+                "plan_fingerprint": outcome.plan_fingerprint,
+                "work_unit_ids": [],
+                "diagnostics": {
+                    "reason_code": "work_unit_persistence_error",
+                    "summary": str(exc)[:1000],
+                },
+            }
+            return bootstrap_build_phase_routing(
+                metadata=updated,
+                session={**session, "metadata": updated},
+                agent_registry=self.service.agent_registry,
+                orchestration_mode="controlled",
+                provider=provider,
+                model=model,
+            )
+        records = created_records
+        updated["work_unit_orchestration"] = {
+            "schema_version": "agent.work_unit.orchestration.v1",
+            "status": "active",
+            "plan_fingerprint": outcome.plan_fingerprint,
+            "work_unit_ids": [str(record["id"]) for record in records],
+            "diagnostics": diagnostics,
+        }
+        # This server-owned fact is written only after every immutable WorkUnit
+        # record exists. It is never accepted from session creation metadata.
+        updated[PHASE_BOUNDARY_DRIVER_KEY] = "typed_work_unit.v1"
+        return bootstrap_build_phase_routing(
+            metadata=updated,
+            session={**session, "metadata": updated},
+            agent_registry=self.service.agent_registry,
+            orchestration_mode="controlled",
+            provider=provider,
+            model=model,
+        )
+
+    async def reconcile_work_units(
+        self,
+        session_id: str,
+        *,
+        recover_running: bool = False,
+    ) -> None:
+        """Run bounded event-driven reconciliation for one durable graph."""
+
+        from agent_session.phase_control_events import (
+            reconcile_work_unit_phase_boundary,
+        )
+
+        with self._prompt_tasks_lock:
+            if session_id in self._work_unit_active_sessions:
+                self._work_unit_pending_sessions.add(session_id)
+                return
+            self._work_unit_active_sessions.add(session_id)
+        try:
+            recovering = recover_running
+            for _ in range(24):
+                result = await self.service.work_unit_orchestrator.reconcile(
+                    session_id,
+                    recover_running=recovering,
+                )
+                recovering = False
+                advanced = reconcile_work_unit_phase_boundary(
+                    self.service.repository,
+                    session_id,
+                    agent_registry=self.service.agent_registry,
+                )
+                if result.dispatched_parents == 0 and not advanced:
+                    with self._prompt_tasks_lock:
+                        if session_id in self._work_unit_pending_sessions:
+                            self._work_unit_pending_sessions.discard(session_id)
+                            continue
+                        self._work_unit_active_sessions.discard(session_id)
+                    return
+            raise RuntimeError(
+                "WorkUnit reconciliation exceeded its bounded step limit"
+            )
+        finally:
+            with self._prompt_tasks_lock:
+                self._work_unit_active_sessions.discard(session_id)
+                self._work_unit_pending_sessions.discard(session_id)
+
+    def schedule_work_unit_reconcile(
+        self,
+        session_id: str,
+        *,
+        recover_running: bool = False,
+    ) -> None:
+        """Coalesce one reconciliation task on the current service loop."""
+
+        if self._shutdown_started.is_set():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._prompt_tasks_lock:
+            if session_id in self._work_unit_active_sessions:
+                self._work_unit_pending_sessions.add(session_id)
+                return
+            existing = self._work_unit_reconcile_tasks.get(session_id)
+            if existing is not None and not existing[1].done():
+                return
+            task = loop.create_task(
+                self.reconcile_work_units(
+                    session_id,
+                    recover_running=recover_running,
+                ),
+                name=f"agent-work-units-{session_id}",
+            )
+            self._work_unit_reconcile_tasks[session_id] = (loop, task)
+
+        def clear(done: asyncio.Task[Any]) -> None:
+            with self._prompt_tasks_lock:
+                current = self._work_unit_reconcile_tasks.get(session_id)
+                if current is not None and current[1] is done:
+                    self._work_unit_reconcile_tasks.pop(session_id, None)
+
+        task.add_done_callback(clear)
+
+    def schedule_work_unit_cancel(self, session_id: str, *, reason: str) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(
+                self.service.work_unit_orchestrator.cancel_graph(
+                    session_id,
+                    reason=reason,
+                )
+            )
+            return
+        loop.create_task(
+            self.service.work_unit_orchestrator.cancel_graph(
+                session_id,
+                reason=reason,
+            ),
+            name=f"agent-work-unit-cancel-{session_id}",
+        )
 
     def start_prompt_background(
         self,
@@ -193,6 +469,17 @@ class BackgroundTaskManagerService:
                     provider=effective_provider,
                     model=effective_model,
                 )
+                metadata = self._prepare_controlled_work_units(
+                    session={
+                        **session,
+                        "provider": effective_provider,
+                        "model": effective_model,
+                        "metadata": metadata,
+                    },
+                    metadata=metadata,
+                    provider=effective_provider,
+                    model=effective_model,
+                )
                 phase_projection = metadata.get("phase_tool_projection") or {}
                 self.service.event_service._event(
                     session_id,
@@ -222,6 +509,21 @@ class BackgroundTaskManagerService:
                 model=effective_model,
                 metadata=metadata,
             )
+            if self._typed_work_unit_orchestration_active(metadata):
+                orchestration = dict(metadata["work_unit_orchestration"])
+                self.service.event_service._event(
+                    session_id,
+                    "work_units_compiled",
+                    "Controlled Build WorkUnit graph is active.",
+                    {
+                        "session_id": session_id,
+                        "schema_version": orchestration.get("schema_version"),
+                        "plan_fingerprint": orchestration.get("plan_fingerprint"),
+                        "work_unit_ids": orchestration.get("work_unit_ids"),
+                        "phase_boundary_driver": "typed_work_unit.v1",
+                        "summary": "Controlled Build WorkUnit graph is active.",
+                    },
+                )
             self.service.event_service._event(
                 session_id,
                 "prompt_queued",
@@ -237,7 +539,15 @@ class BackgroundTaskManagerService:
                 },
             )
             if background_tasks is not None:
-                background_tasks.add_task(self._run_prompt_background, session_id, request, prompt_id)
+                if self._typed_work_unit_orchestration_active(metadata):
+                    background_tasks.add_task(self.reconcile_work_units, session_id)
+                else:
+                    background_tasks.add_task(
+                        self._run_prompt_background,
+                        session_id,
+                        request,
+                        prompt_id,
+                    )
             session["parts"] = repository.list_parts(session_id)
             return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(session))
 
@@ -249,9 +559,20 @@ class BackgroundTaskManagerService:
         response = await run_sync(self.start_prompt_background, session_id, request, None)
         prompt_id = response.metadata.get("active_prompt_id") if isinstance(response.metadata, dict) else None
         if response.status == "running" and prompt_id:
+            typed_work_units = self._typed_work_unit_orchestration_active(
+                dict(response.metadata or {})
+            )
             thread = threading.Thread(
-                target=self._run_prompt_thread_entry,
-                args=(session_id, request, str(prompt_id)),
+                target=(
+                    self._run_work_unit_thread_entry
+                    if typed_work_units
+                    else self._run_prompt_thread_entry
+                ),
+                args=(
+                    (session_id,)
+                    if typed_work_units
+                    else (session_id, request, str(prompt_id))
+                ),
                 name=f"agent-prompt-{session_id}",
                 daemon=False,
             )
@@ -471,6 +792,41 @@ class BackgroundTaskManagerService:
                     if self._prompt_threads.get(session_id) is threading.current_thread():
                         self._prompt_threads.pop(session_id, None)
 
+    def _run_work_unit_thread_entry(self, session_id: str) -> None:
+        loop = asyncio.new_event_loop()
+        task: asyncio.Task[Any] | None = None
+        try:
+            asyncio.set_event_loop(loop)
+            task = loop.create_task(self.reconcile_work_units(session_id))
+            loop.run_until_complete(task)
+        except Exception:
+            logger.exception(
+                "Agent WorkUnit background thread failed for session %s",
+                session_id,
+            )
+        finally:
+            try:
+                pending = [
+                    pending_task
+                    for pending_task in asyncio.all_tasks(loop)
+                    if not pending_task.done()
+                ]
+                for pending_task in pending:
+                    pending_task.cancel()
+                if pending:
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+                with self._prompt_tasks_lock:
+                    if (
+                        self._prompt_threads.get(session_id)
+                        is threading.current_thread()
+                    ):
+                        self._prompt_threads.pop(session_id, None)
+
     def _session_max_seconds(self) -> float:
         try:
             from core.config import settings
@@ -631,6 +987,10 @@ class BackgroundTaskManagerService:
 
         message = reason or "用户已中断 Agent 任务。"
         self._cancel_prompt_task(session_id)
+        if self._typed_work_unit_orchestration_active(
+            dict(session.get("metadata") or {})
+        ):
+            self.schedule_work_unit_cancel(session_id, reason=message)
         self._freeze_running_parts(
             session_id,
             reason=message,
@@ -693,8 +1053,15 @@ class BackgroundTaskManagerService:
         self._shutdown_started.set()
         with self._prompt_tasks_lock:
             task_records = dict(self._prompt_tasks)
+            work_unit_task_records = dict(self._work_unit_reconcile_tasks)
             thread_records = dict(self._prompt_threads)
-        session_ids = set(task_records) | set(thread_records)
+            active_work_unit_sessions = set(self._work_unit_active_sessions)
+        session_ids = (
+            set(task_records)
+            | set(work_unit_task_records)
+            | set(thread_records)
+            | active_work_unit_sessions
+        )
         interrupted = 0
         for session_id in session_ids:
             try:
@@ -715,6 +1082,9 @@ class BackgroundTaskManagerService:
         for _session_id, (loop, task) in task_records.items():
             if not task.done():
                 loop.call_soon_threadsafe(task.cancel)
+        for _session_id, (loop, task) in work_unit_task_records.items():
+            if not task.done():
+                loop.call_soon_threadsafe(task.cancel)
         for thread in thread_records.values():
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0 or not thread.is_alive():
@@ -722,7 +1092,12 @@ class BackgroundTaskManagerService:
             await asyncio.to_thread(thread.join, remaining)
 
         with self._prompt_tasks_lock:
-            remaining_tasks = sum(not task.done() for _, task in self._prompt_tasks.values())
+            remaining_tasks = sum(
+                not task.done() for _, task in self._prompt_tasks.values()
+            ) + sum(
+                not task.done()
+                for _, task in self._work_unit_reconcile_tasks.values()
+            )
             remaining_threads = sum(thread.is_alive() for thread in self._prompt_threads.values())
         if remaining_tasks or remaining_threads:
             logger.warning(

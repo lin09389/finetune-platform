@@ -35,6 +35,19 @@ class EventBroadcastService:
             event,
             agent_registry=self.service.agent_registry,
         )
+        from agent_session.phase_control_events import (
+            reconcile_work_unit_phase_boundary,
+        )
+
+        event_type = str(event.get("event_type") or "")
+        if event_type.startswith("work_unit_"):
+            reconcile_work_unit_phase_boundary(
+                self.service.repository,
+                session_id,
+                agent_registry=self.service.agent_registry,
+            )
+        if event_type.startswith("work_unit_") or event_type == "permission_decided":
+            self.service.background_manager.schedule_work_unit_reconcile(session_id)
         self._clear_recovery_latches_for_event(session_id, event)
         # Persist tool/recovery metrics before fan-out so live UI can read them
         # from the same event payload (and so workspace refresh is not racing).

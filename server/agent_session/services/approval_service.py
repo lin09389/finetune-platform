@@ -89,6 +89,13 @@ class ApprovalService:
                 self.service.deepagents_runner.resume(session_id, decision),
                 label="resume",
             )
+            session = self.service.repository.get_session(session_id) or {}
+            if self.service.background_manager._typed_work_unit_orchestration_active(
+                dict(session.get("metadata") or {})
+            ):
+                await self.service.background_manager.reconcile_work_units(
+                    session_id
+                )
         except AgentLoopGuardTriggered:
             return
         except asyncio.CancelledError:
