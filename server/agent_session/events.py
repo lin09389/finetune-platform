@@ -1,16 +1,146 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import re
 import threading
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
+
+from agent_session.work_unit import WorkUnitArtifactRef, WorkUnitEvidenceRef
 
 logger = logging.getLogger(__name__)
 
 _TERMINAL_EVENT_TYPES = {"session_completed", "session_failed", "session_interrupted"}
 TASK_CONTEXT_INITIALIZED_EVENT = "task_context_initialized"
+WORK_UNIT_EVENT_SCHEMA_VERSION = "agent.work_unit.event.v1"
+
+_WORK_UNIT_EVENT_TYPES_PREFIX = "work_unit_"
+_HIDDEN_REASONING_KEY = re.compile(
+    r"(?:chain[_-]?of[_-]?thought|reasoning|scratchpad|thoughts?)", re.IGNORECASE
+)
+_SECRET_KEY = re.compile(
+    r"(?:authorization|api[_-]?key|token|secret|password|credential)",
+    re.IGNORECASE,
+)
+_ABSOLUTE_HOST_PATH = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"']+|/(?:Users|home|var|tmp|etc)/[^\s\"']+)"
+)
+_AUTHORIZATION_VALUE = re.compile(
+    r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,]+"
+)
+_API_KEY_VALUE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+
+
+def _safe_work_unit_event_value(value: object) -> Any:
+    if isinstance(value, Mapping):
+        safe: dict[str, Any] = {}
+        for raw_key, raw_value in value.items():
+            key = str(raw_key)
+            if _HIDDEN_REASONING_KEY.search(key):
+                continue
+            if _SECRET_KEY.search(key):
+                safe[key] = "[REDACTED]"
+            else:
+                safe[key] = _safe_work_unit_event_value(raw_value)
+        return safe
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        return [_safe_work_unit_event_value(item) for item in value]
+    if isinstance(value, str):
+        value = _AUTHORIZATION_VALUE.sub(r"\1[REDACTED]", value)
+        value = _API_KEY_VALUE.sub("[REDACTED]", value)
+        return _ABSOLUTE_HOST_PATH.sub("[REDACTED_PATH]", value)
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    return "[UNSUPPORTED]"
+
+
+def _safe_refs(value: object, ref_type: type[Any]) -> list[dict[str, Any]]:
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
+        return []
+    refs: list[dict[str, Any]] = []
+    for item in value:
+        try:
+            parsed = ref_type.model_validate(item)
+        except Exception:
+            continue
+        refs.append(parsed.model_dump(mode="json"))
+    return refs
+
+
+def canonicalize_work_unit_event(
+    event: Mapping[str, Any],
+    *,
+    parent_session_id: str,
+) -> dict[str, Any]:
+    """Return the versioned, display-safe envelope for a WorkUnit event."""
+    event_type = str(event.get("event_type") or "")
+    if not event_type.startswith(_WORK_UNIT_EVENT_TYPES_PREFIX):
+        return dict(event)
+
+    raw_payload = event.get("payload")
+    payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+    phase = str(
+        payload.get("phase")
+        or ("plan" if event_type == "work_units_compiled" else "unknown")
+    )
+    work_unit_id = str(
+        payload.get("work_unit_id")
+        or ("work_units" if event_type == "work_units_compiled" else "unknown")
+    )
+    attempt = payload.get("attempt", 0)
+    attempt = (
+        attempt
+        if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt >= 0
+        else 0
+    )
+    plan_fingerprint = str(payload.get("plan_fingerprint") or "")
+    event_id = "wue_" + hashlib.sha256(
+        json.dumps(
+            {
+                "event_type": event_type,
+                "parent_session_id": parent_session_id,
+                "work_unit_id": work_unit_id,
+                "attempt": attempt,
+                "phase": phase,
+                "plan_fingerprint": plan_fingerprint,
+            },
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    contract_keys = {
+        "schema_version",
+        "event_id",
+        "parent_session_id",
+        "work_unit_id",
+        "attempt",
+        "phase",
+        "plan_fingerprint",
+        "evidence_refs",
+        "artifact_refs",
+    }
+    safe_data = _safe_work_unit_event_value(
+        {key: value for key, value in payload.items() if key not in contract_keys}
+    )
+    safe_payload = {
+        "schema_version": WORK_UNIT_EVENT_SCHEMA_VERSION,
+        "event_id": event_id,
+        "parent_session_id": parent_session_id,
+        "work_unit_id": work_unit_id,
+        "attempt": attempt,
+        "phase": phase,
+        "plan_fingerprint": plan_fingerprint,
+        "evidence_refs": _safe_refs(payload.get("evidence_refs"), WorkUnitEvidenceRef),
+        "artifact_refs": _safe_refs(payload.get("artifact_refs"), WorkUnitArtifactRef),
+        "data": safe_data,
+    }
+    return {**dict(event), "id": event_id, "payload": safe_payload}
 
 
 @dataclass(frozen=True)

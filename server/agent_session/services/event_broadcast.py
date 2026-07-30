@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from agent_session.events import TASK_CONTEXT_INITIALIZED_EVENT
+from agent_session.events import TASK_CONTEXT_INITIALIZED_EVENT, canonicalize_work_unit_event
 from agent_session.execution_plan_events import apply_execution_event_to_session
 from agent_session.models import AgentArtifactResponse, AgentSessionPreferences
 from agent_session.phase_control_events import apply_phase_control_event_to_session
@@ -28,6 +28,7 @@ class EventBroadcastService:
         self.service._event_bus.unsubscribe_global(queue)
 
     def _notify_event(self, session_id: str, event: dict[str, Any]) -> None:
+        event = canonicalize_work_unit_event(event, parent_session_id=session_id)
         apply_execution_event_to_session(self.service.repository, session_id, event)
         apply_phase_control_event_to_session(
             self.service.repository,
