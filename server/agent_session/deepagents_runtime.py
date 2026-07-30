@@ -1376,14 +1376,25 @@ class DeepAgentsSessionRunner:
         ):
             return False
         expected_ids = orchestration.get("work_unit_ids")
-        if not isinstance(expected_ids, list) or not expected_ids or any(not isinstance(item, str) for item in expected_ids):
+        plan_fingerprint = orchestration.get("plan_fingerprint")
+        if (
+            not isinstance(expected_ids, list)
+            or not expected_ids
+            or any(not isinstance(item, str) or not item for item in expected_ids)
+            or len(set(expected_ids)) != len(expected_ids)
+            or not isinstance(plan_fingerprint, str)
+            or not plan_fingerprint
+        ):
             return False
         try:
-            records = self.repository.list_work_unit_records(str(session.get("id") or ""))
+            records = self.repository.list_work_unit_records(
+                str(session.get("id") or ""),
+                plan_fingerprint=plan_fingerprint,
+            )
         except Exception:
             return False
         actual_ids = {str(record.get("id") or "") for record in records if isinstance(record, dict)}
-        return set(expected_ids).issubset(actual_ids)
+        return set(expected_ids) == actual_ids
 
     def _graph_config(self, session: dict[str, Any]) -> dict[str, Any]:
         session_id = str(session.get("id"))

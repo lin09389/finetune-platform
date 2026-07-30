@@ -14,7 +14,10 @@ from agent_session.agent_registry import AgentRegistry
 from agent_session.async_subagents import AsyncSubagentService
 from agent_session.deepagents_checkpoint import get_checkpoint_db_path
 from agent_session.deepagents_events import DeepAgentsEventMapper
-from agent_session.deepagents_runtime import DeepAgentsSessionRunner
+from agent_session.deepagents_runtime import (
+    LOCAL_ASYNC_TOOL_NAMES,
+    DeepAgentsSessionRunner,
+)
 from agent_session.errors import AgentConfigurationError
 from agent_session.events import AgentSessionEventBus
 from agent_session.execution_context import AgentDefinition
@@ -544,8 +547,14 @@ def test_active_durable_work_units_hide_model_delegation_tools(monkeypatch, tmp_
     captured: dict[str, object] = {}
 
     class Repository:
-        def list_work_unit_records(self, session_id: str):
+        def list_work_unit_records(
+            self,
+            session_id: str,
+            *,
+            plan_fingerprint: str | None = None,
+        ):
             assert session_id == "controlled-session"
+            assert plan_fingerprint == "a" * 64
             return [{"id": "wu_inspect"}]
 
     def fake_build_runtime(config):
@@ -574,6 +583,7 @@ def test_active_durable_work_units_hide_model_delegation_tools(monkeypatch, tmp_
                     "phase_boundary_driver": "typed_work_unit.v1",
                     "work_unit_orchestration": {
                         "status": "active",
+                        "plan_fingerprint": "a" * 64,
                         "work_unit_ids": ["wu_inspect"],
                     },
                 },
@@ -639,6 +649,119 @@ def test_unbacked_typed_metadata_does_not_hide_legacy_delegation(monkeypatch, tm
         "update_async_task",
         "cancel_async_task",
     })
+
+
+def test_stale_work_unit_fingerprint_does_not_hide_model_delegation(
+    monkeypatch,
+    tmp_path: Path,
+):
+    captured: dict[str, object] = {}
+
+    class Repository:
+        def list_work_unit_records(
+            self,
+            _session_id: str,
+            *,
+            plan_fingerprint: str | None = None,
+        ):
+            assert plan_fingerprint == "b" * 64
+            return []
+
+    def fake_build_runtime(config):
+        captured["tools"] = config.tools
+        return object()
+
+    monkeypatch.setattr(
+        "agent_session.deepagents_runtime.build_deep_agent_runtime",
+        fake_build_runtime,
+    )
+    monkeypatch.setattr(
+        "agent_session.deepagents_runtime._load_create_deep_agent",
+        lambda: object(),
+    )
+
+    async def model_call(_messages):
+        return json.dumps({"type": "final", "content": "ok"}, ensure_ascii=False)
+
+    runner = DeepAgentsSessionRunner(
+        repository=Repository(),
+        notify_event=lambda *_args: None,
+        model_call=model_call,
+    )
+    asyncio.run(
+        runner._build_graph(
+            {
+                "id": "stale-session",
+                "project_path": str(tmp_path),
+                "provider": "",
+                "model": None,
+                "metadata": {
+                    "task_mode": "build",
+                    "orchestration_mode": "controlled",
+                    "phase_boundary_driver": "typed_work_unit.v1",
+                    "work_unit_orchestration": {
+                        "status": "active",
+                        "plan_fingerprint": "b" * 64,
+                        "work_unit_ids": ["wu_old"],
+                    },
+                },
+            },
+            "陈旧图不能关闭模型委派",
+        )
+    )
+
+    assert {
+        tool.name for tool in captured["tools"]
+    }.issuperset(LOCAL_ASYNC_TOOL_NAMES)
+
+
+def test_shadow_mode_keeps_model_delegation_catalog(monkeypatch, tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    def fake_build_runtime(config):
+        captured["tools"] = config.tools
+        captured["subagents"] = config.subagents
+        captured["system_prompt"] = config.system_prompt
+        return object()
+
+    monkeypatch.setattr(
+        "agent_session.deepagents_runtime.build_deep_agent_runtime",
+        fake_build_runtime,
+    )
+    monkeypatch.setattr(
+        "agent_session.deepagents_runtime._load_create_deep_agent",
+        lambda: object(),
+    )
+
+    async def model_call(_messages):
+        return json.dumps({"type": "final", "content": "ok"}, ensure_ascii=False)
+
+    runner = DeepAgentsSessionRunner(
+        repository=object(),
+        notify_event=lambda *_args: None,
+        model_call=model_call,
+    )
+    asyncio.run(
+        runner._build_graph(
+            {
+                "id": "shadow-session",
+                "project_path": str(tmp_path),
+                "provider": "",
+                "model": None,
+                "metadata": {
+                    "task_mode": "build",
+                    "orchestration_mode": "shadow",
+                },
+            },
+            "保持 Shadow 委派能力",
+        )
+    )
+
+    assert {
+        tool.name for tool in captured["tools"]
+    }.issuperset(LOCAL_ASYNC_TOOL_NAMES)
+    assert captured["subagents"]
+    assert "start_async_task" in str(captured["system_prompt"])
 
 
 def test_deepagents_runtime_registers_training_tools_only_for_train_or_hybrid_build_sessions(monkeypatch, tmp_path: Path):
