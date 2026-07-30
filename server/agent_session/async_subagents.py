@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from copy import deepcopy
@@ -9,15 +12,26 @@ from datetime import datetime
 from typing import Any
 
 from .agent_registry import AgentRegistry
-from .async_subagent_policy import resolve_async_subagent_target
+from .async_subagent_policy import (
+    resolve_async_subagent_target,
+    resolve_work_unit_subagent_target,
+    work_unit_child_tool_intersection,
+)
 from .execution_context import AgentDefinition
 from .permission import default_deepagents_permission_metadata
-from .repository import AgentSessionRepository
+from .repository import AgentSessionRepository, WorkUnitStateConflict
 from .status import (
     ASYNC_SUBTASK_STATUSES,
     ASYNC_SUBTASK_TERMINAL_STATUSES,
     FAILED_SESSION_STATUSES,
     WAITING_SESSION_STATUSES,
+)
+from .work_unit import (
+    WORK_UNIT_RESULT_SCHEMA_VERSION,
+    WorkUnit,
+    WorkUnitResult,
+    parse_work_unit,
+    parse_work_unit_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,6 +90,8 @@ class AsyncSubagentService:
         self._tasks_lock = asyncio.Lock()
         self._semaphore: asyncio.Semaphore | None = None
         self._semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self._work_unit_semaphore: asyncio.Semaphore | None = None
+        self._work_unit_semaphore_loop: asyncio.AbstractEventLoop | None = None
         self.repository = repository
         self.notify_event = notify_event
         self.model_call = model_call
@@ -120,6 +136,113 @@ class AsyncSubagentService:
             notify_parent=False,
         )
         return self.task_response(task)
+
+    async def start_work_unit(
+        self,
+        work_unit: WorkUnit,
+        *,
+        attempt: int,
+    ) -> dict[str, Any]:
+        """Start one orchestrator-owned read-only WorkUnit revision."""
+
+        if not isinstance(work_unit, WorkUnit):
+            raise TypeError("work_unit must be a validated WorkUnit")
+        if attempt < 1 or attempt > work_unit.budget.max_attempts:
+            raise ValueError("WorkUnit attempt is outside its durable budget")
+        parent = self._require_parent(work_unit.parent_session_id)
+        if str(parent.get("agent_id") or "") != "build":
+            raise ValueError("typed child WorkUnits require a Build parent")
+        target = resolve_work_unit_subagent_target(self.agent_registry, work_unit)
+        allowed_tools = work_unit_child_tool_intersection(target, work_unit)
+
+        record = self.repository.create_work_unit_if_absent(work_unit)
+        current_attempt = int(record.get("work_unit_attempt") or 0)
+        if current_attempt == attempt - 1:
+            record = self.repository.advance_work_unit_attempt(
+                work_unit.work_unit_id,
+                expected_attempt=current_attempt,
+                event_id=self._work_unit_event_id(
+                    work_unit.work_unit_id,
+                    attempt,
+                    "attempt_started",
+                ),
+            )
+        elif current_attempt != attempt:
+            raise WorkUnitStateConflict(
+                "requested WorkUnit attempt does not match durable state"
+            )
+
+        status = str(record.get("status") or "")
+        if status == "retrying" and current_attempt == attempt:
+            raise WorkUnitStateConflict(
+                "a failed WorkUnit attempt cannot be restarted without a new revision"
+            )
+        if status == "planned":
+            record = self.repository.transition_work_unit(
+                work_unit.work_unit_id,
+                expected_attempt=attempt,
+                target_status="ready",
+                event_id=self._work_unit_event_id(
+                    work_unit.work_unit_id,
+                    attempt,
+                    "ready",
+                ),
+                event_type="work_unit_ready",
+                payload={"phase": work_unit.phase},
+            )
+            status = "ready"
+        if status not in {"ready", "retrying", "running"}:
+            raise WorkUnitStateConflict(
+                f"WorkUnit cannot start from status {status!r}"
+            )
+
+        child_session_id = str(record.get("child_session_id") or "")
+        if not child_session_id:
+            child = self._create_work_unit_child_session(
+                parent,
+                target,
+                work_unit,
+                attempt=attempt,
+                allowed_tools=allowed_tools,
+            )
+            child_session_id = str(child.get("id") or "")
+            record = self.repository.bind_work_unit_child_once(
+                work_unit.work_unit_id,
+                attempt=attempt,
+                child_session_id=child_session_id,
+                event_id=self._work_unit_event_id(
+                    work_unit.work_unit_id,
+                    attempt,
+                    "child_bound",
+                    child_session_id,
+                ),
+            )
+
+        if str(record.get("status") or "") != "running":
+            record = self.repository.transition_work_unit(
+                work_unit.work_unit_id,
+                expected_attempt=attempt,
+                target_status="running",
+                event_id=self._work_unit_event_id(
+                    work_unit.work_unit_id,
+                    attempt,
+                    "started",
+                ),
+                event_type="work_unit_started",
+                payload={
+                    "phase": work_unit.phase,
+                    "owner": work_unit.owner,
+                },
+                expected_child_session_id=child_session_id,
+            )
+        prompt = self._work_unit_prompt(work_unit, attempt=attempt)
+        await self._schedule_work_unit(
+            work_unit.work_unit_id,
+            child_session_id,
+            prompt,
+            attempt=attempt,
+        )
+        return record
 
     def check_task(self, parent_session_id: str, task_id: str) -> dict[str, Any]:
         task = self._require_task(parent_session_id, task_id)
@@ -276,6 +399,37 @@ class AsyncSubagentService:
                 )
             return True
 
+    async def _schedule_work_unit(
+        self,
+        work_unit_id: str,
+        child_session_id: str,
+        prompt: str,
+        *,
+        attempt: int,
+        recovered: bool = False,
+    ) -> bool:
+        async with self._tasks_lock:
+            running = self._tasks.get(work_unit_id)
+            if running and hasattr(running, "done") and not running.done():
+                return False
+            task = asyncio.create_task(
+                self._run_work_unit(
+                    work_unit_id,
+                    child_session_id,
+                    prompt,
+                    attempt=attempt,
+                    recovered=recovered,
+                )
+            )
+            self._tasks[work_unit_id] = task
+            if hasattr(task, "add_done_callback"):
+                task.add_done_callback(
+                    lambda done: self._tasks.pop(work_unit_id, None)
+                    if self._tasks.get(work_unit_id) is done
+                    else None
+                )
+            return True
+
     async def _run_task(self, task_id: str, child_session_id: str, description: str, *, recovered: bool = False) -> None:
         semaphore = self._semaphore_for_loop()
         async with semaphore:
@@ -370,12 +524,137 @@ class AsyncSubagentService:
                     "async_subtask_failed",
                 )
 
+    async def _run_work_unit(
+        self,
+        work_unit_id: str,
+        child_session_id: str,
+        prompt: str,
+        *,
+        attempt: int,
+        recovered: bool = False,
+    ) -> None:
+        semaphore = self._work_unit_semaphore_for_loop()
+        async with semaphore:
+            record = self.repository.get_work_unit_record(work_unit_id)
+            if not self._work_unit_revision_is_current(
+                record,
+                attempt=attempt,
+                child_session_id=child_session_id,
+            ):
+                self._record_stale_work_unit_result(
+                    work_unit_id,
+                    attempt=attempt,
+                    child_session_id=child_session_id,
+                )
+                return
+            work_unit = parse_work_unit(
+                dict((record.get("input_json") or {}).get("work_unit") or {})
+            )
+            try:
+                from .deepagents_runtime import DeepAgentsSessionRunner
+
+                child_runner = DeepAgentsSessionRunner(
+                    repository=self.repository,
+                    notify_event=self.notify_event,
+                    model_call=self.model_call,
+                    async_subagent_service=None,
+                    interrupt_session=self.interrupt_session,
+                )
+                child = await child_runner.run_prompt(child_session_id, prompt)
+                fresh = self.repository.get_work_unit_record(work_unit_id)
+                if not self._work_unit_revision_is_current(
+                    fresh,
+                    attempt=attempt,
+                    child_session_id=child_session_id,
+                ):
+                    self._record_stale_work_unit_result(
+                        work_unit_id,
+                        attempt=attempt,
+                        child_session_id=child_session_id,
+                    )
+                    return
+                child_status = str(child.get("status") or "")
+                if child_status != "completed":
+                    reason_code = (
+                        "authority_violation"
+                        if child_status in CHILD_WAITING_STATUSES
+                        else "child_failed"
+                    )
+                    self._record_work_unit_failure(
+                        work_unit,
+                        attempt=attempt,
+                        child_session_id=child_session_id,
+                        reason_code=reason_code,
+                        summary=f"Read-only child ended with status {child_status or 'unknown'}.",
+                    )
+                    return
+                try:
+                    result = self._parse_work_unit_result_from_child(
+                        child_session_id,
+                        work_unit=work_unit,
+                        attempt=attempt,
+                    )
+                except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                    self._record_work_unit_failure(
+                        work_unit,
+                        attempt=attempt,
+                        child_session_id=child_session_id,
+                        reason_code="invalid_result",
+                        summary=f"Child returned an invalid WorkUnitResult: {str(exc)[:400]}",
+                    )
+                    return
+                self.repository.transition_work_unit(
+                    work_unit_id,
+                    expected_attempt=attempt,
+                    target_status="completed",
+                    event_id=self._work_unit_event_id(
+                        work_unit_id,
+                        attempt,
+                        "completed",
+                        child_session_id,
+                    ),
+                    event_type="work_unit_completed",
+                    payload={
+                        "phase": work_unit.phase,
+                        "verdict": result.verdict,
+                        "recovered": recovered,
+                    },
+                    result=result,
+                    expected_child_session_id=child_session_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except WorkUnitStateConflict:
+                self._record_stale_work_unit_result(
+                    work_unit_id,
+                    attempt=attempt,
+                    child_session_id=child_session_id,
+                )
+            except Exception as exc:
+                self._record_work_unit_failure(
+                    work_unit,
+                    attempt=attempt,
+                    child_session_id=child_session_id,
+                    reason_code="child_runtime_error",
+                    summary=f"Read-only child failed: {str(exc)[:400]}",
+                )
+
     def _semaphore_for_loop(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
         if self._semaphore is None or self._semaphore_loop is not loop:
             self._semaphore = asyncio.Semaphore(self.max_concurrency)
             self._semaphore_loop = loop
         return self._semaphore
+
+    def _work_unit_semaphore_for_loop(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if (
+            self._work_unit_semaphore is None
+            or self._work_unit_semaphore_loop is not loop
+        ):
+            self._work_unit_semaphore = asyncio.Semaphore(2)
+            self._work_unit_semaphore_loop = loop
+        return self._work_unit_semaphore
 
     def _create_child_session(self, parent: dict[str, Any], target: AgentDefinition, task_id: str, revision: int) -> dict[str, Any]:
         parent_metadata = dict(parent.get("metadata") or {})
@@ -397,6 +676,299 @@ class AsyncSubagentService:
                     "async_subagent": True,
                 },
             }
+        )
+
+    def _create_work_unit_child_session(
+        self,
+        parent: dict[str, Any],
+        target: AgentDefinition,
+        work_unit: WorkUnit,
+        *,
+        attempt: int,
+        allowed_tools: tuple[str, ...],
+    ) -> dict[str, Any]:
+        child_session_id = self._work_unit_child_session_id(
+            work_unit.work_unit_id,
+            attempt,
+        )
+        parent_metadata = dict(parent.get("metadata") or {})
+        projection = {
+            "schema_version": "agent.execution.phase_projection.v1",
+            "phase": work_unit.phase,
+            "routing_mode": "controlled",
+            "application": "next_runtime_contract",
+            "allowed_tools": list(allowed_tools),
+            "denied_tools": [],
+            "blocked_reasons": [],
+            "goal_plan_scope_hints": [
+                scope.path for scope in work_unit.file_scopes
+            ],
+            "tightening_proof": {
+                "phase_boundary_driver": "typed_work_unit.v1",
+                "work_unit_authority": "read_only",
+                "nested_delegation": False,
+            },
+            "runtime_bound": False,
+        }
+        metadata = {
+            **self._child_inherited_metadata(parent_metadata),
+            **default_deepagents_permission_metadata("read_only"),
+            "orchestration_mode": "controlled",
+            "phase_boundary_driver": "typed_work_unit.v1",
+            "phase_tool_projection": projection,
+            "parent_session_id": parent.get("id"),
+            "work_unit_id": work_unit.work_unit_id,
+            "work_unit_attempt": attempt,
+            "plan_fingerprint": work_unit.plan_fingerprint,
+            "work_unit_owner": work_unit.owner,
+            "work_unit_file_scopes": [
+                scope.model_dump(mode="json") for scope in work_unit.file_scopes
+            ],
+            "work_unit_tool_projection": work_unit.tool_projection.model_dump(
+                mode="json"
+            ),
+            "async_subagent": True,
+            "typed_work_unit": True,
+        }
+        existing = self.repository.get_session(child_session_id)
+        if existing is not None:
+            existing_metadata = dict(existing.get("metadata") or {})
+            if (
+                existing.get("agent_id") != target.id
+                or existing.get("project_path") != parent.get("project_path")
+                or existing_metadata.get("work_unit_id") != work_unit.work_unit_id
+                or existing_metadata.get("work_unit_attempt") != attempt
+            ):
+                raise WorkUnitStateConflict(
+                    "deterministic child session ID has conflicting content"
+                )
+            return existing
+        try:
+            return self.repository.create_session(
+                {
+                    "id": child_session_id,
+                    "chat_session_id": parent.get("chat_session_id"),
+                    "agent_id": target.id,
+                    "status": "running",
+                    "title": f"{target.name} WorkUnit {work_unit.title}",
+                    "project_path": parent.get("project_path"),
+                    "provider": parent.get("provider"),
+                    "model": parent.get("model"),
+                    "metadata": metadata,
+                }
+            )
+        except sqlite3.IntegrityError:
+            concurrent = self.repository.get_session(child_session_id)
+            if concurrent is None:
+                raise
+            return concurrent
+
+    def _record_work_unit_failure(
+        self,
+        work_unit: WorkUnit,
+        *,
+        attempt: int,
+        child_session_id: str,
+        reason_code: str,
+        summary: str,
+    ) -> None:
+        payload = {
+            "reason_code": reason_code,
+            "summary": summary,
+            "phase": work_unit.phase,
+        }
+        try:
+            if attempt < work_unit.budget.max_attempts:
+                self.repository.transition_work_unit(
+                    work_unit.work_unit_id,
+                    expected_attempt=attempt,
+                    target_status="retrying",
+                    event_id=self._work_unit_event_id(
+                        work_unit.work_unit_id,
+                        attempt,
+                        "retrying",
+                        child_session_id,
+                    ),
+                    event_type="work_unit_retrying",
+                    payload=payload,
+                    expected_child_session_id=child_session_id,
+                )
+                return
+            degraded_result = WorkUnitResult(
+                schema_version=WORK_UNIT_RESULT_SCHEMA_VERSION,
+                work_unit_id=work_unit.work_unit_id,
+                attempt=attempt,
+                verdict="degraded",
+                summary=summary,
+                diagnostic=payload,
+            )
+            self.repository.transition_work_unit(
+                work_unit.work_unit_id,
+                expected_attempt=attempt,
+                target_status="degraded",
+                event_id=self._work_unit_event_id(
+                    work_unit.work_unit_id,
+                    attempt,
+                    "degraded",
+                    child_session_id,
+                ),
+                event_type="work_unit_degraded",
+                payload=payload,
+                result=degraded_result,
+                expected_child_session_id=child_session_id,
+            )
+        except WorkUnitStateConflict:
+            self._record_stale_work_unit_result(
+                work_unit.work_unit_id,
+                attempt=attempt,
+                child_session_id=child_session_id,
+            )
+
+    def _record_stale_work_unit_result(
+        self,
+        work_unit_id: str,
+        *,
+        attempt: int,
+        child_session_id: str,
+    ) -> None:
+        try:
+            self.repository.add_work_unit_event_once(
+                event_id=self._work_unit_event_id(
+                    work_unit_id,
+                    attempt,
+                    "stale_result",
+                    child_session_id,
+                ),
+                work_unit_id=work_unit_id,
+                attempt=attempt,
+                event_type="work_unit_stale_result_ignored",
+                payload={"child_session_id": child_session_id},
+            )
+        except WorkUnitStateConflict:
+            logger.debug(
+                "Ignored stale WorkUnit result for missing or incompatible %s",
+                work_unit_id,
+            )
+
+    def _parse_work_unit_result_from_child(
+        self,
+        child_session_id: str,
+        *,
+        work_unit: WorkUnit,
+        attempt: int,
+    ) -> WorkUnitResult:
+        last_error: Exception | None = None
+        for part in reversed(self.repository.list_parts(child_session_id)):
+            if part.get("type") not in {"summary", "text"}:
+                continue
+            content = str(part.get("content") or "").strip()
+            if not content:
+                continue
+            try:
+                raw = self._extract_json_object(content)
+                result = parse_work_unit_result(raw)
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                last_error = exc
+                continue
+            if (
+                result.work_unit_id != work_unit.work_unit_id
+                or result.attempt != attempt
+            ):
+                raise ValueError("WorkUnitResult identity or attempt is stale")
+            return result
+        raise ValueError("child did not produce a valid WorkUnitResult") from last_error
+
+    @staticmethod
+    def _extract_json_object(content: str) -> object:
+        candidate = content.strip()
+        if candidate.startswith("```") and candidate.endswith("```"):
+            lines = candidate.splitlines()
+            candidate = "\n".join(lines[1:-1]).strip()
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            decoder = json.JSONDecoder()
+            for index, character in enumerate(candidate):
+                if character != "{":
+                    continue
+                try:
+                    value, _end = decoder.raw_decode(candidate[index:])
+                except json.JSONDecodeError:
+                    continue
+                return value
+            raise
+
+    @staticmethod
+    def _work_unit_revision_is_current(
+        record: dict[str, Any] | None,
+        *,
+        attempt: int,
+        child_session_id: str,
+    ) -> bool:
+        return bool(
+            record
+            and int(record.get("work_unit_attempt") or 0) == attempt
+            and str(record.get("child_session_id") or "") == child_session_id
+            and str(record.get("status") or "") == "running"
+        )
+
+    @staticmethod
+    def _work_unit_child_session_id(
+        work_unit_id: str,
+        attempt: int,
+    ) -> str:
+        digest = hashlib.sha256(
+            f"{work_unit_id}\x00{attempt}".encode()
+        ).hexdigest()
+        return f"ags_wu_{digest[:32]}"
+
+    @staticmethod
+    def _work_unit_event_id(
+        work_unit_id: str,
+        attempt: int,
+        event_type: str,
+        child_session_id: str | None = None,
+    ) -> str:
+        digest = hashlib.sha256(
+            (
+                f"{work_unit_id}\x00{attempt}\x00{event_type}\x00"
+                f"{child_session_id or ''}"
+            ).encode()
+        ).hexdigest()
+        return f"wue_{digest}"
+
+    @staticmethod
+    def _work_unit_prompt(
+        work_unit: WorkUnit,
+        *,
+        attempt: int,
+    ) -> str:
+        scopes = ", ".join(scope.path for scope in work_unit.file_scopes)
+        verification = json.dumps(
+            [
+                item.model_dump(mode="json")
+                for item in work_unit.verification_requirements
+            ],
+            ensure_ascii=False,
+        )
+        artifacts = json.dumps(
+            [item.model_dump(mode="json") for item in work_unit.expected_artifacts],
+            ensure_ascii=False,
+        )
+        return (
+            "Complete this read-only WorkUnit. Do not modify files, execute "
+            "commands, request approval, or delegate another agent.\n"
+            f"WorkUnit ID: {work_unit.work_unit_id}\n"
+            f"Attempt: {attempt}\n"
+            f"Phase: {work_unit.phase}\n"
+            f"Read-only scope: {scopes}\n"
+            f"Instruction: {work_unit.instruction}\n"
+            f"Verification requirements: {verification}\n"
+            f"Expected safe artifacts: {artifacts}\n"
+            "Your final response must be one JSON object matching "
+            "agent.work_unit.result.v1 with work_unit_id and attempt unchanged. "
+            "Include verdict, summary, findings, evidence_refs, artifact_refs, "
+            "recommended_next_phase, and diagnostic. Do not include hidden reasoning."
         )
 
     @staticmethod

@@ -116,6 +116,7 @@ def test_agent_session_tool_platform_consumers_are_white_listed() -> None:
     assert consumers == {
         "execution_context.py",
         "agent_registry.py",
+        "async_subagent_policy.py",
         "permission.py",
         "deepagents_events.py",
         "deepagents_runtime.py",
