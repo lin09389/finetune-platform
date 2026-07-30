@@ -18,7 +18,10 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from .agent_registry import AgentRegistry
-from .async_subagent_policy import async_subagent_manifest_for_agent
+from .async_subagent_policy import (
+    async_subagent_manifest_for_agent,
+    model_delegation_allowed,
+)
 from .async_subagents import AsyncSubagentService
 from .deepagents_checkpoint import get_checkpoint_db_path
 from .deepagents_events import DeepAgentsEventMapper
@@ -773,23 +776,33 @@ class DeepAgentsSessionRunner:
         )
         if checkpointer is None:
             checkpointer = await self._get_checkpointer()
+        delegation_enabled = self._model_delegation_enabled_for_session(session)
         contract = AgentRuntimeContract.for_agent_session(
             session={**session, "metadata": metadata},
             goal=prompt,
             model=model,
             agent_registry=self.agent_registry,
-            tools=self._local_async_tools_for_session(session),
+            tools=self._local_async_tools_for_session(
+                session,
+                model_delegation_enabled=delegation_enabled,
+            ),
             middleware=[
                 *trajectory_middleware,
                 *permission_policy.tool_constraint_middleware(DEEPAGENTS_BUILTIN_TOOLS, logger),
             ],
-            subagents=self._subagents_for_agent(agent_id, model, metadata),
+            subagents=self._subagents_for_agent(
+                agent_id,
+                model,
+                metadata,
+                model_delegation_enabled=delegation_enabled,
+            ),
             checkpointer=checkpointer,
             work_unit_scope=work_unit_scope,
             work_unit_allowed_tools=self._work_unit_allowed_tools(
                 session_id,
                 work_unit_scope,
             ),
+            model_delegation_enabled=delegation_enabled,
         )
         if contract.orchestration_mode == "controlled":
             contract = self._apply_controlled_cutover(contract, session_id, project_path, agent_id, metadata)
@@ -1141,7 +1154,12 @@ class DeepAgentsSessionRunner:
             "不要只解释计划，必须实际执行验证。"
         )
 
-    def _local_async_tools_for_session(self, session: dict[str, Any]) -> list[Any]:
+    def _local_async_tools_for_session(
+        self,
+        session: dict[str, Any],
+        *,
+        model_delegation_enabled: bool = True,
+    ) -> list[Any]:
         agent_id = str(session.get("agent_id") or "build")
         agent = self.agent_registry.get(agent_id)
         manifest = async_subagent_manifest_for_agent(self.agent_registry, agent)
@@ -1150,7 +1168,7 @@ class DeepAgentsSessionRunner:
 
         session_id = str(session.get("id"))
         tools: list[Any] = []
-        if manifest.enabled:
+        if manifest.enabled and model_delegation_enabled:
             service = self._async_subagent_service()
 
         async def start_async_task(subagent_type: str, description: str) -> str:
@@ -1188,7 +1206,7 @@ class DeepAgentsSessionRunner:
                 result = {"status": "not_found", "task_id": task_id, "error": str(exc)}
             return self._json_tool_result(result)
 
-        if manifest.enabled:
+        if manifest.enabled and model_delegation_enabled:
             available = manifest.available_label()
             tools.extend(
                 [
@@ -1300,9 +1318,16 @@ class DeepAgentsSessionRunner:
             # Trace enrichment must never break graph construction.
             pass
 
-    def _subagents_for_agent(self, agent_id: str, model: Any, metadata: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    def _subagents_for_agent(
+        self,
+        agent_id: str,
+        model: Any,
+        metadata: dict[str, Any] | None = None,
+        *,
+        model_delegation_enabled: bool = True,
+    ) -> list[dict[str, Any]]:
         agent = self.agent_registry.get(agent_id)
-        if not agent or not agent.can_delegate:
+        if not model_delegation_enabled or not agent or not agent.can_delegate:
             return []
         subagents: list[dict[str, Any]] = []
         for target_id in agent.handoff_targets:
@@ -1326,6 +1351,39 @@ class DeepAgentsSessionRunner:
             "permissions": permission_policy.filesystem_permissions(),
             "interrupt_on": permission_policy.interrupt_on(),
         }
+
+    def _model_delegation_enabled_for_session(self, session: dict[str, Any]) -> bool:
+        metadata = dict(session.get("metadata") or {})
+        if not model_delegation_allowed(metadata):
+            return False
+        return not self._has_active_durable_work_unit_orchestration(session, metadata)
+
+    def _has_active_durable_work_unit_orchestration(
+        self,
+        session: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> bool:
+        """Verify typed activation against persisted graph facts, not request metadata."""
+
+        orchestration = metadata.get("work_unit_orchestration")
+        if (
+            str(session.get("agent_id") or "build") != "build"
+            or str(metadata.get("task_mode") or "").lower() != "build"
+            or str(metadata.get("orchestration_mode") or "").lower() != "controlled"
+            or metadata.get("phase_boundary_driver") != "typed_work_unit.v1"
+            or not isinstance(orchestration, dict)
+            or orchestration.get("status") != "active"
+        ):
+            return False
+        expected_ids = orchestration.get("work_unit_ids")
+        if not isinstance(expected_ids, list) or not expected_ids or any(not isinstance(item, str) for item in expected_ids):
+            return False
+        try:
+            records = self.repository.list_work_unit_records(str(session.get("id") or ""))
+        except Exception:
+            return False
+        actual_ids = {str(record.get("id") or "") for record in records if isinstance(record, dict)}
+        return set(expected_ids).issubset(actual_ids)
 
     def _graph_config(self, session: dict[str, Any]) -> dict[str, Any]:
         session_id = str(session.get("id"))

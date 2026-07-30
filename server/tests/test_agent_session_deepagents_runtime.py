@@ -540,6 +540,107 @@ def test_deepagents_runtime_registers_local_async_tools(monkeypatch, tmp_path: P
     assert captured["middleware"][0].__class__.__name__ == "TrajectoryGuardMiddleware"
 
 
+def test_active_durable_work_units_hide_model_delegation_tools(monkeypatch, tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    class Repository:
+        def list_work_unit_records(self, session_id: str):
+            assert session_id == "controlled-session"
+            return [{"id": "wu_inspect"}]
+
+    def fake_build_runtime(config):
+        captured["tools"] = config.tools
+        captured["subagents"] = config.subagents
+        captured["system_prompt"] = config.system_prompt
+        return object()
+
+    monkeypatch.setattr("agent_session.deepagents_runtime.build_deep_agent_runtime", fake_build_runtime)
+    monkeypatch.setattr("agent_session.deepagents_runtime._load_create_deep_agent", lambda: object())
+
+    async def model_call(_messages):
+        return json.dumps({"type": "final", "content": "ok"}, ensure_ascii=False)
+
+    runner = DeepAgentsSessionRunner(repository=Repository(), notify_event=lambda *_args: None, model_call=model_call)
+    graph = asyncio.run(
+        runner._build_graph(
+            {
+                "id": "controlled-session",
+                "project_path": str(tmp_path),
+                "provider": "",
+                "model": None,
+                "metadata": {
+                    "task_mode": "build",
+                    "orchestration_mode": "controlled",
+                    "phase_boundary_driver": "typed_work_unit.v1",
+                    "work_unit_orchestration": {
+                        "status": "active",
+                        "work_unit_ids": ["wu_inspect"],
+                    },
+                },
+            },
+            "执行受控 WorkUnit",
+        )
+    )
+
+    assert graph is not None
+    assert not {tool.name for tool in captured["tools"]} & {
+        "start_async_task",
+        "check_async_task",
+        "list_async_tasks",
+        "update_async_task",
+        "cancel_async_task",
+    }
+    assert captured["subagents"] == []
+    assert "start_async_task" not in str(captured["system_prompt"])
+
+
+def test_unbacked_typed_metadata_does_not_hide_legacy_delegation(monkeypatch, tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    class Repository:
+        def list_work_unit_records(self, _session_id: str):
+            return []
+
+    def fake_build_runtime(config):
+        captured["tools"] = config.tools
+        return object()
+
+    monkeypatch.setattr("agent_session.deepagents_runtime.build_deep_agent_runtime", fake_build_runtime)
+    monkeypatch.setattr("agent_session.deepagents_runtime._load_create_deep_agent", lambda: object())
+
+    async def model_call(_messages):
+        return json.dumps({"type": "final", "content": "ok"}, ensure_ascii=False)
+
+    runner = DeepAgentsSessionRunner(repository=Repository(), notify_event=lambda *_args: None, model_call=model_call)
+    asyncio.run(
+        runner._build_graph(
+            {
+                "id": "unbacked-session",
+                "project_path": str(tmp_path),
+                "provider": "",
+                "model": None,
+                "metadata": {
+                    "task_mode": "build",
+                    "orchestration_mode": "controlled",
+                    "phase_boundary_driver": "typed_work_unit.v1",
+                    "work_unit_orchestration": {"status": "active", "work_unit_ids": ["wu_missing"]},
+                },
+            },
+            "没有持久化图的受控会话",
+        )
+    )
+
+    assert {
+        tool.name for tool in captured["tools"]
+    }.issuperset({
+        "start_async_task",
+        "check_async_task",
+        "list_async_tasks",
+        "update_async_task",
+        "cancel_async_task",
+    })
+
+
 def test_deepagents_runtime_registers_training_tools_only_for_train_or_hybrid_build_sessions(monkeypatch, tmp_path: Path):
     captured: dict[str, object] = {}
 

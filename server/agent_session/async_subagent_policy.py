@@ -20,6 +20,18 @@ ASYNC_SUBAGENT_TOOL_NAMES = frozenset(
 )
 
 
+def model_delegation_allowed(metadata: dict[str, object] | None) -> bool:
+    """Whether a model-visible runtime may create delegated subagents.
+
+    Typed Explore/Review sessions are created by the platform with
+    ``async_subagent`` metadata.  They are read-only leaves of the durable
+    WorkUnit graph and therefore may never receive model delegation tools or
+    nested DeepAgents subagent aliases.
+    """
+
+    return not bool((metadata or {}).get("async_subagent"))
+
+
 @dataclass(frozen=True)
 class AsyncSubagentTarget:
     id: str
@@ -162,6 +174,7 @@ __all__ = [
     "AsyncSubagentManifest",
     "AsyncSubagentTarget",
     "async_subagent_manifest_for_agent",
+    "model_delegation_allowed",
     "resolve_async_subagent_target",
     "resolve_work_unit_subagent_target",
     "work_unit_child_tool_intersection",

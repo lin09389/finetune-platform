@@ -53,6 +53,18 @@ def test_milestone_one_adds_no_agent_session_approval_state_machine() -> None:
     assert prohibited.isdisjoint(found)
 
 
+def test_typed_work_unit_orchestration_keeps_one_loop_and_blocks_child_delegation() -> None:
+    agent_session = SERVER / "agent_session"
+    runtime_factory = _source(agent_session / "runtime_factory.py")
+    orchestrator = _source(agent_session / "subagent_orchestrator.py")
+    policy = _source(agent_session / "async_subagent_policy.py")
+
+    assert runtime_factory.count("from deepagents import create_deep_agent") == 1
+    assert "AsyncSubagentService" in orchestrator
+    assert "model_delegation_allowed" in policy
+    assert '"async_subagent"' in policy
+
+
 def test_tool_platform_production_package_has_only_expected_files() -> None:
     expected = {
         "__init__.py",

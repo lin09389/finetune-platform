@@ -194,6 +194,7 @@ class AgentRuntimeContract:
         checkpointer: Any,
         work_unit_scope: WorkUnitRunScope | None = None,
         work_unit_allowed_tools: frozenset[str] | None = None,
+        model_delegation_enabled: bool = True,
     ) -> AgentRuntimeContract:
         _ = goal
         session_id = str(session.get("id"))
@@ -249,7 +250,12 @@ class AgentRuntimeContract:
             session_id=session_id,
             project_path=project_path,
             model=model,
-            system_prompt=build_system_prompt(agent_registry, agent, metadata=metadata),
+            system_prompt=build_system_prompt(
+                agent_registry,
+                agent,
+                metadata=metadata,
+                model_delegation_enabled=model_delegation_enabled,
+            ),
             memory=runtime_policy.memory_files,
             checkpointer=checkpointer,
             user_id=user_id,
@@ -400,6 +406,7 @@ def system_prompt_sections(
     agent: AgentDefinition | None,
     *,
     metadata: dict[str, Any] | None = None,
+    model_delegation_enabled: bool = True,
 ) -> list[str]:
     sections: list[str] = []
     if agent:
@@ -407,7 +414,11 @@ def system_prompt_sections(
         if prompt:
             sections.append(prompt)
     sections.extend(platform_prompt_sections(agent))
-    async_section = async_subagent_prompt(agent_registry, agent)
+    async_section = async_subagent_prompt(
+        agent_registry,
+        agent,
+        model_delegation_enabled=model_delegation_enabled,
+    )
     if async_section:
         sections.append(async_section)
     if metadata:
@@ -424,13 +435,26 @@ def build_system_prompt(
     agent: AgentDefinition | None,
     *,
     metadata: dict[str, Any] | None = None,
+    model_delegation_enabled: bool = True,
 ) -> str:
-    return "\n\n".join(system_prompt_sections(agent_registry, agent, metadata=metadata))
+    return "\n\n".join(
+        system_prompt_sections(
+            agent_registry,
+            agent,
+            metadata=metadata,
+            model_delegation_enabled=model_delegation_enabled,
+        )
+    )
 
 
-def async_subagent_prompt(agent_registry: AgentRegistry, agent: AgentDefinition | None) -> str:
+def async_subagent_prompt(
+    agent_registry: AgentRegistry,
+    agent: AgentDefinition | None,
+    *,
+    model_delegation_enabled: bool = True,
+) -> str:
     manifest = async_subagent_manifest_for_agent(agent_registry, agent)
-    if not agent or not manifest.enabled:
+    if not model_delegation_enabled or not agent or not manifest.enabled:
         return ""
     enabled_tools = set(agent.tools or [])
     if not ASYNC_SUBAGENT_TOOL_NAMES.issubset(enabled_tools):
