@@ -17,6 +17,7 @@ from agent_session.runtime_contract import (
     AgentRuntimeContract,
     resolve_orchestration_mode,
 )
+from agent_session.work_unit import WorkUnitRunScope
 from tool_platform.adapters.deepagents import (
     CONTROLLED_MODE_EXCLUSION_SET,
     controlled_mode_exclusion_set,
@@ -672,6 +673,42 @@ def test_controlled_cutover_applies_inspect_phase_gateway_filter(tmp_path: Path)
     assert "workspace.write_file" not in gateway_names
     assert "workspace.edit_file" not in gateway_names
     assert "workspace.execute" not in gateway_names
+
+
+def test_controlled_cutover_intersects_work_unit_tool_projection(tmp_path: Path):
+    from agent_session.deepagents_runtime import DeepAgentsSessionRunner
+
+    runner = DeepAgentsSessionRunner.__new__(DeepAgentsSessionRunner)
+    runner.repository = _FakeRepo()
+    runner.notify_event = lambda *_a, **_k: None
+    runner.agent_registry = AgentRegistry()
+    metadata = {
+        "orchestration_mode": "controlled",
+        "autonomy_mode": "safe_auto",
+    }
+    contract = _contract(metadata=metadata, project_path=str(tmp_path))
+    contract = contract.__class__(
+        **{
+            **contract.__dict__,
+            "work_unit_scope": WorkUnitRunScope(
+                work_unit_id="wu_cutoverscope01",
+                attempt=1,
+                phase="implement",
+            ),
+            "work_unit_allowed_tools": frozenset({"workspace.read_file"}),
+        }
+    )
+
+    patched = runner._apply_controlled_cutover(
+        contract,
+        "ctrl-session",
+        str(tmp_path),
+        "build",
+        metadata,
+    )
+
+    gateway_names = {getattr(tool, "name", "") for tool in patched.tools or []}
+    assert gateway_names == {"workspace.read_file"}
 
 
 def test_gateway_tool_structures_empty_allowlist_exposes_no_tools():

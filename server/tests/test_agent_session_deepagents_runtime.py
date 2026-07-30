@@ -32,9 +32,135 @@ from agent_session.runtime_contract import AgentRuntimeContract
 from agent_session.runtime_factory import DeepAgentsRuntimeFactory
 from agent_session.service import AgentSessionService
 from agent_session.session_state_machine import AgentSessionStateMachine
+from agent_session.work_unit import (
+    WORK_UNIT_RESULT_SCHEMA_VERSION,
+    WORK_UNIT_RUN_SCOPE_SCHEMA_VERSION,
+    WORK_UNIT_SCHEMA_VERSION,
+    WorkUnit,
+    WorkUnitResult,
+    WorkUnitRunScope,
+)
 from fastapi import BackgroundTasks
 
 from core.config import settings
+
+
+def _parent_work_unit(*, phase: str, unit_id: str) -> WorkUnit:
+    return WorkUnit.model_validate(
+        {
+            "schema_version": WORK_UNIT_SCHEMA_VERSION,
+            "work_unit_id": unit_id,
+            "parent_session_id": "scoped-parent",
+            "plan_fingerprint": "a" * 64,
+            "candidate_id": unit_id.removeprefix("wu_"),
+            "phase": phase,
+            "owner": "parent_build",
+            "title": f"{phase} scope",
+            "instruction": f"Complete the {phase} scope.",
+            "dependencies": [],
+            "file_scopes": [
+                {"path": "server/agent_session", "mode": "read_write"}
+            ],
+            "tool_projection": {
+                "catalog_fingerprint": "b" * 64,
+                "allowed_tools": ["workspace.read_file", "workspace.edit_file"],
+                "facts": {"phase": phase},
+            },
+            "budget": {
+                "max_attempts": 3,
+                "max_model_calls": 12,
+                "timeout_seconds": 300,
+                "concurrency_class": "parent_serial",
+            },
+            "verification_requirements": [],
+            "expected_artifacts": [],
+            "retry_policy": {
+                "max_retries": 2,
+                "retry_all_failures": True,
+            },
+            "cancellation": {
+                "cascade_on_parent_cancel": True,
+                "cancel_on_stale_plan": True,
+            },
+        },
+        strict=True,
+    )
+
+
+def _prepare_running_parent_unit(
+    repository: AgentSessionRepository,
+    unit: WorkUnit,
+) -> None:
+    repository.create_work_unit_if_absent(unit)
+    repository.advance_work_unit_attempt(
+        unit.work_unit_id,
+        expected_attempt=0,
+        event_id=f"{unit.work_unit_id}-attempt-1",
+    )
+    repository.transition_work_unit(
+        unit.work_unit_id,
+        expected_attempt=1,
+        target_status="ready",
+        event_id=f"{unit.work_unit_id}-ready-1",
+        event_type="work_unit_ready",
+        payload={},
+    )
+    repository.transition_work_unit(
+        unit.work_unit_id,
+        expected_attempt=1,
+        target_status="running",
+        event_id=f"{unit.work_unit_id}-running-1",
+        event_type="work_unit_started",
+        payload={},
+    )
+
+
+def _degraded_review_work_unit(*, unit_id: str) -> WorkUnit:
+    return WorkUnit.model_validate(
+        {
+            **_parent_work_unit(phase="review", unit_id=unit_id).model_dump(
+                mode="json"
+            ),
+            "owner": "review_child",
+            "file_scopes": [{"path": "server/agent_session", "mode": "read"}],
+            "tool_projection": {
+                "catalog_fingerprint": "b" * 64,
+                "allowed_tools": ["workspace.read_file"],
+                "facts": {"phase": "review"},
+            },
+            "budget": {
+                "max_attempts": 3,
+                "max_model_calls": 12,
+                "timeout_seconds": 300,
+                "concurrency_class": "readonly_parallel",
+            },
+        },
+        strict=True,
+    )
+
+
+def _prepare_degraded_review_unit(
+    repository: AgentSessionRepository,
+    unit: WorkUnit,
+) -> None:
+    _prepare_running_parent_unit(repository, unit)
+    result = WorkUnitResult(
+        schema_version=WORK_UNIT_RESULT_SCHEMA_VERSION,
+        work_unit_id=unit.work_unit_id,
+        attempt=1,
+        verdict="degraded",
+        summary="Review child exhausted its retry budget.",
+        recommended_next_phase="review",
+    )
+    repository.transition_work_unit(
+        unit.work_unit_id,
+        expected_attempt=1,
+        target_status="degraded",
+        event_id=f"{unit.work_unit_id}-degraded-1",
+        event_type="work_unit_degraded",
+        payload={"reason_code": "retry_exhausted"},
+        result=result,
+    )
 
 
 def test_runtime_contract_enforces_agent_launch_modes(tmp_path: Path):
@@ -2858,3 +2984,427 @@ def test_create_session_metadata_cannot_pregrant_tool_trust(tmp_path: Path):
         assert metadata["deepagents_interrupt_on"] is False
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
+@pytest.mark.asyncio
+async def test_run_prompt_characterization_finalizes_session_and_summary(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    repository = AgentSessionRepository(str(tmp_path / "finalization.db"))
+    session = repository.create_session(
+        {
+            "id": "scoped-parent",
+            "agent_id": "build",
+            "status": "running",
+            "title": "Build",
+            "project_path": str(tmp_path),
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "metadata": {"task_mode": "build"},
+        }
+    )
+    emitted = []
+    runner = DeepAgentsSessionRunner(
+        repository=repository,
+        notify_event=lambda _session_id, event: emitted.append(event),
+        model_call=lambda _messages: "ok",
+    )
+
+    class Graph:
+        async def astream_events(self, payload, *, config, version):
+            _ = payload, config, version
+            yield {"event": "on_chain_end", "data": {"output": {}}}
+
+    @contextlib.asynccontextmanager
+    async def open_checkpointer():
+        yield object()
+
+    async def build_graph(_session, _prompt, *, checkpointer=None, **_kwargs):
+        _ = checkpointer
+        return Graph()
+
+    async def complete_requirements(*_args, **_kwargs):
+        return True, ""
+
+    monkeypatch.setattr(runner, "_open_checkpointer", open_checkpointer)
+    monkeypatch.setattr(runner, "_build_graph", build_graph)
+    monkeypatch.setattr(
+        runner,
+        "_complete_trajectory_requirements",
+        complete_requirements,
+    )
+    monkeypatch.setattr(runner, "_extract_summary", lambda _event: "normal done")
+
+    result = await runner.run_prompt(session["id"], "Complete the task.")
+
+    assert result["status"] == "completed"
+    assert any(event["event_type"] == "summary_completed" for event in emitted)
+
+
+@pytest.mark.asyncio
+async def test_scoped_non_deliver_run_completes_unit_without_finalizing_session(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    repository = AgentSessionRepository(str(tmp_path / "scoped-run.db"))
+    session = repository.create_session(
+        {
+            "id": "scoped-parent",
+            "agent_id": "build",
+            "status": "running",
+            "title": "Build",
+            "project_path": str(tmp_path),
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "metadata": {
+                "task_mode": "build",
+                "orchestration_mode": "controlled",
+                "autonomy_mode": "safe_auto",
+            },
+        }
+    )
+    unit = _parent_work_unit(phase="implement", unit_id="wu_scopedimpl01")
+    repository.create_work_unit_if_absent(unit)
+    repository.advance_work_unit_attempt(
+        unit.work_unit_id,
+        expected_attempt=0,
+        event_id="attempt-1",
+    )
+    repository.transition_work_unit(
+        unit.work_unit_id,
+        expected_attempt=1,
+        target_status="ready",
+        event_id="ready-1",
+        event_type="work_unit_ready",
+        payload={},
+    )
+    repository.transition_work_unit(
+        unit.work_unit_id,
+        expected_attempt=1,
+        target_status="running",
+        event_id="running-1",
+        event_type="work_unit_started",
+        payload={},
+    )
+    emitted = []
+    runner = DeepAgentsSessionRunner(
+        repository=repository,
+        notify_event=lambda _session_id, event: emitted.append(event),
+        model_call=lambda _messages: "ok",
+    )
+
+    class Graph:
+        async def astream_events(self, payload, *, config, version):
+            _ = payload, config, version
+            yield {"event": "on_chain_end", "data": {"output": {}}}
+
+    @contextlib.asynccontextmanager
+    async def open_checkpointer():
+        yield object()
+
+    async def build_graph(
+        _session,
+        _prompt,
+        *,
+        checkpointer=None,
+        work_unit_scope=None,
+    ):
+        _ = checkpointer
+        assert work_unit_scope is not None
+        assert work_unit_scope.work_unit_id == unit.work_unit_id
+        return Graph()
+
+    async def complete_requirements(*_args, **_kwargs):
+        return True, ""
+
+    monkeypatch.setattr(runner, "_open_checkpointer", open_checkpointer)
+    monkeypatch.setattr(runner, "_build_graph", build_graph)
+    monkeypatch.setattr(
+        runner,
+        "_complete_trajectory_requirements",
+        complete_requirements,
+    )
+    monkeypatch.setattr(runner, "_extract_summary", lambda _event: "scope done")
+    scope = WorkUnitRunScope(
+        schema_version=WORK_UNIT_RUN_SCOPE_SCHEMA_VERSION,
+        work_unit_id=unit.work_unit_id,
+        attempt=1,
+        phase="implement",
+        finalize_session=False,
+    )
+    assert runner._work_unit_allowed_tools(session["id"], scope) == frozenset(
+        {"workspace.read_file", "workspace.edit_file"}
+    )
+
+    result = await runner.run_work_unit(
+        session["id"],
+        unit.instruction,
+        scope=scope,
+    )
+
+    assert result is not None
+    assert result.work_unit_id == unit.work_unit_id
+    assert repository.get_session(session["id"])["status"] == "running"
+    assert repository.get_work_unit_record(unit.work_unit_id)["status"] == "completed"
+    assert not any(event["event_type"] == "summary_completed" for event in emitted)
+    scoped = next(
+        event for event in emitted if event["event_type"] == "work_unit_scope_completed"
+    )
+    assert scoped["payload"]["work_unit_id"] == unit.work_unit_id
+    assert scoped["payload"]["attempt"] == 1
+
+
+@pytest.mark.asyncio
+async def test_scoped_deliver_is_the_only_scope_that_finalizes_session(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    repository = AgentSessionRepository(str(tmp_path / "scoped-deliver.db"))
+    session = repository.create_session(
+        {
+            "id": "scoped-parent",
+            "agent_id": "build",
+            "status": "running",
+            "title": "Build",
+            "project_path": str(tmp_path),
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "metadata": {
+                "task_mode": "build",
+                "orchestration_mode": "controlled",
+                "autonomy_mode": "safe_auto",
+            },
+        }
+    )
+    unit = _parent_work_unit(phase="deliver", unit_id="wu_scopeddeliv1")
+    _prepare_running_parent_unit(repository, unit)
+    emitted = []
+    runner = DeepAgentsSessionRunner(
+        repository=repository,
+        notify_event=lambda _session_id, event: emitted.append(event),
+        model_call=lambda _messages: "ok",
+    )
+
+    class Graph:
+        async def astream_events(self, payload, *, config, version):
+            _ = payload, config, version
+            yield {"event": "on_chain_end", "data": {"output": {}}}
+
+    @contextlib.asynccontextmanager
+    async def open_checkpointer():
+        yield object()
+
+    async def build_graph(
+        _session,
+        _prompt,
+        *,
+        checkpointer=None,
+        work_unit_scope=None,
+    ):
+        _ = checkpointer, work_unit_scope
+        return Graph()
+
+    async def complete_requirements(*_args, **_kwargs):
+        return True, ""
+
+    monkeypatch.setattr(runner, "_open_checkpointer", open_checkpointer)
+    monkeypatch.setattr(runner, "_build_graph", build_graph)
+    monkeypatch.setattr(
+        runner,
+        "_complete_trajectory_requirements",
+        complete_requirements,
+    )
+    monkeypatch.setattr(runner, "_extract_summary", lambda _event: "delivered")
+    scope = WorkUnitRunScope(
+        work_unit_id=unit.work_unit_id,
+        attempt=1,
+        phase="deliver",
+        finalize_session=True,
+    )
+
+    await runner.run_work_unit(session["id"], unit.instruction, scope=scope)
+
+    assert repository.get_session(session["id"])["status"] == "completed"
+    assert repository.get_work_unit_record(unit.work_unit_id)["status"] == "completed"
+    assert any(event["event_type"] == "summary_completed" for event in emitted)
+
+
+@pytest.mark.asyncio
+async def test_resume_reuses_the_same_persisted_work_unit_attempt(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    repository = AgentSessionRepository(str(tmp_path / "scoped-resume.db"))
+    unit = _parent_work_unit(phase="implement", unit_id="wu_scopedresume")
+    scope = WorkUnitRunScope(
+        work_unit_id=unit.work_unit_id,
+        attempt=1,
+        phase="implement",
+        finalize_session=False,
+    )
+    session = repository.create_session(
+        {
+            "id": "scoped-parent",
+            "agent_id": "build",
+            "status": "running",
+            "title": "Build",
+            "project_path": str(tmp_path),
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "metadata": {
+                "task_mode": "build",
+                "orchestration_mode": "controlled",
+                "autonomy_mode": "safe_auto",
+                "active_work_unit_scope": scope.model_dump(mode="json"),
+                "active_work_unit_instruction": unit.instruction,
+            },
+        }
+    )
+    _prepare_running_parent_unit(repository, unit)
+    emitted = []
+    runner = DeepAgentsSessionRunner(
+        repository=repository,
+        notify_event=lambda _session_id, event: emitted.append(event),
+        model_call=lambda _messages: "ok",
+    )
+    captured = {}
+
+    class Graph:
+        async def astream_events(self, payload, *, config, version):
+            captured["payload"] = payload
+            _ = config, version
+            yield {"event": "on_chain_end", "data": {"output": {}}}
+
+    @contextlib.asynccontextmanager
+    async def open_checkpointer():
+        yield object()
+
+    async def build_graph(
+        _session,
+        prompt,
+        *,
+        checkpointer=None,
+        work_unit_scope=None,
+    ):
+        _ = checkpointer
+        captured["prompt"] = prompt
+        captured["scope"] = work_unit_scope
+        return Graph()
+
+    async def complete_requirements(*_args, **_kwargs):
+        return True, ""
+
+    monkeypatch.setattr(runner, "_open_checkpointer", open_checkpointer)
+    monkeypatch.setattr(runner, "_build_graph", build_graph)
+    monkeypatch.setattr(
+        runner,
+        "_complete_trajectory_requirements",
+        complete_requirements,
+    )
+    monkeypatch.setattr(runner, "_extract_summary", lambda _event: "resumed")
+
+    result = await runner.resume(session["id"], {"decisions": []})
+
+    assert captured["prompt"] == unit.instruction
+    assert captured["scope"] == scope
+    assert repository.get_work_unit_record(unit.work_unit_id)["work_unit_attempt"] == 1
+    assert repository.get_work_unit_record(unit.work_unit_id)["status"] == "completed"
+    assert result["work_unit_result"]["attempt"] == 1
+    assert repository.get_session(session["id"])["status"] == "running"
+    assert "active_work_unit_scope" not in repository.get_session(session["id"])["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_parent_review_fallback_preserves_degraded_terminal_state(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    repository = AgentSessionRepository(str(tmp_path / "scoped-fallback.db"))
+    session = repository.create_session(
+        {
+            "id": "scoped-parent",
+            "agent_id": "build",
+            "status": "running",
+            "title": "Build",
+            "project_path": str(tmp_path),
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "metadata": {
+                "task_mode": "build",
+                "orchestration_mode": "controlled",
+                "autonomy_mode": "safe_auto",
+            },
+        }
+    )
+    unit = _degraded_review_work_unit(unit_id="wu_reviewfallback")
+    _prepare_degraded_review_unit(repository, unit)
+    repository.add_work_unit_event_once(
+        event_id="review-parent-fallback-started",
+        work_unit_id=unit.work_unit_id,
+        attempt=1,
+        event_type="work_unit_parent_fallback_started",
+        payload={"phase": "review"},
+    )
+    emitted = []
+    runner = DeepAgentsSessionRunner(
+        repository=repository,
+        notify_event=lambda _session_id, event: emitted.append(event),
+        model_call=lambda _messages: "ok",
+    )
+
+    class Graph:
+        async def astream_events(self, payload, *, config, version):
+            _ = payload, config, version
+            yield {"event": "on_chain_end", "data": {"output": {}}}
+
+    @contextlib.asynccontextmanager
+    async def open_checkpointer():
+        yield object()
+
+    async def build_graph(
+        _session,
+        _prompt,
+        *,
+        checkpointer=None,
+        work_unit_scope=None,
+    ):
+        _ = checkpointer
+        assert work_unit_scope is not None
+        assert work_unit_scope.phase == "review"
+        return Graph()
+
+    async def complete_requirements(*_args, **_kwargs):
+        return True, ""
+
+    monkeypatch.setattr(runner, "_open_checkpointer", open_checkpointer)
+    monkeypatch.setattr(runner, "_build_graph", build_graph)
+    monkeypatch.setattr(
+        runner,
+        "_complete_trajectory_requirements",
+        complete_requirements,
+    )
+    monkeypatch.setattr(runner, "_extract_summary", lambda _event: "fallback passed")
+    scope = WorkUnitRunScope(
+        work_unit_id=unit.work_unit_id,
+        attempt=1,
+        phase="review",
+        finalize_session=False,
+    )
+
+    result = await runner.run_work_unit(
+        session["id"],
+        "Perform the parent fallback Review.",
+        scope=scope,
+    )
+
+    assert result is not None
+    assert result.verdict == "pass"
+    assert repository.get_work_unit_record(unit.work_unit_id)["status"] == "degraded"
+    events = repository.list_work_unit_events(unit.work_unit_id)
+    fallback = next(
+        event
+        for event in events
+        if event["event_type"] == "work_unit_parent_fallback_completed"
+    )
+    assert fallback["payload"]["data"]["result"]["summary"] == "fallback passed"
+    assert repository.get_session(session["id"])["status"] == "running"
+    assert not any(event["event_type"] == "summary_completed" for event in emitted)

@@ -13,6 +13,7 @@ from .session_state_machine import AgentSessionStateMachine
 from .state import ensure_session_state
 from .training_tools import TRAINING_TOOL_NAMES, safe_training_payload
 from .trajectory import content_indicates_tool_failure
+from .work_unit import WorkUnitRunScope
 
 
 @dataclass
@@ -25,12 +26,18 @@ class DeepAgentsEventMapper:
     tool_parts: dict[str, str] = field(default_factory=dict)
     tool_part_payloads: dict[str, dict[str, Any]] = field(default_factory=dict)
     canonical_tool_parts: dict[str, str] = field(default_factory=dict)
+    work_unit_scope: WorkUnitRunScope | None = None
 
     def __post_init__(self) -> None:
         self.state_machine = AgentSessionStateMachine(self.repository)
 
     def publish(self, event_type: str, message: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        event = self.repository.add_event(self.session_id, event_type, message, payload or {})
+        event = self.repository.add_event(
+            self.session_id,
+            event_type,
+            message,
+            {**(payload or {}), **self._work_unit_payload()},
+        )
         apply_execution_event_to_session(self.repository, self.session_id, event)
         self.notify_event(self.session_id, event)
         return event
@@ -152,6 +159,46 @@ class DeepAgentsEventMapper:
         )
         self._maybe_auto_title(content)
         return part
+
+    def complete_work_unit_scope(self, content: str) -> dict[str, Any]:
+        if self.work_unit_scope is None:
+            raise ValueError("WorkUnit scope is required")
+        payload = {
+            "summary": content,
+            "runtime": "deepagents",
+            **self._work_unit_payload(),
+        }
+        part = self.repository.add_part(
+            self.session_id,
+            "work_unit_result",
+            status="completed",
+            title=f"{self.work_unit_scope.phase.title()} WorkUnit",
+            content=content,
+            payload=payload,
+        )
+        self.publish(
+            "work_unit_scope_completed",
+            content,
+            {
+                **payload,
+                "part_id": part.get("id"),
+                "part_type": part.get("type"),
+                "status": "completed",
+                "part": part,
+            },
+        )
+        return part
+
+    def _work_unit_payload(self) -> dict[str, Any]:
+        if self.work_unit_scope is None:
+            return {}
+        return {
+            "work_unit_id": self.work_unit_scope.work_unit_id,
+            "work_unit_attempt": self.work_unit_scope.attempt,
+            "attempt": self.work_unit_scope.attempt,
+            "phase": self.work_unit_scope.phase,
+            "work_unit_scope": self.work_unit_scope.model_dump(mode="json"),
+        }
 
     def _maybe_auto_title(self, summary: str) -> None:
         """Auto-update session title from summary if it's still the default.

@@ -562,3 +562,172 @@ async def test_effectful_parent_cancellation_is_durable_and_idempotent(
     assert second == ()
     assert repository.get_work_unit_record(inspect.work_unit_id)["status"] == "cancelled"
     assert repository.get_work_unit_record(implement.work_unit_id)["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_invokes_parent_runner_with_scoped_attempt(
+    tmp_path,
+) -> None:
+    repository = AgentSessionRepository(str(tmp_path / "parent-runner.db"))
+    repository.create_session(
+        {
+            "id": "parent-build",
+            "agent_id": "build",
+            "status": "running",
+            "title": "Build",
+            "project_path": str(tmp_path),
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "metadata": {
+                "autonomy_mode": "safe_auto",
+                "orchestration_mode": "controlled",
+                "task_mode": "build",
+            },
+        }
+    )
+    implement = _unit(
+        "wu_parentrun001",
+        phase="implement",
+        owner="parent_build",
+    )
+    repository.create_work_unit_if_absent(implement)
+    scopes = []
+
+    class ParentRunner:
+        async def run_work_unit(self, session_id, instruction, *, scope):
+            assert session_id == "parent-build"
+            assert instruction == implement.instruction
+            assert repository.get_work_unit_record(implement.work_unit_id)["status"] == "running"
+            scopes.append(scope)
+            return _result(implement, attempt=scope.attempt, verdict="completed")
+
+    orchestrator = WorkUnitOrchestrator(
+        repository,
+        AsyncSubagentService(repository, notify_event=lambda *_args: None),
+        notify_event=lambda *_args: None,
+        parent_runner=ParentRunner(),
+    )
+
+    result = await orchestrator.reconcile("parent-build")
+
+    assert result.dispatched_parents == 1
+    assert result.pending_parent_actions == ()
+    assert scopes[0].work_unit_id == implement.work_unit_id
+    assert scopes[0].attempt == 1
+    assert scopes[0].finalize_session is False
+    assert repository.get_work_unit_record(implement.work_unit_id)["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_degraded_review_runs_parent_fallback_before_deliver(
+    tmp_path,
+) -> None:
+    repository = AgentSessionRepository(str(tmp_path / "review-fallback.db"))
+    repository.create_session(
+        {
+            "id": "parent-build",
+            "agent_id": "build",
+            "status": "running",
+            "title": "Build",
+            "project_path": str(tmp_path),
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "metadata": {
+                "autonomy_mode": "safe_auto",
+                "orchestration_mode": "controlled",
+                "task_mode": "build",
+            },
+        }
+    )
+    review = _unit(
+        "wu_reviewfallback",
+        phase="review",
+        owner="review_child",
+        max_retries=0,
+    )
+    deliver = _unit(
+        "wu_deliverafter01",
+        phase="deliver",
+        owner="parent_build",
+        dependencies=(review.work_unit_id,),
+    )
+    repository.create_work_unit_if_absent(review)
+    repository.create_work_unit_if_absent(deliver)
+    repository.advance_work_unit_attempt(
+        review.work_unit_id,
+        expected_attempt=0,
+        event_id="review-attempt-1",
+    )
+    repository.transition_work_unit(
+        review.work_unit_id,
+        expected_attempt=1,
+        target_status="ready",
+        event_id="review-ready-1",
+        event_type="work_unit_ready",
+        payload={},
+    )
+    repository.transition_work_unit(
+        review.work_unit_id,
+        expected_attempt=1,
+        target_status="running",
+        event_id="review-running-1",
+        event_type="work_unit_started",
+        payload={},
+    )
+    repository.transition_work_unit(
+        review.work_unit_id,
+        expected_attempt=1,
+        target_status="degraded",
+        event_id="review-degraded-1",
+        event_type="work_unit_degraded",
+        payload={"reason_code": "retry_exhausted"},
+        result=_result(review, verdict="degraded"),
+    )
+    calls = []
+
+    class ParentRunner:
+        async def run_work_unit(self, session_id, instruction, *, scope):
+            calls.append((session_id, instruction, scope))
+            if scope.work_unit_id == review.work_unit_id:
+                return None
+            return _result(deliver, attempt=scope.attempt, verdict="completed")
+
+    orchestrator = WorkUnitOrchestrator(
+        repository,
+        AsyncSubagentService(repository, notify_event=lambda *_args: None),
+        notify_event=lambda *_args: None,
+        parent_runner=ParentRunner(),
+    )
+
+    first = await orchestrator.reconcile("parent-build")
+    second = await orchestrator.reconcile("parent-build")
+    fallback_result = WorkUnitResult.model_validate(
+        {
+            **_result(review, verdict="pass").model_dump(mode="json"),
+            "summary": "parent fallback passed",
+        },
+        strict=True,
+    )
+    repository.add_work_unit_event_once(
+        event_id="review-parent-fallback-completed",
+        work_unit_id=review.work_unit_id,
+        attempt=1,
+        event_type="work_unit_parent_fallback_completed",
+        payload={
+            "result": fallback_result.model_dump(mode="json"),
+            "summary": fallback_result.summary,
+        },
+    )
+    third = await orchestrator.reconcile("parent-build")
+
+    assert first.dispatched_parents == 1
+    assert calls[0][2].work_unit_id == review.work_unit_id
+    assert calls[0][2].phase == "review"
+    assert "parent fallback Review" in calls[0][1]
+    assert repository.get_work_unit_record(review.work_unit_id)["status"] == "degraded"
+    assert second.dispatched_parents == 0
+    assert len(calls) == 2
+    assert third.dispatched_parents == 1
+    assert calls[1][2].work_unit_id == deliver.work_unit_id
+    assert "parent fallback passed" in calls[1][1]
+    assert repository.get_work_unit_record(deliver.work_unit_id)["status"] == "completed"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -49,6 +50,12 @@ from .trajectory import (
     TrajectoryStateStore,
     build_trajectory_middleware,
     trajectory_policy_for_agent,
+)
+from .work_unit import (
+    WORK_UNIT_RESULT_SCHEMA_VERSION,
+    WorkUnitResult,
+    WorkUnitRunScope,
+    parse_work_unit,
 )
 
 logger = logging.getLogger(__name__)
@@ -335,6 +342,46 @@ class DeepAgentsSessionRunner:
         _RUNNER_INSTANCES.add(self)
 
     async def run_prompt(self, session_id: str, prompt: str, *, context_files: dict[str, str] | None = None) -> dict[str, Any]:
+        return await self._run_prompt_scope(
+            session_id,
+            prompt,
+            context_files=context_files,
+            work_unit_scope=None,
+        )
+
+    async def run_work_unit(
+        self,
+        session_id: str,
+        instruction: str,
+        *,
+        scope: WorkUnitRunScope,
+    ) -> WorkUnitResult | None:
+        if not isinstance(scope, WorkUnitRunScope):
+            raise TypeError("scope must be a validated WorkUnitRunScope")
+        self._validate_active_parent_work_unit(session_id, scope)
+        self._persist_active_work_unit_scope(session_id, scope, instruction)
+        try:
+            result = await self._run_prompt_scope(
+                session_id,
+                instruction,
+                context_files=None,
+                work_unit_scope=scope,
+            )
+        except Exception:
+            self._clear_active_work_unit_scope(session_id, scope)
+            raise
+        if isinstance(result, WorkUnitResult):
+            return result
+        return None
+
+    async def _run_prompt_scope(
+        self,
+        session_id: str,
+        prompt: str,
+        *,
+        context_files: dict[str, str] | None,
+        work_unit_scope: WorkUnitRunScope | None,
+    ) -> dict[str, Any] | WorkUnitResult | None:
         async with self._open_checkpointer() as checkpointer:
             session = self.repository.get_session(session_id)
             if not session:
@@ -344,9 +391,19 @@ class DeepAgentsSessionRunner:
             trajectory_store = TrajectoryStateStore(self.repository, self.notify_event, session_id)
             if policy["enabled"]:
                 trajectory_store.begin_run()
-            graph = await self._build_graph(session, prompt, checkpointer=checkpointer)
+            graph = await self._build_graph(
+                session,
+                prompt,
+                checkpointer=checkpointer,
+                work_unit_scope=work_unit_scope,
+            )
             config = self._graph_config(session)
-            mapper = DeepAgentsEventMapper(self.repository, self.notify_event, session_id)
+            mapper = DeepAgentsEventMapper(
+                self.repository,
+                self.notify_event,
+                session_id,
+                work_unit_scope=work_unit_scope,
+            )
             mapper.session_started()
             last_summary = ""
 
@@ -359,13 +416,25 @@ class DeepAgentsSessionRunner:
                 if summary:
                     last_summary = summary
                 if self._is_interrupted(session_id):
-                    return self._with_parts(session_id)
+                    return (
+                        None
+                        if work_unit_scope is not None
+                        else self._with_parts(session_id)
+                    )
 
             session = self.repository.get_session(session_id) or session
             if self._is_interrupted(session_id):
-                return self._with_parts(session_id)
+                return (
+                    None
+                    if work_unit_scope is not None
+                    else self._with_parts(session_id)
+                )
             if self._has_pending_permission(session_id):
-                return self._with_parts(session_id)
+                return (
+                    None
+                    if work_unit_scope is not None
+                    else self._with_parts(session_id)
+                )
             ready, correction_summary = await self._complete_trajectory_requirements(
                 graph,
                 config,
@@ -375,10 +444,21 @@ class DeepAgentsSessionRunner:
                 trajectory_store,
             )
             if not ready:
-                return self._with_parts(session_id)
+                return (
+                    None
+                    if work_unit_scope is not None
+                    else self._with_parts(session_id)
+                )
             if correction_summary:
                 last_summary = correction_summary
             summary = last_summary or "DeepAgents 执行完成。"
+            if work_unit_scope is not None:
+                return self._complete_scoped_work_unit(
+                    session_id,
+                    mapper,
+                    work_unit_scope,
+                    summary,
+                )
             summary = self._enrich_summary(session_id, summary, status="completed")
             mapper.complete_summary(summary)
             self.state_machine.mark_completed(session_id)
@@ -389,9 +469,27 @@ class DeepAgentsSessionRunner:
             session = self.repository.get_session(session_id)
             if not session:
                 raise ValueError("Agent session not found")
-            prompt = str((session.get("metadata") or {}).get("current_goal") or "继续执行。")
-            graph = await self._build_graph(session, prompt, checkpointer=checkpointer)
-            mapper = DeepAgentsEventMapper(self.repository, self.notify_event, session_id)
+            work_unit_scope = self._active_work_unit_scope(session)
+            if work_unit_scope is not None:
+                self._validate_active_parent_work_unit(session_id, work_unit_scope)
+            metadata = dict(session.get("metadata") or {})
+            prompt = str(
+                metadata.get("active_work_unit_instruction")
+                or metadata.get("current_goal")
+                or "继续执行。"
+            )
+            graph = await self._build_graph(
+                session,
+                prompt,
+                checkpointer=checkpointer,
+                work_unit_scope=work_unit_scope,
+            )
+            mapper = DeepAgentsEventMapper(
+                self.repository,
+                self.notify_event,
+                session_id,
+                work_unit_scope=work_unit_scope,
+            )
             config = self._graph_config(session)
             last_summary = ""
             async for event in graph.astream_events(Command(resume=self._resume_payload(decision)), config=config, version="v2"):
@@ -421,6 +519,17 @@ class DeepAgentsSessionRunner:
                 return self._with_parts(session_id)
             if correction_summary:
                 last_summary = correction_summary
+            if work_unit_scope is not None:
+                summary = last_summary or "DeepAgents 已继续执行并完成当前 WorkUnit。"
+                result = self._complete_scoped_work_unit(
+                    session_id,
+                    mapper,
+                    work_unit_scope,
+                    summary,
+                )
+                response = self._with_parts(session_id)
+                response["work_unit_result"] = result.model_dump(mode="json")
+                return response
             summary = self._enrich_summary(
                 session_id,
                 last_summary or "DeepAgents 已继续执行并完成。",
@@ -429,6 +538,169 @@ class DeepAgentsSessionRunner:
             mapper.complete_summary(summary)
             self.state_machine.mark_completed(session_id)
             return self._with_parts(session_id)
+
+    def _validate_active_parent_work_unit(
+        self,
+        session_id: str,
+        scope: WorkUnitRunScope,
+    ) -> None:
+        session = self.repository.get_session(session_id)
+        if session is None or str(session.get("agent_id") or "") != "build":
+            raise ValueError("scoped WorkUnits require an existing Build session")
+        record = self.repository.get_work_unit_record(scope.work_unit_id)
+        if record is None or record.get("parent_session_id") != session_id:
+            raise ValueError("WorkUnit does not belong to the Build session")
+        raw = dict((record.get("input_json") or {}).get("work_unit") or {})
+        work_unit = parse_work_unit(raw)
+        status = str(record.get("status") or "")
+        is_parent_owned = work_unit.owner == "parent_build" and status == "running"
+        event_types = {
+            str(event.get("event_type") or "")
+            for event in self.repository.list_work_unit_events(scope.work_unit_id)
+        }
+        is_review_fallback = (
+            work_unit.owner == "review_child"
+            and work_unit.phase == "review"
+            and status == "degraded"
+            and "work_unit_parent_fallback_started" in event_types
+            and "work_unit_parent_fallback_completed" not in event_types
+            and "work_unit_parent_fallback_failed" not in event_types
+        )
+        if (
+            not (is_parent_owned or is_review_fallback)
+            or work_unit.phase != scope.phase
+            or int(record.get("work_unit_attempt") or 0) != scope.attempt
+        ):
+            raise ValueError("WorkUnit scope does not match the active parent revision")
+
+    def _persist_active_work_unit_scope(
+        self,
+        session_id: str,
+        scope: WorkUnitRunScope,
+        instruction: str,
+    ) -> None:
+        def mutate(metadata: dict[str, Any]) -> dict[str, Any]:
+            existing = metadata.get("active_work_unit_scope")
+            serialized = scope.model_dump(mode="json")
+            if existing is not None and existing != serialized:
+                raise ValueError("a different WorkUnit scope is already active")
+            metadata["active_work_unit_scope"] = serialized
+            metadata["active_work_unit_instruction"] = instruction
+            return metadata
+
+        self.state_machine.update_metadata(session_id, mutate)
+
+    @staticmethod
+    def _active_work_unit_scope(
+        session: dict[str, Any],
+    ) -> WorkUnitRunScope | None:
+        metadata = dict(session.get("metadata") or {})
+        if "active_work_unit_scope" not in metadata:
+            return None
+        raw = metadata.get("active_work_unit_scope")
+        if not isinstance(raw, dict):
+            raise ValueError("active WorkUnit scope is invalid")
+        try:
+            return WorkUnitRunScope.model_validate(raw, strict=True)
+        except Exception as exc:
+            raise ValueError("active WorkUnit scope is invalid") from exc
+
+    def _complete_scoped_work_unit(
+        self,
+        session_id: str,
+        mapper: DeepAgentsEventMapper,
+        scope: WorkUnitRunScope,
+        summary: str,
+    ) -> WorkUnitResult:
+        self._validate_active_parent_work_unit(session_id, scope)
+        verdict = "pass" if scope.phase in {"verify", "review"} else "completed"
+        next_phase = {
+            "inspect": "plan",
+            "plan": "implement",
+            "implement": "verify",
+            "verify": "review",
+            "review": "deliver",
+            "deliver": None,
+        }[scope.phase]
+        result = WorkUnitResult(
+            schema_version=WORK_UNIT_RESULT_SCHEMA_VERSION,
+            work_unit_id=scope.work_unit_id,
+            attempt=scope.attempt,
+            verdict=verdict,
+            summary=summary,
+            recommended_next_phase=next_phase,
+            diagnostic={"runtime": "deepagents", "scoped": True},
+        )
+        record = self.repository.get_work_unit_record(scope.work_unit_id) or {}
+        raw = dict((record.get("input_json") or {}).get("work_unit") or {})
+        work_unit = parse_work_unit(raw)
+        if work_unit.owner == "review_child":
+            self.repository.add_work_unit_event_once(
+                event_id=self._scoped_event_id(scope, "parent_fallback_completed"),
+                work_unit_id=scope.work_unit_id,
+                attempt=scope.attempt,
+                event_type="work_unit_parent_fallback_completed",
+                payload={
+                    "phase": scope.phase,
+                    "verdict": result.verdict,
+                    "runtime": "deepagents",
+                    "summary": result.summary,
+                    "result": result.model_dump(mode="json"),
+                },
+            )
+        else:
+            self.repository.transition_work_unit(
+                scope.work_unit_id,
+                expected_attempt=scope.attempt,
+                target_status="completed",
+                event_id=self._scoped_event_id(scope, "completed"),
+                event_type="work_unit_completed",
+                payload={
+                    "phase": scope.phase,
+                    "verdict": result.verdict,
+                    "runtime": "deepagents",
+                },
+                result=result,
+            )
+        mapper.complete_work_unit_scope(summary)
+
+        session = self._clear_active_work_unit_scope(session_id, scope)
+        if scope.finalize_session:
+            final_summary = self._enrich_summary(
+                session_id,
+                summary,
+                status="completed",
+            )
+            mapper.complete_summary(final_summary)
+            self.state_machine.mark_completed(
+                session_id,
+                metadata=dict(session.get("metadata") or {}),
+            )
+        return result
+
+    def _clear_active_work_unit_scope(
+        self,
+        session_id: str,
+        scope: WorkUnitRunScope,
+    ) -> dict[str, Any]:
+        def clear_scope(metadata: dict[str, Any]) -> dict[str, Any]:
+            active = metadata.get("active_work_unit_scope")
+            if active == scope.model_dump(mode="json"):
+                metadata.pop("active_work_unit_scope", None)
+                metadata.pop("active_work_unit_instruction", None)
+            return metadata
+
+        return self.state_machine.update_metadata(session_id, clear_scope)
+
+    @staticmethod
+    def _scoped_event_id(scope: WorkUnitRunScope, event_type: str) -> str:
+        digest = hashlib.sha256(
+            (
+                f"{scope.work_unit_id}\x00{scope.attempt}\x00"
+                f"{event_type}\x00parent"
+            ).encode()
+        ).hexdigest()
+        return f"wue_{digest}"
 
     def _enrich_summary(self, session_id: str, content: str, *, status: str) -> str:
         try:
@@ -443,7 +715,14 @@ class DeepAgentsSessionRunner:
         except Exception:
             return content
 
-    async def _build_graph(self, session: dict[str, Any], prompt: str, *, checkpointer: Any | None = None) -> Any:
+    async def _build_graph(
+        self,
+        session: dict[str, Any],
+        prompt: str,
+        *,
+        checkpointer: Any | None = None,
+        work_unit_scope: WorkUnitRunScope | None = None,
+    ) -> Any:
         _load_create_deep_agent()
         session_id = str(session.get("id"))
         project_path = str(session.get("project_path") or Path.cwd())
@@ -506,6 +785,11 @@ class DeepAgentsSessionRunner:
             ],
             subagents=self._subagents_for_agent(agent_id, model, metadata),
             checkpointer=checkpointer,
+            work_unit_scope=work_unit_scope,
+            work_unit_allowed_tools=self._work_unit_allowed_tools(
+                session_id,
+                work_unit_scope,
+            ),
         )
         if contract.orchestration_mode == "controlled":
             contract = self._apply_controlled_cutover(contract, session_id, project_path, agent_id, metadata)
@@ -636,6 +920,13 @@ class DeepAgentsSessionRunner:
             # A missing/invalid projection at an asserted enforcement boundary
             # is not permission to expose the full registry.
             allowed_tool_names = frozenset(projection.allowed_tools) if projection is not None else frozenset()
+        if contract.work_unit_scope is not None:
+            scoped_allowed = contract.work_unit_allowed_tools or frozenset()
+            allowed_tool_names = (
+                scoped_allowed
+                if allowed_tool_names is None
+                else allowed_tool_names.intersection(scoped_allowed)
+            )
         gateway_tools = build_gateway_tool_structures(
             gateway=runtime.gateway,
             registry=runtime.registry,
@@ -649,6 +940,28 @@ class DeepAgentsSessionRunner:
             middleware=controlled_middleware,
             interrupt_on=interrupt_on,
         )
+
+    def _work_unit_allowed_tools(
+        self,
+        session_id: str,
+        scope: WorkUnitRunScope | None,
+    ) -> frozenset[str] | None:
+        if scope is None:
+            return None
+        record = self.repository.get_work_unit_record(scope.work_unit_id)
+        if record is None or record.get("parent_session_id") != session_id:
+            return frozenset()
+        try:
+            raw = dict((record.get("input_json") or {}).get("work_unit") or {})
+            work_unit = parse_work_unit(raw)
+        except Exception:
+            return frozenset()
+        if (
+            work_unit.phase != scope.phase
+            or int(record.get("work_unit_attempt") or 0) != scope.attempt
+        ):
+            return frozenset()
+        return frozenset(work_unit.tool_projection.allowed_tools)
 
     def _persist_shadow_projection(self, session_id: str, contract: AgentRuntimeContract) -> None:
         """Bind the read-only shadow tool projection to session metadata.

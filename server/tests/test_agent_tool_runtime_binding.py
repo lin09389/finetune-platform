@@ -18,6 +18,7 @@ from agent_session.runtime_contract import (
     AgentRuntimeContract,
     resolve_orchestration_mode,
 )
+from agent_session.work_unit import WorkUnitRunScope
 from tool_platform.adapters.deepagents import DeepAgentsEnforcementCapability
 
 
@@ -61,6 +62,35 @@ def test_legacy_contract_binds_no_projection(tmp_path: Path):
 
     assert contract.orchestration_mode == "legacy"
     assert contract.tool_projection is None
+
+
+def test_contract_carries_explicit_work_unit_scope(tmp_path: Path):
+    scope = WorkUnitRunScope(
+        work_unit_id="wu_contractscope01",
+        attempt=1,
+        phase="implement",
+        finalize_session=False,
+    )
+    contract = AgentRuntimeContract.for_agent_session(
+        session={
+            "id": "scoped-session",
+            "project_path": str(tmp_path),
+            "agent_id": "build",
+            "metadata": {},
+        },
+        goal="g",
+        model=object(),
+        agent_registry=AgentRegistry(),
+        tools=[],
+        middleware=[],
+        subagents=[],
+        checkpointer=False,
+        work_unit_scope=scope,
+        work_unit_allowed_tools=frozenset({"workspace.read_file"}),
+    )
+
+    assert contract.work_unit_scope == scope
+    assert contract.work_unit_allowed_tools == frozenset({"workspace.read_file"})
 
 
 def test_legacy_contract_deepagents_surface_unchanged(tmp_path: Path):

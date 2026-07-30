@@ -13,6 +13,7 @@ from .phase_controller import parse_phase_state
 from .phase_tool_router import parse_phase_tool_projection
 from .runtime_policy import AgentRuntimePolicy, build_agent_runtime_policy, enabled_skill_paths
 from .tool_projection import compile_session_tool_projection
+from .work_unit import WorkUnitRunScope
 
 RuntimeKind = Literal["agent_session", "project_chat"]
 BackendMode = Literal["workspace", "project_chat_readonly"]
@@ -176,6 +177,8 @@ class AgentRuntimeContract:
     phase_state: dict[str, Any] | None = None
     phase_tool_projection: dict[str, Any] | None = None
     phase_projection_application: Literal["none", "shadow", "next_runtime_contract", "blocked"] = "none"
+    work_unit_scope: WorkUnitRunScope | None = None
+    work_unit_allowed_tools: frozenset[str] | None = None
 
     @classmethod
     def for_agent_session(
@@ -189,6 +192,8 @@ class AgentRuntimeContract:
         middleware: list[Any],
         subagents: list[dict[str, Any]],
         checkpointer: Any,
+        work_unit_scope: WorkUnitRunScope | None = None,
+        work_unit_allowed_tools: frozenset[str] | None = None,
     ) -> AgentRuntimeContract:
         _ = goal
         session_id = str(session.get("id"))
@@ -234,6 +239,11 @@ class AgentRuntimeContract:
             elif orchestration_mode == "controlled" and phase_application == "next_runtime_contract":
                 allowed = frozenset(phase_tool_projection.allowed_tools)
                 filtered_tools = _filter_named_tools(filtered_tools, allowed)
+        if work_unit_scope is not None:
+            filtered_tools = _filter_named_tools(
+                filtered_tools,
+                work_unit_allowed_tools or frozenset(),
+            )
         return cls(
             runtime_kind="agent_session",
             session_id=session_id,
@@ -263,6 +273,8 @@ class AgentRuntimeContract:
             phase_state=phase_state.model_dump(mode="json") if phase_state else None,
             phase_tool_projection=phase_tool_projection.model_dump(mode="json") if phase_tool_projection else None,
             phase_projection_application=phase_application,
+            work_unit_scope=work_unit_scope,
+            work_unit_allowed_tools=work_unit_allowed_tools,
         )
 
     @classmethod
