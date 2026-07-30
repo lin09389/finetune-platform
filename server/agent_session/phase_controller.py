@@ -337,6 +337,55 @@ def apply_verification_outcome(
     )
 
 
+def apply_review_outcome(
+    state: PhaseState,
+    *,
+    verdict: str,
+    evidence: PhaseEvidenceRef,
+    retry_budget: int,
+) -> PhaseState:
+    """Apply a structured Review verdict at a safe WorkUnit boundary."""
+
+    if state.terminal or state.current_phase != "review":
+        return state
+    if state.lifecycle_status in {"waiting_approval", "waiting_permission"}:
+        return state
+    if verdict in {"pass", "completed"}:
+        return advance_phase(
+            state,
+            reason="review_passed",
+            evidence=evidence,
+        )
+    if verdict != "changes_required":
+        return state
+    counters = dict(state.retry_counters)
+    attempt = int(counters.get("review_correction", 0)) + 1
+    counters["review_correction"] = attempt
+    refs = list(state.evidence_refs)
+    refs.append(evidence)
+    updated = consume_steering_at_boundary(state)
+    if retry_budget <= 0 or attempt > retry_budget:
+        return _bump(
+            updated,
+            retry_counters=counters,
+            lifecycle_status="needs_manual_review",
+            transition_reason="review_correction_retry_exhausted",
+            evidence_refs=refs,
+            next_visible_action=(
+                "Review corrections exhausted; manual review required."
+            ),
+        )
+    return _bump(
+        updated,
+        current_phase="implement",
+        retry_counters=counters,
+        lifecycle_status="active",
+        transition_reason="review_changes_required",
+        evidence_refs=refs,
+        next_visible_action="Return to implement and address Review findings.",
+    )
+
+
 def mark_terminal(
     state: PhaseState,
     *,
@@ -422,6 +471,7 @@ __all__ = [
     "PhaseTransitionError",
     "apply_phase_control_event",
     "apply_session_status_gate",
+    "apply_review_outcome",
     "apply_verification_outcome",
     "advance_phase",
     "controlled_phase_routing_requires_fail_closed",

@@ -285,6 +285,46 @@ class AsyncSubagentService:
         self._publish_parent_part(parent_session_id, updated, "cancelled", message, "async_subtask_cancelled")
         return self.task_response(updated, include_result=True)
 
+    async def cancel_work_unit(
+        self,
+        parent_session_id: str,
+        work_unit_id: str,
+        *,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel the current durable revision of one typed WorkUnit."""
+
+        record = self.repository.get_work_unit_record(work_unit_id)
+        if record is None or record.get("parent_session_id") != parent_session_id:
+            raise ValueError("typed WorkUnit does not belong to the parent session")
+        if str(record.get("status") or "") in {
+            "completed",
+            "degraded",
+            "cancelled",
+        }:
+            return record
+
+        child_session_id = str(record.get("child_session_id") or "")
+        message = (reason or "Parent Build cancelled the WorkUnit graph.").strip()
+        if child_session_id:
+            self._interrupt_child(child_session_id, message)
+        await self._cancel_registered_task(work_unit_id)
+        attempt = int(record.get("work_unit_attempt") or 0)
+        return self.repository.transition_work_unit(
+            work_unit_id,
+            expected_attempt=attempt,
+            target_status="cancelled",
+            event_id=self._work_unit_event_id(
+                work_unit_id,
+                attempt,
+                "cancelled",
+                child_session_id or None,
+            ),
+            event_type="work_unit_cancelled",
+            payload={"reason_code": "parent_cancelled", "summary": message},
+            expected_child_session_id=child_session_id or None,
+        )
+
     async def update_task(self, parent_session_id: str, task_id: str, description: str) -> dict[str, Any]:
         task = self._require_task(parent_session_id, task_id)
         parent = self._require_parent(parent_session_id)
