@@ -12,8 +12,9 @@ import { Button, Progress, Select, Tag, Upload } from 'antd';
 import type { UploadProps } from 'antd/es/upload/interface';
 import { useCallback, useEffect, useState } from 'react';
 import glassStyles from '../components/shared/GlassCard.module.css';
-import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import { MotionItem, MotionList, MotionPresence } from '../components/shared/MotionWrapper';
 import EmptyState from '../components/shared/EmptyState';
+import PageHeader from '../components/shared/PageHeader';
 import { useOperation } from '../hooks/useOperation';
 import { useRuntimeContext } from '../runtime/RuntimeContext';
 import { extractApiErrorMessage } from '../services/api';
@@ -246,43 +247,44 @@ export default function KnowledgeBase() {
   };
 
   return (
-    <MotionList className={styles.container} stagger={0.08}>
+    <MotionList className={styles.container}>
       <MotionItem>
         {/* 标题栏 */}
-        <div className={`${glassStyles.glassCard} ${styles.headerCard}`}>
-          <h1 className={styles.title}>
-            <BookOutlined />
-            RAG 知识库
-          </h1>
-          {embedderStatus && (
-            <div
-              className={`${styles.statusBanner} ${embedderStatus.loaded ? styles.statusBannerSuccess : styles.statusBannerWarning}`}
-            >
-              {embedderStatus.loaded ? (
-                <>
-                  <CheckCircleOutlined />
-                  <span>
-                    嵌入模型就绪 · {embedderStatus.model_name} · {embedderStatus.dimension}维
-                  </span>
-                </>
-              ) : (
-                <>
-                  <WarningOutlined />
-                  <span>嵌入模型未加载</span>
-                  <Button
-                    size="small"
-                    type="primary"
-                    onClick={preloadEmbedder}
-                    loading={preloading}
-                    style={{ marginLeft: 8 }}
-                  >
-                    {preloading ? '加载中...' : '立即加载'}
-                  </Button>
-                </>
-              )}
-            </div>
-          )}
-        </div>
+        <PageHeader
+          title="RAG 知识库"
+          icon={<BookOutlined />}
+          style={{ marginBottom: 'var(--space-4)' }}
+          extraActions={
+            embedderStatus && (
+              <div
+                className={`${styles.statusBanner} ${embedderStatus.loaded ? styles.statusBannerSuccess : styles.statusBannerWarning}`}
+              >
+                {embedderStatus.loaded ? (
+                  <>
+                    <CheckCircleOutlined />
+                    <span>
+                      嵌入模型就绪 · {embedderStatus.model_name} · {embedderStatus.dimension}维
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <WarningOutlined />
+                    <span>嵌入模型未加载</span>
+                    <Button
+                      size="small"
+                      type="primary"
+                      onClick={preloadEmbedder}
+                      loading={preloading}
+                      style={{ marginLeft: 8 }}
+                    >
+                      {preloading ? '加载中...' : '立即加载'}
+                    </Button>
+                  </>
+                )}
+              </div>
+            )
+          }
+        />
 
         {/* 上传文档 */}
         <div className={`${glassStyles.glassCard} ${styles.card}`}>
@@ -378,33 +380,35 @@ export default function KnowledgeBase() {
           </div>
 
           {collectionInfo && (collectionInfo.documents || []).length > 0 ? (
-            (collectionInfo.documents || []).map((doc) => (
-              <div key={doc.doc_id} className={styles.docItem}>
-                <div className={styles.docItemInfo}>
-                  <div className={styles.docItemName}>
-                    <FileTextOutlined style={{ color: 'var(--accent-primary)' }} />
-                    <span>{doc.source}</span>
-                    <Tag color="blue" style={{ borderRadius: 4 }}>
-                      {doc.chunk_count} 块
-                    </Tag>
+            <MotionPresence>
+              {(collectionInfo.documents || []).map((doc) => (
+                <MotionItem key={doc.doc_id} className={styles.docItem}>
+                  <div className={styles.docItemInfo}>
+                    <div className={styles.docItemName}>
+                      <FileTextOutlined style={{ color: 'var(--accent-primary)' }} />
+                      <span>{doc.source}</span>
+                      <Tag color="blue" style={{ borderRadius: 4 }}>
+                        {doc.chunk_count} 块
+                      </Tag>
+                    </div>
+                    <div className={styles.docItemMeta}>
+                      <span>ID: {doc.doc_id}</span>
+                      <span>上传于 {new Date(doc.uploaded_at).toLocaleString('zh-CN')}</span>
+                    </div>
                   </div>
-                  <div className={styles.docItemMeta}>
-                    <span>ID: {doc.doc_id}</span>
-                    <span>上传于 {new Date(doc.uploaded_at).toLocaleString('zh-CN')}</span>
-                  </div>
-                </div>
-                <Button
-                  type="text"
-                  danger
-                  icon={<DeleteOutlined />}
-                  loading={operation.isRunning(`delete-knowledge-doc:${collectionId}:${doc.doc_id}`)}
-                  onClick={() => handleDelete(doc)}
-                  size="small"
-                >
-                  删除
-                </Button>
-              </div>
-            ))
+                  <Button
+                    type="text"
+                    danger
+                    icon={<DeleteOutlined />}
+                    loading={operation.isRunning(`delete-knowledge-doc:${collectionId}:${doc.doc_id}`)}
+                    onClick={() => handleDelete(doc)}
+                    size="small"
+                  >
+                    删除
+                  </Button>
+                </MotionItem>
+              ))}
+            </MotionPresence>
           ) : (
             <EmptyState
               compact

@@ -235,7 +235,7 @@ const ChatBranchManager: React.FC<ChatBranchManagerProps> = ({
                     justifyContent: 'space-between',
                     alignItems: 'center',
                     padding: '8px 12px',
-                    background: currentBranchId === branch.id ? '#e6f7ff' : '#fafafa',
+                    background: currentBranchId === branch.id ? 'var(--accent-primary-light)' : 'var(--bg-secondary)',
                     borderRadius: 6,
                   }}
                 >

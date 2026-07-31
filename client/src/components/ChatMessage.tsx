@@ -21,6 +21,7 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import ThinkingProcess from '../components/ThinkingProcess';
+import { formatClockTime } from '../utils/formatters';
 
 const CodePreview = lazy(() => import('../components/CodePreview'));
 import { useTypewriter } from '../hooks/chat/useTypewriter';
@@ -145,14 +146,6 @@ const ChatMessage: React.FC<ChatMessageProps> = memo(
     const handleRetry = useCallback(() => {
       onRetry?.(id);
     }, [id, onRetry]);
-
-    const formatTime = useCallback((timeStr?: string) => {
-      if (!timeStr) return '';
-      return new Date(timeStr).toLocaleTimeString('zh-CN', {
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-    }, []);
 
     const isPathLike = useCallback((value: string) => {
       const text = value.trim();
@@ -504,7 +497,7 @@ const ChatMessage: React.FC<ChatMessageProps> = memo(
         </motion.div>
 
         <div className={styles.footer}>
-          <span className={styles.timestamp}>{formatTime(timestamp)}</span>
+          <span className={styles.timestamp}>{formatClockTime(timestamp)}</span>
 
           {!isLoading && !isEditing && (
             <div className={styles.actions} style={isUser ? { flexDirection: 'row-reverse' } : {}}>

@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { memo } from 'react';
 import type { KeyboardEvent } from 'react';
 import { GlassHoverCard, useMotionConfig } from '../../components/motion';
+import SectionTitle from '../../components/shared/SectionTitle';
 import { staggerItem } from '../../theme/motion-tokens';
 import styles from '../Dashboard.module.css';
 import type { MainAction } from './types';
@@ -28,10 +29,10 @@ function MainActionsGrid({ actions }: MainActionsGridProps) {
 
   return (
     <div style={{ marginBottom: 'var(--space-8)' }}>
-      <h3 className={styles.sectionTitle}>
+      <SectionTitle variant="eyebrow" as="h3">
         <PlayCircleOutlined style={{ color: 'var(--accent-primary)' }} />
         主要操作入口
-      </h3>
+      </SectionTitle>
       <div className={styles.bentoGrid}>
         {actions.map((action) => (
           <div key={action.title} className={styles['span-3']}>

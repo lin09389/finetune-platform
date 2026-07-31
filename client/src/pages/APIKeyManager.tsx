@@ -19,7 +19,7 @@ import {
   Typography,
 } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import { MotionItem, MotionList, MotionPresence } from '../components/shared/MotionWrapper';
 import { useOperation } from '../hooks/useOperation';
 import { notify } from '../utils/notify';
 import {
@@ -371,7 +371,7 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ onConfigChange, in
   };
 
   return (
-    <MotionList style={{ display: 'flex', flexDirection: 'column', gap: 20 }} stagger={0.08}>
+    <MotionList style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <MotionItem>
         <div
           style={{
@@ -430,13 +430,14 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ onConfigChange, in
               <div style={{ fontWeight: 700, marginBottom: 12, color: 'var(--text-primary)' }}>
                 已保存供应商
               </div>
-              <Space direction="vertical" style={{ width: '100%' }} size="small">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
                 {savedKeys.length === 0 && <Text type="secondary">暂无配置，先在右侧添加一个供应商。</Text>}
-                {savedKeys.map((key) => (
-                  <div
-                    key={key.id}
-                    role="button"
-                    tabIndex={0}
+                <MotionPresence>
+                  {savedKeys.map((key) => (
+                    <MotionItem key={key.id}>
+                      <div
+                        role="button"
+                        tabIndex={0}
                     aria-current={selectedProvider === key.provider ? 'true' : undefined}
                     aria-label={`选择 API 配置 ${key.name || key.provider}`}
                     style={{
@@ -498,9 +499,11 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ onConfigChange, in
                     >
                       测试流式
                     </Button>
-                  </div>
-                ))}
-              </Space>
+                      </div>
+                    </MotionItem>
+                  ))}
+                </MotionPresence>
+              </div>
             </div>
           </Col>
 

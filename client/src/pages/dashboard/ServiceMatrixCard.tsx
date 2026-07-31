@@ -2,6 +2,7 @@ import { ApiOutlined, CloudOutlined, DatabaseOutlined, ThunderboltOutlined } fro
 import { motion } from 'framer-motion';
 import { memo } from 'react';
 import { GlassHoverCard, useMotionConfig } from '../../components/motion';
+import SectionTitle from '../../components/shared/SectionTitle';
 import { staggerItem } from '../../theme/motion-tokens';
 import styles from '../Dashboard.module.css';
 
@@ -19,10 +20,10 @@ function ServiceMatrixCard({ backendConnected, ollamaAvailable, storageReady, st
     <motion.div variants={getSafeVariants(staggerItem)} style={{ height: '100%' }}>
       <GlassHoverCard className={styles.statCard}>
         <div className={styles.servicesMatrix}>
-          <span className={styles.sectionTitle} style={{ marginBottom: 'var(--space-2)' }}>
+          <SectionTitle variant="eyebrow" as="span" style={{ marginBottom: 'var(--space-2)' }}>
             <ApiOutlined style={{ color: 'var(--accent-secondary)' }} />
             运行服务矩阵
-          </span>
+          </SectionTitle>
           <div className={styles.servicesGrid}>
             <div className={styles.serviceItem}>
               <span className={styles.serviceName}>

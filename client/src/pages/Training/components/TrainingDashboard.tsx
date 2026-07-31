@@ -13,6 +13,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Tag, Tooltip, message } from 'antd';
 import styles from './TrainingDashboard.module.css';
 import type { TrainingProgress as TrainingProgressType } from '../../../types';
+import { usePolling } from '../../../hooks/usePolling';
 import { getTrainingCheckpoints, subscribeTrainingLogs } from '../../../services/trainingApi';
 import { highlightLog, type LogTokenClasses } from './highlightLog';
 
@@ -48,6 +49,8 @@ interface TrainingDashboardProps {
   currentPhase?: string;
   retryCount?: number;
   currentTaskId?: string | null;
+  /** v2 事件报告 checkpoint 保存时递增，触发检查点列表立即刷新 */
+  checkpointSignal?: number;
   onResume?: (taskId: string, checkpointName: string) => void;
 }
 
@@ -396,6 +399,7 @@ const TrainingDashboard: React.FC<TrainingDashboardProps> = ({
   currentPhase,
   retryCount,
   currentTaskId,
+  checkpointSignal,
   onResume,
 }) => {
   const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
@@ -417,13 +421,15 @@ const TrainingDashboard: React.FC<TrainingDashboardProps> = ({
     }
   }, [currentTaskId]);
 
+  // 首次/任务切换时拉取一次；v2 checkpoint 保存事件触发立即刷新（checkpointSignal）
   useEffect(() => {
-    fetchCheckpoints();
-    if (currentTaskId && (status === 'training' || status === 'loading' || status === 'saving')) {
-      const timer = setInterval(fetchCheckpoints, 10000);
-      return () => clearInterval(timer);
-    }
-  }, [currentTaskId, status, fetchCheckpoints]);
+    void fetchCheckpoints();
+  }, [currentTaskId, status, checkpointSignal, fetchCheckpoints]);
+  // 事件触发为主，训练进行中保留 30s 低频兜底轮询（v2 事件不携带检查点清单）
+  usePolling(fetchCheckpoints, 30000, {
+    enabled: Boolean(currentTaskId) && (status === 'training' || status === 'loading' || status === 'saving'),
+    immediate: false,
+  });
 
   // Stream real training logs (batched updates)
   useEffect(() => {

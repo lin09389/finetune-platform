@@ -7,6 +7,8 @@ import { useState } from 'react';
 
 import MemoryManager from '../components/MemoryManager';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import PageHeader from '../components/shared/PageHeader';
+import SectionTitle from '../components/shared/SectionTitle';
 import styles from './MemoryPage.module.css';
 
 const tiers = [
@@ -31,24 +33,19 @@ export default function MemoryPage() {
   const [memoryManagerOpen, setMemoryManagerOpen] = useState(false);
 
   return (
-    <MotionList className={styles.container} stagger={0.1}>
+    <MotionList className={styles.container}>
       <MotionItem>
         {/* 标题栏 */}
-        <div className={styles.headerCard}>
-          <div className={styles.headerIcon}>
-            <BulbOutlined />
-          </div>
-          <div>
-            <h2 className={styles.headerTitle}>智能记忆系统</h2>
-            <p className={styles.headerSubtitle}>
-              长期用户记忆已收口为独立数据源，RAG、项目上下文和聊天拼装由 context 层统一负责
-            </p>
-          </div>
-        </div>
+        <PageHeader
+          title="智能记忆系统"
+          icon={<BulbOutlined />}
+          subtitle="长期用户记忆已收口为独立数据源，RAG、项目上下文和聊天拼装由 context 层统一负责"
+          style={{ marginBottom: 'var(--space-4)' }}
+        />
 
         {/* 记忆边界说明 */}
         <div className={styles.tiersCard}>
-          <div className={styles.sectionTitle}>当前边界</div>
+          <SectionTitle>当前边界</SectionTitle>
           <div className={styles.tiersGrid}>
             {tiers.map((tier) => (
               <div key={tier.name} className={styles.tierItem}>

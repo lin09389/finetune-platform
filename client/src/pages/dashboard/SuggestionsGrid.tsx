@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { memo } from 'react';
 import { InteractiveButton, useMotionConfig } from '../../components/motion';
 import GlassCard from '../../components/shared/GlassCard';
+import SectionTitle from '../../components/shared/SectionTitle';
 import { staggerItem } from '../../theme/motion-tokens';
 import styles from '../Dashboard.module.css';
 import type { Suggestion } from './types';
@@ -28,10 +29,10 @@ function SuggestionsGrid({ suggestions }: SuggestionsGridProps) {
   const { getSafeVariants } = useMotionConfig();
   return (
     <div style={{ marginBottom: 'var(--space-8)' }}>
-      <h3 className={styles.sectionTitle}>
+      <SectionTitle variant="eyebrow" as="h3">
         <InfoCircleOutlined style={{ color: 'var(--info)' }} />
         下一步建议
-      </h3>
+      </SectionTitle>
       <div className={styles.suggestionsGrid}>
         {suggestions.map((suggestion, index) => {
           const color = suggestionColor(suggestion.type);

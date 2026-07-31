@@ -6,7 +6,7 @@ import {
   SwapOutlined,
 } from '@ant-design/icons';
 import { Alert, Badge, Button, Col, Divider, Input, Row, Select, Slider, Space, Tag, Switch } from 'antd';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import GlassCard from '../components/shared/GlassCard';
 import PageHeader from '../components/shared/PageHeader';
 import StatusState from '../components/shared/StatusState';
@@ -50,10 +50,23 @@ export default function Inference() {
   const [comparisonMode, setComparisonMode] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
 
+  const loadPerformance = useCallback(async () => {
+    const recommendations = await getPerformanceRecommendations().catch(() => null);
+    setPerformanceContext(recommendations as PerformanceRecommendations | null);
+  }, []);
+
   useEffect(() => {
     void refreshInference();
-    loadPerformance();
-  }, [backendStatus, refreshInference]);
+    void loadPerformance();
+  }, [backendStatus, refreshInference, loadPerformance]);
+
+  // 卸载时中止在途流式推理，避免向已卸载组件 setState
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (observed.inference.currentBackend) {
@@ -76,11 +89,6 @@ export default function Inference() {
     });
   }, [currentBackend, selectedModel, setInferenceSelection]);
 
-  const loadPerformance = async () => {
-    const recommendations = await getPerformanceRecommendations().catch(() => null);
-    setPerformanceContext(recommendations as PerformanceRecommendations | null);
-  };
-
   const handleBackendChange = async (backend: string) => {
     try {
       await switchBackend(backend);
@@ -90,7 +98,7 @@ export default function Inference() {
       await refreshInference();
       const backendLabel = observed.inference.backends.find((item) => item.id === backend)?.name || backend;
       notify.success(`已切换到 ${backendLabel} 后端`);
-    } catch (error) {
+    } catch {
       notify.error('切换失败');
     }
   };
@@ -171,7 +179,7 @@ export default function Inference() {
   };
 
   return (
-    <MotionList className={styles.container} stagger={0.08}>
+    <MotionList className={styles.container}>
       <MotionItem>
         <PageHeader
           title="推理测试"
@@ -195,16 +203,9 @@ export default function Inference() {
           <Row gutter={[24, 24]}>
             <Col xs={24} lg={16}>
               <GlassCard className={styles.card}>
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    marginBottom: 'var(--space-6)',
-                  }}
-                >
+                <div className={styles.cardHead}>
                   <Space>
-                    <h3 style={{ margin: 0, fontSize: 'var(--text-lg)', color: 'var(--text-primary)' }}>对话测试</h3>
+                    <h3 className={styles.cardTitle}>对话测试</h3>
                     <Select
                       value={currentBackend}
                       onChange={handleBackendChange}
@@ -336,22 +337,11 @@ export default function Inference() {
             <Col xs={24} lg={8}>
               <Space direction="vertical" size={24} style={{ width: '100%' }}>
                 <GlassCard>
-                  <h3
-                    style={{
-                      marginTop: 0,
-                      marginBottom: 'var(--space-6)',
-                      fontSize: 'var(--text-lg)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    推理参数
-                  </h3>
+                  <h3 className={styles.cardTitle}>推理参数</h3>
 
-                  <div style={{ marginBottom: 'var(--space-6)' }}>
-                    <div
-                      style={{ marginBottom: 'var(--space-2)', display: 'flex', justifyContent: 'space-between' }}
-                    >
-                      <span style={{ color: 'var(--text-primary)' }}>最大Token数</span>
+                  <div className={styles.paramBlock}>
+                    <div className={styles.paramRow}>
+                      <span>最大Token数</span>
                       <Tag color="blue" style={{ borderRadius: 'var(--radius-sm)' }}>
                         {maxTokens}
                       </Tag>
@@ -366,11 +356,9 @@ export default function Inference() {
                     />
                   </div>
 
-                  <div style={{ marginBottom: 'var(--space-6)' }}>
-                    <div
-                      style={{ marginBottom: 'var(--space-2)', display: 'flex', justifyContent: 'space-between' }}
-                    >
-                      <span style={{ color: 'var(--text-primary)' }}>Temperature (创造性)</span>
+                  <div className={styles.paramBlock}>
+                    <div className={styles.paramRow}>
+                      <span>Temperature (创造性)</span>
                       <Tag color="blue" style={{ borderRadius: 'var(--radius-sm)' }}>
                         {temperature}
                       </Tag>
@@ -391,14 +379,7 @@ export default function Inference() {
                   </div>
 
                   <Divider style={{ borderColor: 'var(--border-color)' }}>参数说明</Divider>
-                  <ul
-                    style={{
-                      paddingLeft: 'var(--space-5)',
-                      color: 'var(--text-secondary)',
-                      fontSize: 'var(--text-sm)',
-                      margin: 0,
-                    }}
-                  >
+                  <ul className={styles.tipList}>
                     <li>
                       <b>Max Tokens:</b> 限制回复的最大长度
                     </li>
@@ -412,16 +393,7 @@ export default function Inference() {
                 </GlassCard>
 
                 <GlassCard>
-                  <h3
-                    style={{
-                      marginTop: 0,
-                      marginBottom: 'var(--space-4)',
-                      fontSize: 'var(--text-lg)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    推理后端
-                  </h3>
+                  <h3 className={styles.cardTitle}>推理后端</h3>
                   {observed.inference.backends.map((backend) => (
                     <div
                       key={backend.id}
@@ -431,10 +403,6 @@ export default function Inference() {
                       aria-current={currentBackend === backend.id ? 'true' : undefined}
                       aria-disabled={!backend.available}
                       aria-label={`选择推理后端 ${backend.id}`}
-                      style={{
-                        cursor: backend.available ? 'pointer' : 'not-allowed',
-                        opacity: backend.available ? 1 : 0.6,
-                      }}
                       onClick={() => backend.available && handleBackendChange(backend.id)}
                       onKeyDown={(e) => {
                         if (backend.available && (e.key === 'Enter' || e.key === ' ')) {
@@ -443,40 +411,15 @@ export default function Inference() {
                         }
                       }}
                     >
-                      <div
-                        style={{
-                          fontWeight: currentBackend === backend.id ? 'var(--font-semibold)' : 'var(--font-normal)',
-                          color: 'var(--text-primary)',
-                        }}
-                      >
-                        {backend.name}
-                      </div>
-                      <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>
-                        {backend.description}
-                      </div>
+                      <div className={styles.backendItemName}>{backend.name}</div>
+                      <div className={styles.backendItemDesc}>{backend.description}</div>
                     </div>
                   ))}
                 </GlassCard>
 
                 <GlassCard>
-                  <h3
-                    style={{
-                      marginTop: 0,
-                      marginBottom: 'var(--space-4)',
-                      fontSize: 'var(--text-lg)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    使用提示
-                  </h3>
-                  <ul
-                    style={{
-                      paddingLeft: 'var(--space-5)',
-                      color: 'var(--text-secondary)',
-                      fontSize: 'var(--text-sm)',
-                      margin: 0,
-                    }}
-                  >
+                  <h3 className={styles.cardTitle}>使用提示</h3>
+                  <ul className={styles.tipList}>
                     <li>支持 HuggingFace 本地模型推理</li>
                     <li>也支持 Ollama 部署的模型</li>
                     <li>训练完成后可在推理测试中验证效果</li>

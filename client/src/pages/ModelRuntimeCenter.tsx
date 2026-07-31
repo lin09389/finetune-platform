@@ -405,7 +405,7 @@ export default function ModelRuntimeCenter() {
   );
 
   return (
-    <MotionList className={styles.container} stagger={0.06}>
+    <MotionList className={styles.container}>
       <MotionItem>
         <section className={styles.commandBand}>
           <div className={styles.commandCopy}>

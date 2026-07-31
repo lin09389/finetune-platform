@@ -7,11 +7,10 @@ import {
   ThunderboltOutlined,
   UserOutlined,
 } from '@ant-design/icons';
+import { Button, Input } from 'antd';
 import React from 'react';
 import AnimatedLayout from '../components/shared/AnimatedLayout';
 import GlassCard from '../components/shared/GlassCard';
-import NeumorphicButton from '../components/shared/NeumorphicButton';
-import PremiumInput from '../components/shared/PremiumInput';
 
 const DesignSystem: React.FC = () => {
   return (
@@ -62,7 +61,7 @@ const DesignSystem: React.FC = () => {
                 <p className="text-text-secondary text-sm">
                   标准的玻璃拟态效果，具备反射层与微质感噪声，推荐作为主卡片使用。
                 </p>
-                <NeumorphicButton size="sm">探索更多</NeumorphicButton>
+                <Button size="small">探索更多</Button>
               </div>
             </GlassCard>
 
@@ -93,44 +92,38 @@ const DesignSystem: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-12">
               <div className="space-y-6">
                 <h4 className="text-sm font-bold uppercase tracking-widest text-text-tertiary">
-                  物理按压按钮
+                  标准按钮体系
                 </h4>
                 <div className="flex flex-wrap gap-4">
-                  <NeumorphicButton variant="primary">
-                    <RocketOutlined /> 启动训练
-                  </NeumorphicButton>
-                  <NeumorphicButton variant="secondary">取消操作</NeumorphicButton>
-                  <NeumorphicButton variant="danger">删除数据</NeumorphicButton>
-                  <NeumorphicButton variant="ghost">幽灵按钮</NeumorphicButton>
+                  <Button type="primary" icon={<RocketOutlined />}>
+                    启动训练
+                  </Button>
+                  <Button>取消操作</Button>
+                  <Button danger>删除数据</Button>
+                  <Button type="text">文本按钮</Button>
                 </div>
                 <div className="flex flex-wrap items-center gap-4">
-                  <NeumorphicButton size="sm">Small</NeumorphicButton>
-                  <NeumorphicButton size="md">Medium</NeumorphicButton>
-                  <NeumorphicButton size="lg">Large Size</NeumorphicButton>
+                  <Button size="small">Small</Button>
+                  <Button>Medium</Button>
+                  <Button size="large">Large Size</Button>
                 </div>
               </div>
 
               <div className="space-y-6">
                 <h4 className="text-sm font-bold uppercase tracking-widest text-text-tertiary">
-                  精致表单输入
+                  表单输入
                 </h4>
                 <div className="space-y-4">
-                  <PremiumInput
-                    label="用户名"
-                    placeholder="请输入您的姓名"
-                    icon={<UserOutlined />}
-                  />
-                  <PremiumInput
-                    label="电子邮箱"
+                  <Input placeholder="请输入您的姓名" prefix={<UserOutlined />} />
+                  <Input
                     placeholder="name@example.com"
-                    icon={<MailOutlined />}
+                    prefix={<MailOutlined />}
                     suffix={<span className="text-[10px] font-bold opacity-50">VERIFIED</span>}
                   />
-                  <PremiumInput
-                    label="带有错误的输入"
-                    placeholder="错误的输入状态..."
-                    error="格式不正确，请重新输入"
-                  />
+                  <div className="space-y-1">
+                    <Input placeholder="错误的输入状态..." status="error" />
+                    <p className="text-xs text-error m-0">格式不正确，请重新输入</p>
+                  </div>
                 </div>
               </div>
             </div>
@@ -179,8 +172,8 @@ const DesignSystem: React.FC = () => {
                   变更以及动效优化建议。
                 </p>
                 <div className="flex gap-4">
-                  <NeumorphicButton variant="primary">查看迁移指南</NeumorphicButton>
-                  <NeumorphicButton variant="secondary">下载设计手册</NeumorphicButton>
+                  <Button type="primary">查看迁移指南</Button>
+                  <Button>下载设计手册</Button>
                 </div>
               </div>
               <div className="w-32 h-32 md:w-48 md:h-48 rounded-2xl bg-gradient-to-br from-accent-primary/20 to-accent-secondary/20 flex items-center justify-center border border-accent-primary/10">

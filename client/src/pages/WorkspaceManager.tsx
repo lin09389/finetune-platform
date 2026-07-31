@@ -18,7 +18,8 @@ import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from '
 import { useNavigate } from 'react-router-dom';
 import EmptyState from '../components/shared/EmptyState';
 import LoadingState from '../components/shared/LoadingState';
-import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import { MotionItem, MotionList, MotionPresence } from '../components/shared/MotionWrapper';
+import PageHeader from '../components/shared/PageHeader';
 import StatusState from '../components/shared/StatusState';
 import {
   WorkspaceContinuationContext,
@@ -410,21 +411,21 @@ export default function WorkspaceManager() {
   };
 
   return (
-    <MotionList className={styles.container} stagger={0.08}>
+    <MotionList className={styles.container}>
       <MotionItem>
-        <div className={styles.headerCard}>
-          <div className={styles.headerLeft}>
-            <div className={styles.headerIcon}><FolderOutlined /></div>
-            <div>
-              <h2 className={styles.headerTitle}>工作空间管理</h2>
-              <p className={styles.headerSubtitle}>Beta 能力：管理知识库工作空间，具体能力仍取决于本地存储与索引状态</p>
-            </div>
-          </div>
-          <Space wrap className={styles.headerActions}>
-            <Button type="primary" icon={<ImportOutlined />} onClick={openImport}>导入 Workspace</Button>
+        <PageHeader
+          title="工作空间管理"
+          icon={<FolderOutlined />}
+          status={{ text: 'Beta', color: 'blue' }}
+          subtitle="管理知识库工作空间，具体能力仍取决于本地存储与索引状态"
+          style={{ marginBottom: 'var(--space-4)' }}
+          secondaryAction={
             <Button icon={<PlusOutlined />} data-testid="workspace-create-primary" onClick={() => openModal()}>新建工作空间</Button>
-          </Space>
-        </div>
+          }
+          primaryAction={
+            <Button type="primary" icon={<ImportOutlined />} onClick={openImport}>导入 Workspace</Button>
+          }
+        />
 
         <div className={styles.listCard}>
           <div className={styles.toolbarRow}>
@@ -433,22 +434,23 @@ export default function WorkspaceManager() {
           </div>
           {workspaces.length > 0 ? (
             <div className={styles.wsGrid}>
-              {workspaces.map((ws) => {
-                const isActive = activeWorkspaceId === ws.id;
-                return (
-                  <div
-                    key={ws.id}
-                    className={`${styles.wsCard} ${isActive ? styles.wsCardActive : ''}`}
-                    onClick={(event) => {
-                      if ((event.target as HTMLElement).closest('button') || (event.target as HTMLElement).closest('.ant-modal')) return;
-                      handleSelectActiveWorkspace(ws);
-                    }}
-                    title="点击可设为当前活动工作空间"
-                  >
+              <MotionPresence>
+                {workspaces.map((ws) => {
+                  const isActive = activeWorkspaceId === ws.id;
+                  return (
+                    <MotionItem
+                      key={ws.id}
+                      className={`${styles.wsCard} ${isActive ? styles.wsCardActive : ''}`}
+                      onClick={(event) => {
+                        if ((event.target as HTMLElement).closest('button') || (event.target as HTMLElement).closest('.ant-modal')) return;
+                        handleSelectActiveWorkspace(ws);
+                      }}
+                      title="点击可设为当前活动工作空间"
+                    >
                     <div className={styles.wsCardTitle}>
                       <FolderOutlined className={styles.wsIcon} />
                       <span>{ws.name}</span>
-                      <Badge count={ws.vector_count} size="small" color="blue" />
+                      <Badge count={ws.vector_count} size="small" color="var(--info)" />
                     </div>
                     <div className={styles.wsDesc}>{ws.description || '暂无描述'}</div>
                     <div className={styles.wsTime}>{ws.local_path ? `本地路径：${ws.local_path}` : '未绑定本地目录'}</div>
@@ -470,9 +472,10 @@ export default function WorkspaceManager() {
                       <Button type="text" size="small" icon={<EditOutlined />} onClick={(event) => { event.stopPropagation(); openModal(ws); }}>编辑</Button>
                       <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={(event) => { event.stopPropagation(); handleDelete(ws.id); }}>删除</Button>
                     </div>
-                  </div>
-                );
-              })}
+                    </MotionItem>
+                  );
+                })}
+              </MotionPresence>
             </div>
           ) : (
             <EmptyState

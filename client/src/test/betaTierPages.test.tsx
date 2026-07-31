@@ -62,7 +62,8 @@ describe('beta tier page copy', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText(/Beta 能力：管理知识库工作空间/i)).toBeInTheDocument();
+      expect(screen.getByText('Beta')).toBeInTheDocument();
+      expect(screen.getByText(/管理知识库工作空间/i)).toBeInTheDocument();
       expect(screen.getByText(/工作空间结构已经可试用/i)).toBeInTheDocument();
     });
   });
@@ -71,7 +72,8 @@ describe('beta tier page copy', () => {
     render(<ProjectContext />);
 
     await waitFor(() => {
-      expect(screen.getByText(/Beta 能力：扫描并索引本地项目/i)).toBeInTheDocument();
+      expect(screen.getByText('Beta')).toBeInTheDocument();
+      expect(screen.getByText(/扫描并索引本地项目/i)).toBeInTheDocument();
       expect(screen.getByText(/页面可用不代表索引一定完整/i)).toBeInTheDocument();
     });
   });

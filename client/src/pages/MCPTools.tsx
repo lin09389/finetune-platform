@@ -11,6 +11,8 @@ import {
 import { message } from 'antd';
 import { useEffect, useState } from 'react';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import PageHeader from '../components/shared/PageHeader';
+import StatCard from '../components/shared/StatCard';
 import { apiClient } from '../services/api';
 import { appModal } from '../utils/modal';
 import styles from './MCPTools.module.css';
@@ -196,8 +198,15 @@ export default function MCPTools() {
   const connectedCount = servers.filter((s) => s.status === 'connected').length;
 
   return (
-    <MotionList className={styles.page} stagger={0.08}>
+    <MotionList className={styles.page}>
       <MotionItem>
+        <PageHeader
+          title="MCP 工具集成"
+          icon={<ApiOutlined />}
+          status={{ text: '实验', color: 'gold' }}
+          subtitle="接入 MCP 服务器并调用其暴露的工具"
+          style={{ marginBottom: 'var(--space-4)' }}
+        />
         <div className={styles.experimentBanner}>
           <WarningOutlined style={{ color: 'var(--warning)', flexShrink: 0, marginTop: 2 }} />
           <p>
@@ -237,55 +246,27 @@ export default function MCPTools() {
           </p>
         </div>
 
-        <h2 className={styles.pageTitle}>
-          <ApiOutlined /> MCP 工具集成（实验）
-        </h2>
-
         {/* Stats */}
         <div className={styles.statsRow}>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon}>
-              <LinkOutlined style={{ color: 'var(--accent-primary)' }} />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>已连接服务器</div>
-              <div className={styles.statValue}>
-                {connectedCount}
-                <span className={styles.statSuffix}>/ {servers.length}</span>
-              </div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon}>
-              <ApiOutlined style={{ color: 'var(--accent-primary)' }} />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>可用工具</div>
-              <div className={styles.statValue}>{tools.length}</div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon} style={{ background: 'rgba(34,197,94,0.12)' }}>
-              <span style={{ color: 'var(--success)', fontSize: 13, fontWeight: 700 }}>stdio</span>
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>stdio 连接</div>
-              <div className={styles.statValue}>
-                {servers.filter((s) => s.transport === 'stdio').length}
-              </div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon} style={{ background: 'rgba(250,173,20,0.12)' }}>
-              <span style={{ color: 'var(--warning)', fontSize: 13, fontWeight: 700 }}>SSE</span>
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>SSE 连接</div>
-              <div className={styles.statValue}>
-                {servers.filter((s) => s.transport === 'sse').length}
-              </div>
-            </div>
-          </div>
+          <StatCard
+            icon={<LinkOutlined />}
+            label="已连接服务器"
+            value={connectedCount}
+            suffix={`/ ${servers.length}`}
+          />
+          <StatCard icon={<ApiOutlined />} label="可用工具" value={tools.length} />
+          <StatCard
+            icon={<span style={{ fontSize: 13, fontWeight: 700 }}>stdio</span>}
+            tone="success"
+            label="stdio 连接"
+            value={servers.filter((s) => s.transport === 'stdio').length}
+          />
+          <StatCard
+            icon={<span style={{ fontSize: 13, fontWeight: 700 }}>SSE</span>}
+            tone="warning"
+            label="SSE 连接"
+            value={servers.filter((s) => s.transport === 'sse').length}
+          />
         </div>
 
         {/* Servers card */}

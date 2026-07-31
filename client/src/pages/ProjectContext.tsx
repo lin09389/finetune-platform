@@ -9,6 +9,8 @@ import {
 import { Button, Input, message, Popconfirm, Progress, Tag } from 'antd';
 import { useCallback, useEffect, useState } from 'react';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import PageHeader from '../components/shared/PageHeader';
+import SectionTitle from '../components/shared/SectionTitle';
 import { useOperation } from '../hooks/useOperation';
 import { extractApiErrorMessage } from '../services/api';
 import {
@@ -17,6 +19,7 @@ import {
   removeProjectContext,
   scanProject,
 } from '../services/projectContextApi';
+import { formatDateTime } from '../utils/formatters';
 import styles from './ProjectContext.module.css';
 
 const getErrorMessage = (error: unknown, fallback: string): string =>
@@ -126,11 +129,6 @@ export default function ProjectContext() {
     );
   };
 
-  const formatTime = (timeStr?: string) => {
-    if (!timeStr) return '未知';
-    return new Date(timeStr).toLocaleString('zh-CN');
-  };
-
   const statusClass =
     indexingStatus.status === 'error'
       ? styles.error
@@ -148,26 +146,22 @@ export default function ProjectContext() {
     );
 
   return (
-    <MotionList className={styles.container} stagger={0.08}>
+    <MotionList className={styles.container}>
       <MotionItem>
         {/* 标题栏 */}
-        <div className={styles.headerCard}>
-          <div className={styles.headerIcon}>
-            <CodeOutlined />
-          </div>
-          <div>
-            <h2 className={styles.headerTitle}>项目上下文管理</h2>
-            <p className={styles.headerSubtitle}>
-              Beta 能力：扫描并索引本地项目，但理解质量仍受仓库规模、语言和索引状态影响
-            </p>
-          </div>
-        </div>
+        <PageHeader
+          title="项目上下文管理"
+          icon={<CodeOutlined />}
+          status={{ text: 'Beta', color: 'blue' }}
+          subtitle="扫描并索引本地项目，理解质量仍受仓库规模、语言和索引状态影响"
+          style={{ marginBottom: 'var(--space-4)' }}
+        />
 
         {/* 扫描卡片 */}
         <div className={styles.scanCard}>
-          <div className={styles.sectionTitle}>
+          <SectionTitle>
             <FolderOutlined /> 扫描项目
-          </div>
+          </SectionTitle>
           <div style={{ marginBottom: 12, color: 'var(--text-secondary)', fontSize: 13 }}>
             页面可用不代表索引一定完整；请以扫描结果、索引进度和后续检索效果为准。
           </div>
@@ -201,9 +195,9 @@ export default function ProjectContext() {
         {/* 已索引项目列表 */}
         <div className={styles.projectsCard}>
           <div className={styles.cardTitleRow}>
-            <div className={styles.sectionTitle} style={{ marginBottom: 0 }}>
+            <SectionTitle style={{ marginBottom: 0 }}>
               <CodeOutlined /> 已索引的项目（{projects.length}）
-            </div>
+            </SectionTitle>
           </div>
 
           {projects.length === 0 ? (
@@ -241,7 +235,7 @@ export default function ProjectContext() {
                   </div>
                   {project.indexed_at && (
                     <div className={styles.projectTime}>
-                      索引时间：{formatTime(project.indexed_at)}
+                      索引时间：{formatDateTime(project.indexed_at)}
                     </div>
                   )}
                 </div>
@@ -263,7 +257,7 @@ export default function ProjectContext() {
 
         {/* 使用说明 */}
         <div className={styles.helpCard}>
-          <div className={styles.sectionTitle}>使用说明</div>
+          <SectionTitle>使用说明</SectionTitle>
           <ul className={styles.helpList}>
             <li>输入项目根目录路径，点击"扫描项目"开始分析</li>
             <li>系统会自动检测技术栈、分析项目结构、提取代码符号</li>

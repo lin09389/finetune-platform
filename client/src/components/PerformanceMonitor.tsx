@@ -20,6 +20,7 @@ import {
   Tooltip,
 } from 'antd';
 import React, { useCallback, useEffect, useState } from 'react';
+import { usePolling } from '../hooks/usePolling';
 import { getPerformanceMetrics, getPerformanceSuggestions } from '../services/performanceApi';
 
 interface PerformanceMetrics {
@@ -125,13 +126,7 @@ const PerformanceMonitor: React.FC = () => {
     }
   }, []);
 
-  useEffect(() => {
-    void fetchMetrics();
-    const interval = setInterval(() => {
-      void fetchMetrics();
-    }, 5000);
-    return () => clearInterval(interval);
-  }, [fetchMetrics]);
+  usePolling(fetchMetrics, 5000);
 
   useEffect(() => {
     void fetchSuggestions();
@@ -147,9 +142,9 @@ const PerformanceMonitor: React.FC = () => {
   };
 
   const getPerformanceColor = (value: number, thresholds: [number, number]) => {
-    if (value >= thresholds[1]) return '#52c41a';
-    if (value >= thresholds[0]) return '#faad14';
-    return '#ff4d4f';
+    if (value >= thresholds[1]) return 'var(--success)';
+    if (value >= thresholds[0]) return 'var(--warning)';
+    return 'var(--error)';
   };
 
   const getImpactColor = (impact: string) => {

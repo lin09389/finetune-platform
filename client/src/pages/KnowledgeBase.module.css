@@ -5,24 +5,6 @@
   gap: 24px;
 }
 
-.headerCard {
-  padding: 24px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.title {
-  margin: 0;
-  font-size: var(--text-xl);
-  font-weight: var(--font-bold);
-  color: var(--text-primary);
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  letter-spacing: -0.01em;
-}
-
 .statusBanner {
   border-radius: 12px;
   padding: 14px 18px;

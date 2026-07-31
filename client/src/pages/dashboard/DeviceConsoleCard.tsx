@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { memo } from 'react';
 import { GlassHoverCard, useMotionConfig } from '../../components/motion';
 import { CountUp } from '../../components/shared/MotionWrapper';
+import SectionTitle from '../../components/shared/SectionTitle';
 import { staggerItem } from '../../theme/motion-tokens';
 import styles from '../Dashboard.module.css';
 
@@ -23,10 +24,10 @@ function DeviceConsoleCard({ vramUsed, vramTotal, vramPercent, memUsed, memTotal
       <GlassHoverCard className={styles.statCard}>
         <div className={styles.deviceConsole}>
           <div className={styles.deviceTitleArea}>
-            <span className={styles.sectionTitle} style={{ marginBottom: 0 }}>
+            <SectionTitle variant="eyebrow" as="span" style={{ marginBottom: 0 }}>
               <DesktopOutlined style={{ color: 'var(--info)' }} />
               硬件设备控制台
-            </span>
+            </SectionTitle>
           </div>
 
           <div className={styles.deviceMetricsGrid}>

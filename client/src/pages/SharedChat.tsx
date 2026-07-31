@@ -8,9 +8,10 @@ import {
 import { Alert, Button, Card, Space, Spin, Tag, Typography, message } from 'antd';
 import React, { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
+import PageHeader from '../components/shared/PageHeader';
 import { getSharedChat, getSharedChatMarkdown } from '../services/chatShareApi';
 
-const { Title, Text, Paragraph } = Typography;
+const { Text, Paragraph } = Typography;
 
 interface SharedMessage {
   id: string;
@@ -109,7 +110,7 @@ const SharedChatPage: React.FC = () => {
           size="small"
           style={{
             maxWidth: '80%',
-            background: isUser ? '#e6f7ff' : '#fff',
+            background: isUser ? 'var(--accent-primary-light)' : 'var(--bg-secondary)',
             borderRadius: 12,
           }}
         >
@@ -178,46 +179,35 @@ const SharedChatPage: React.FC = () => {
         minHeight: '100vh',
       }}
     >
-      <Card style={{ marginBottom: 24 }}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'flex-start',
-            gap: 16,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div>
-            <Title level={3} style={{ margin: 0 }}>
-              {share.title}
-            </Title>
-            <Space style={{ marginTop: 8 }} wrap>
-              <Text type="secondary">
-                <ClockCircleOutlined style={{ marginRight: 4 }} />
-                {new Date(share.created_at).toLocaleString('zh-CN')}
-              </Text>
-              <Text type="secondary">
-                <EyeOutlined style={{ marginRight: 4 }} />
-                {share.view_count} 次浏览
-              </Text>
-              {share.expires_at && (
-                <Tag color="orange">
-                  过期时间：{new Date(share.expires_at).toLocaleString('zh-CN')}
-                </Tag>
-              )}
-            </Space>
-          </div>
+      <PageHeader
+        title={share.title}
+        icon={<ShareAltOutlined />}
+        subtitle={
           <Space wrap>
-            <Button icon={<CopyOutlined />} onClick={handleCopyLink}>
-              复制链接
-            </Button>
-            <Button icon={<DownloadOutlined />} onClick={handleExportMarkdown}>
-              导出 Markdown
-            </Button>
+            <Text type="secondary">
+              <ClockCircleOutlined style={{ marginRight: 4 }} />
+              {new Date(share.created_at).toLocaleString('zh-CN')}
+            </Text>
+            <Text type="secondary">
+              <EyeOutlined style={{ marginRight: 4 }} />
+              {share.view_count} 次浏览
+            </Text>
+            {share.expires_at && (
+              <Tag color="orange">过期时间：{new Date(share.expires_at).toLocaleString('zh-CN')}</Tag>
+            )}
           </Space>
-        </div>
-      </Card>
+        }
+        secondaryAction={
+          <Button icon={<CopyOutlined />} onClick={handleCopyLink}>
+            复制链接
+          </Button>
+        }
+        primaryAction={
+          <Button icon={<DownloadOutlined />} onClick={handleExportMarkdown}>
+            导出 Markdown
+          </Button>
+        }
+      />
 
       <Card>
         <div style={{ padding: '8px 0' }}>

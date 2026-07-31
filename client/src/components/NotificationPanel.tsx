@@ -9,6 +9,7 @@ import {
 } from '@ant-design/icons';
 import { Avatar, Badge, Button, Drawer, Empty, List, Space, Tag, Tooltip } from 'antd';
 import { useCallback, useState } from 'react';
+import { formatRelativeTime } from '../utils/formatters';
 
 export interface Notification {
   id: string;
@@ -31,28 +32,28 @@ const getTypeConfig = (type: string) => {
     case 'success':
       return {
         color: 'var(--success)',
-        bgColor: '#d1fae5',
+        bgColor: 'var(--success-light)',
         icon: <CheckCircleOutlined />,
         label: '成功',
       };
     case 'warning':
       return {
         color: 'var(--warning)',
-        bgColor: '#fef3c7',
+        bgColor: 'var(--warning-light)',
         icon: <ExclamationCircleOutlined />,
         label: '警告',
       };
     case 'error':
       return {
-        color: '#ef4444',
-        bgColor: '#fee2e2',
+        color: 'var(--error)',
+        bgColor: 'var(--error-light)',
         icon: <CloseCircleOutlined />,
         label: '错误',
       };
     default:
       return {
         color: 'var(--accent-primary)',
-        bgColor: '#dbeafe',
+        bgColor: 'var(--info-light)',
         icon: <InfoCircleOutlined />,
         label: '通知',
       };
@@ -68,21 +69,6 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({
   const [visible, setVisible] = useState(false);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
-
-  const formatTime = (timestamp: number) => {
-    const date = new Date(timestamp);
-    const now = new Date();
-    const diff = now.getTime() - date.getTime();
-    const minutes = Math.floor(diff / 60000);
-    const hours = Math.floor(diff / 3600000);
-    const days = Math.floor(diff / 86400000);
-
-    if (minutes < 1) return '刚刚';
-    if (minutes < 60) return `${minutes}分钟前`;
-    if (hours < 24) return `${hours}小时前`;
-    if (days < 7) return `${days}天前`;
-    return date.toLocaleDateString('zh-CN');
-  };
 
   return (
     <>
@@ -294,7 +280,7 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({
                             fontWeight: 500,
                           }}
                         >
-                          {formatTime(item.timestamp)}
+                          {formatRelativeTime(item.timestamp)}
                         </span>
                       </div>
                     }

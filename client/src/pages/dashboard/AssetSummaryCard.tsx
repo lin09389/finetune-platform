@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { memo } from 'react';
 import { GlassHoverCard, useMotionConfig } from '../../components/motion';
 import { CountUp } from '../../components/shared/MotionWrapper';
+import SectionTitle from '../../components/shared/SectionTitle';
 import { staggerItem } from '../../theme/motion-tokens';
 import styles from '../Dashboard.module.css';
 
@@ -20,10 +21,10 @@ function AssetSummaryCard({ availableModelCount, datasetCount, onGoModels, onGoD
     <motion.div variants={getSafeVariants(staggerItem)} style={{ height: '100%' }}>
       <GlassHoverCard className={styles.statCard}>
         <div className={styles.assetStatusCard}>
-          <span className={styles.sectionTitle}>
+          <SectionTitle variant="eyebrow" as="span">
             <FolderOutlined style={{ color: 'var(--warning)' }} />
             平台资产仓
-          </span>
+          </SectionTitle>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
             <div className={styles.assetStats}>
               <div>

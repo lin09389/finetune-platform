@@ -9,6 +9,7 @@ import {
 } from '@ant-design/icons';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import AnimatedLayout from '../../components/shared/AnimatedLayout';
+import { usePolling } from '../../hooks/usePolling';
 import { useRuntimeContext } from '../../runtime/RuntimeContext';
 import {
   getApiErrorMessage,
@@ -203,6 +204,8 @@ const TrainingPage: React.FC = () => {
   >('idle');
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const [lastV2EventAt, setLastV2EventAt] = useState<number>(0);
+  // checkpoint 保存事件信号：v2 事件报告保存后递增，通知 TrainingDashboard 立即刷新检查点列表
+  const [checkpointSignal, setCheckpointSignal] = useState(0);
   const [chartData, setChartData] = useState<ChartDataPoint[]>([]);
   const [currentTaskId, setCurrentTaskId] = useState<string | null>(null);
   const [currentTrainingRecord, setCurrentTrainingRecord] = useState<TrainingRecordType | null>(null);
@@ -337,6 +340,7 @@ const TrainingPage: React.FC = () => {
       const msg = nextProgress.message || '';
       if (typeof msg === 'string' && msg.includes('Checkpoint saved')) {
         notify.success(msg);
+        setCheckpointSignal((token) => token + 1);
       }
 
       if (nextProgress.status === 'queued') setTrainingStatus('queued');
@@ -411,12 +415,6 @@ const TrainingPage: React.FC = () => {
       setBackendTraining(false);
     }
   }, [setIsTraining]);
-
-  useEffect(() => {
-    const interval = setInterval(checkTrainingStatus, 15000);
-    void checkTrainingStatus();
-    return () => clearInterval(interval);
-  }, [checkTrainingStatus]);
 
   useEffect(() => {
     void syncTrainingCatalog();
@@ -520,14 +518,15 @@ const TrainingPage: React.FC = () => {
     }
   }, [currentTaskId]);
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const _v2Stream = useTrainingEventStreamV2({
+  const v2Stream = useTrainingEventStreamV2({
     taskId: currentTaskId || undefined,
     enabled: backendStatus === 'connected',
     onEvent: handleV2Event,
     onSequenceGap: handleV2SequenceGap,
   });
-  void _v2Stream;
+
+  // V2 SSE 为权威通道：流健康时轮询降为 60s 兜底（恢复 record/taskId），降级或断连时回退 15s
+  usePolling(checkTrainingStatus, v2Stream.connectionState === 'connected' ? 60000 : 15000);
 
   useEffect(() => {
     if (!preflightResult) return;
@@ -905,6 +904,7 @@ const TrainingPage: React.FC = () => {
                 currentPhase={currentPhase}
                 retryCount={retryCount}
                 currentTaskId={currentTaskId}
+                checkpointSignal={checkpointSignal}
                 onResume={handleResumeTraining}
               />
             </div>

@@ -15,6 +15,7 @@ import { memo, useMemo } from 'react';
 import { useMotionConfig } from '../../components/motion';
 import EmptyState from '../../components/shared/EmptyState';
 import GlassCard from '../../components/shared/GlassCard';
+import SectionTitle from '../../components/shared/SectionTitle';
 import { staggerItem } from '../../theme/motion-tokens';
 import type { Checkpoint, DatasetInfo, ModelInfo, TrainingRecord } from '../../types';
 import styles from '../Dashboard.module.css';
@@ -212,10 +213,10 @@ function TrainingHistoryTable({
     <motion.div variants={getSafeVariants(staggerItem)}>
       <GlassCard className={styles.historyCard} intensity="medium" noHover>
         <div className={styles.historyHeader}>
-          <span className={styles.sectionTitle} style={{ marginBottom: 0 }}>
+          <SectionTitle variant="eyebrow" as="span" style={{ marginBottom: 0 }}>
             <ClockCircleOutlined style={{ color: 'var(--accent-primary)' }} />
             最近训练
-          </span>
+          </SectionTitle>
           <Button
             type="text"
             icon={<ArrowRightOutlined />}

@@ -12,9 +12,12 @@ import {
 } from '@ant-design/icons';
 import { Alert, Badge, Button, Form, Input, Modal, Select, Space, Table, Tag, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import PageHeader from '../components/shared/PageHeader';
+import StatCard from '../components/shared/StatCard';
 import { useOperation } from '../hooks/useOperation';
+import { usePolling } from '../hooks/usePolling';
 import { API_BASE_URL, apiClient, getApiErrorMessage } from '../services/api';
 import styles from './GatewayPage.module.css';
 
@@ -148,11 +151,7 @@ export default function GatewayPage() {
     }
   }, [normalizeBinding, normalizeDevice]);
 
-  useEffect(() => {
-    void fetchGatewayData();
-    const interval = setInterval(fetchGatewayData, 10000);
-    return () => clearInterval(interval);
-  }, [fetchGatewayData]);
+  usePolling(fetchGatewayData, 10000);
 
   const handleRegisterDevice = async (values: RegisterDeviceValues) => {
     try {
@@ -348,18 +347,16 @@ export default function GatewayPage() {
   ];
 
   return (
-    <MotionList className={styles.container} stagger={0.08}>
+    <MotionList className={styles.container}>
       <MotionItem>
         {/* 标题栏 */}
-        <div className={styles.headerCard}>
-          <div className={styles.headerIcon}>
-            <ClusterOutlined />
-          </div>
-          <div>
-            <h2 className={styles.headerTitle}>Gateway 管理</h2>
-            <p className={styles.headerSubtitle}>设备认证、消息路由与绑定规则管理</p>
-          </div>
-        </div>
+        <PageHeader
+          title="Gateway 管理"
+          icon={<ClusterOutlined />}
+          status={{ text: '实验', color: 'gold' }}
+          subtitle="设备认证、消息路由与绑定规则管理"
+          style={{ marginBottom: 'var(--space-4)' }}
+        />
 
         {/* 实验提示 */}
         <div className={styles.warningBanner}>
@@ -384,46 +381,20 @@ export default function GatewayPage() {
 
         {/* 统计卡片 */}
         <div className={styles.statsRow}>
-          <div className={styles.statCard}>
-            <div className={`${styles.statIcon} ${styles.green}`}>
-              <LinkOutlined />
-            </div>
-            <div className={styles.statInfo}>
-              <span className={styles.statValue}>
-                {devices.filter((d) => d.status === 'active').length}
-              </span>
-              <span className={styles.statLabel}>在线设备</span>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={`${styles.statIcon} ${styles.blue}`}>
-              <ApiOutlined />
-            </div>
-            <div className={styles.statInfo}>
-              <span className={styles.statValue}>{devices.length}</span>
-              <span className={styles.statLabel}>总设备数</span>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={`${styles.statIcon} ${styles.purple}`}>
-              <SafetyOutlined />
-            </div>
-            <div className={styles.statInfo}>
-              <span className={styles.statValue}>{bindings.length}</span>
-              <span className={styles.statLabel}>绑定规则</span>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={`${styles.statIcon} ${styles.cyan}`}>
-              <UserOutlined />
-            </div>
-            <div className={styles.statInfo}>
-              <span className={styles.statValue}>
-                {agents.filter((a) => a.status === 'active').length}
-              </span>
-              <span className={styles.statLabel}>活跃 Agent</span>
-            </div>
-          </div>
+          <StatCard
+            icon={<LinkOutlined />}
+            tone="success"
+            label="在线设备"
+            value={devices.filter((d) => d.status === 'active').length}
+          />
+          <StatCard icon={<ApiOutlined />} label="总设备数" value={devices.length} />
+          <StatCard icon={<SafetyOutlined />} tone="purple" label="绑定规则" value={bindings.length} />
+          <StatCard
+            icon={<UserOutlined />}
+            tone="cyan"
+            label="活跃 Agent"
+            value={agents.filter((a) => a.status === 'active').length}
+          />
         </div>
 
         {/* 主内容卡片 */}

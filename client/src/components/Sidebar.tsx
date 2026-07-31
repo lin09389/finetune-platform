@@ -1,16 +1,16 @@
 import { MenuFoldOutlined, MenuUnfoldOutlined } from '@ant-design/icons';
 import { Layout, Tooltip } from 'antd';
 import { motion, type Variants } from 'framer-motion';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
-import { type ApiInfoCapabilityPayload, isExperimentalEnabled, tierLabel, tierTooltip } from '../capability/tiers';
+import { isExperimentalEnabled, tierLabel, tierTooltip } from '../capability/tiers';
 import {
   getNavigationGroups,
   getRouteCapabilityTier,
   isRouteVisible,
 } from '../navigation/routeMetadata';
-import { apiClient } from '../services/api';
+import { useApiInfo } from '../hooks/useApiInfo';
 import { useAppStore } from '../store/appStore';
 import { SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_FLOAT_OFFSET, SIDEBAR_WIDTH } from '../layout/constants';
 import { duration, easings } from '../theme/motion-tokens';
@@ -32,7 +32,7 @@ export default function Sidebar() {
     toggleSidebar: state.toggleSidebar,
     backendStatus: state.backendStatus,
   })));
-  const [apiInfo, setApiInfo] = useState<ApiInfoCapabilityPayload | null>(null);
+  const { info: apiInfo } = useApiInfo();
   const { shouldReduceMotion, getSafeVariants } = useMotionConfig();
 
   // 函数型 custom 变体不能过 getSafeVariants（spread 函数得到空对象），手工降级
@@ -46,18 +46,6 @@ export default function Sidebar() {
         : { delay: index * 0.03, duration: duration.smooth, ease: easings.smoothOut },
     }),
   }), [shouldReduceMotion]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (backendStatus !== 'connected') {
-      setApiInfo(null);
-      return undefined;
-    }
-    apiClient.get('/api/info')
-      .then((response) => { if (!cancelled) setApiInfo(response.data as ApiInfoCapabilityPayload); })
-      .catch(() => { if (!cancelled) setApiInfo(null); });
-    return () => { cancelled = true; };
-  }, [backendStatus]);
 
   const experimentalEnabled = isExperimentalEnabled(apiInfo);
   const visibleGroups = useMemo(

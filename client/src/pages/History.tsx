@@ -904,7 +904,7 @@ export default function History({ mode = 'history' }: HistoryProps) {
       : '查看历史训练记录，并从失败或停止的任务检查点恢复训练。';
 
   return (
-    <MotionList className={styles.container} stagger={0.08}>
+    <MotionList className={styles.container}>
       <MotionItem>
         <PageHeader
           title={pageTitle}

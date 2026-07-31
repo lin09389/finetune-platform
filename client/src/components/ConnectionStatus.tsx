@@ -11,6 +11,7 @@ import { Badge, Progress, Space, Tooltip, Typography } from 'antd';
 import { AnimatePresence, motion } from 'framer-motion';
 import React from 'react';
 import { ConnectionState, StreamState } from '../services/StreamManager';
+import { formatBytes, formatElapsedSince } from '../utils/formatters';
 
 const { Text } = Typography;
 
@@ -80,21 +81,6 @@ export const ConnectionStatus: React.FC<ConnectionStatusProps> = ({
 }) => {
   const config = stateConfig[state.connectionState];
 
-  const formatBytes = (bytes: number): string => {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  };
-
-  const formatDuration = (startTime: number | null): string => {
-    if (!startTime) return '0s';
-    const seconds = Math.floor((Date.now() - startTime) / 1000);
-    if (seconds < 60) return `${seconds}s`;
-    const minutes = Math.floor(seconds / 60);
-    const remainingSeconds = seconds % 60;
-    return `${minutes}m ${remainingSeconds}s`;
-  };
-
   if (compact) {
     return (
       <Tooltip
@@ -108,7 +94,7 @@ export const ConnectionStatus: React.FC<ConnectionStatusProps> = ({
                 </Text>
                 <Text style={{ color: 'var(--text-inverse)', fontSize: 12 }}>分块数: {state.chunksReceived}</Text>
                 <Text style={{ color: 'var(--text-inverse)', fontSize: 12 }}>
-                  时长: {formatDuration(state.startTime)}
+                  时长: {formatElapsedSince(state.startTime)}
                 </Text>
               </>
             )}
@@ -183,7 +169,7 @@ export const ConnectionStatus: React.FC<ConnectionStatusProps> = ({
             {state.startTime && (
               <Tooltip title="连接时长">
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  时长: {formatDuration(state.startTime)}
+                  时长: {formatElapsedSince(state.startTime)}
                 </Text>
               </Tooltip>
             )}

@@ -717,6 +717,17 @@ describe('GA smoke pages', () => {
     });
   });
 
+  it('renders dashboard degraded banner when a data source fails', async () => {
+    mockGetTrainingHistory.mockRejectedValueOnce(new Error('backend down'));
+    renderWithRouter(<Dashboard />);
+
+    await waitFor(() => {
+      expect(screen.getByText('部分监控数据加载失败')).toBeInTheDocument();
+      expect(screen.getByText(/以下数据暂时不可用：.*训练历史/)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /重新加载/ })).toBeInTheDocument();
+    });
+  });
+
   it('renders dataset workbench and opens analysis actions', async () => {
     renderWithRouter(<DatasetManager />);
 

@@ -112,7 +112,7 @@ const UserGuide: React.FC<UserGuideProps> = ({
         maskClosable={false}
       >
         <div style={{ marginBottom: 24 }}>
-          <Progress percent={progress} showInfo={false} strokeColor="#1890ff" />
+          <Progress percent={progress} showInfo={false} strokeColor="var(--accent-primary)" />
         </div>
 
         <Steps current={currentStep} size="small" style={{ marginBottom: 24 }}>
@@ -185,10 +185,10 @@ export const QuickTip: React.FC<QuickTipProps> = ({
   if (!visible) return null;
 
   const colorMap = {
-    info: '#1890ff',
-    success: '#52c41a',
-    warning: '#faad14',
-    error: '#ff4d4f',
+    info: 'var(--info)',
+    success: 'var(--success)',
+    warning: 'var(--warning)',
+    error: 'var(--error)',
   };
 
   return (

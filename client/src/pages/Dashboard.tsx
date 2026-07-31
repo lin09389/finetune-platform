@@ -13,6 +13,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { useMotionConfig } from '../components/motion';
 import AnimatedLayout from '../components/shared/AnimatedLayout';
 import GlassCard from '../components/shared/GlassCard';
+import LoadingState from '../components/shared/LoadingState';
 import PageHeader from '../components/shared/PageHeader';
 import StatusState from '../components/shared/StatusState';
 import ThemeToggle from '../components/ThemeToggle';
@@ -59,6 +60,10 @@ export default function Dashboard() {
   const { getSafeVariants } = useMotionConfig();
   const [deploymentPackageCount, setDeploymentPackageCount] = useState(0);
   const [latestCheckpoints, setLatestCheckpoints] = useState<Record<string, Checkpoint>>({});
+  // 链路数据加载态与失败源清单：失败时给出卡片级降级提示而非静默展示空数据
+  const [chainLoading, setChainLoading] = useState(true);
+  const [chainLoadFailures, setChainLoadFailures] = useState<string[]>([]);
+  const [reloadToken, setReloadToken] = useState(0);
 
   const fetchDeviceInfo = useCallback(async () => {
     if (backendStatus !== 'connected') return;
@@ -80,6 +85,7 @@ export default function Dashboard() {
     let cancelled = false;
 
     const loadChainHealth = async () => {
+      setChainLoading(true);
       try {
         const [modelResult, datasetResult, trainingResult, deploymentResult] =
           await Promise.allSettled([
@@ -90,11 +96,17 @@ export default function Dashboard() {
           ]);
         if (cancelled) return;
 
+        // 收集失败的数据源，渲染降级提示而非静默吞掉
+        const failures: string[] = [];
         if (modelResult.status === 'fulfilled' && Array.isArray(modelResult.value)) {
           setModels(modelResult.value);
+        } else {
+          failures.push('模型列表');
         }
         if (datasetResult.status === 'fulfilled' && Array.isArray(datasetResult.value)) {
           setDatasets(datasetResult.value);
+        } else {
+          failures.push('数据集');
         }
         if (trainingResult.status === 'fulfilled' && Array.isArray(trainingResult.value)) {
           setTrainingRecords(trainingResult.value);
@@ -116,12 +128,22 @@ export default function Dashboard() {
             })
           );
           if (!cancelled) setLatestCheckpoints(checkpointMap);
+        } else {
+          failures.push('训练历史');
         }
         if (deploymentResult.status === 'fulfilled' && Array.isArray(deploymentResult.value)) {
           setDeploymentPackageCount(deploymentResult.value.length);
+        } else {
+          failures.push('部署包');
         }
+        if (!cancelled) setChainLoadFailures(failures);
       } catch {
-        if (!cancelled) setDeploymentPackageCount(0);
+        if (!cancelled) {
+          setDeploymentPackageCount(0);
+          setChainLoadFailures(['监控数据']);
+        }
+      } finally {
+        if (!cancelled) setChainLoading(false);
       }
     };
 
@@ -129,7 +151,9 @@ export default function Dashboard() {
     return () => {
       cancelled = true;
     };
-  }, [backendStatus, setDatasets, setModels, setTrainingRecords]);
+  }, [backendStatus, reloadToken, setDatasets, setModels, setTrainingRecords]);
+
+  const retryChainLoad = useCallback(() => setReloadToken((token) => token + 1), []);
 
   const { recentTrainings, completedTrainings, evaluationReadyTrainings } = useMemo(() => {
     const completed = trainingRecords.filter((record) => record.status === 'completed');
@@ -323,6 +347,17 @@ export default function Dashboard() {
           </GlassCard>
         ) : (
           <motion.div variants={getSafeVariants(staggerContainer)} initial="initial" animate="animate">
+            {/* 数据加载失败降级提示：明确"加载失败"而非"空数据" */}
+            {chainLoadFailures.length > 0 && (
+              <div style={{ marginBottom: 'var(--space-4)' }}>
+                <StatusState
+                  tone="error"
+                  title="部分监控数据加载失败"
+                  description={`以下数据暂时不可用：${chainLoadFailures.join('、')}。当前展示的可能是缓存或空数据。`}
+                  action={{ text: '重新加载', onClick: retryChainLoad }}
+                />
+              </div>
+            )}
             {/* Bento Grid 硬件与系统监控 */}
             <div className={styles.bentoGrid}>
               <div className={styles['span-6']}>
@@ -363,14 +398,17 @@ export default function Dashboard() {
 
             <MainActionsGrid actions={mainActions} />
 
-            <TrainingHistoryTable
-              recentTrainings={recentTrainings}
-              models={models}
-              datasets={datasets}
-              latestCheckpoints={latestCheckpoints}
-              onGoHistory={goHistory}
-              onGoTraining={goTraining}
-            />
+            {/* 首次加载训练历史时展示骨架屏，避免闪现空表格 */}
+            <LoadingState type="skeleton" loading={chainLoading && recentTrainings.length === 0}>
+              <TrainingHistoryTable
+                recentTrainings={recentTrainings}
+                models={models}
+                datasets={datasets}
+                latestCheckpoints={latestCheckpoints}
+                onGoHistory={goHistory}
+                onGoTraining={goTraining}
+              />
+            </LoadingState>
           </motion.div>
         )}
       </div>

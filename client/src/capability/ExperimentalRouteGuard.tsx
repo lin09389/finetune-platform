@@ -2,15 +2,9 @@
  * Soft-block experimental SPA routes when /api/info reports experimental disabled.
  */
 import { Result, Button } from 'antd';
-import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { apiClient } from '../services/api';
-import { useAppStore } from '../store/appStore';
-import {
-  ApiInfoCapabilityPayload,
-  isExperimentalEnabled,
-  isExperimentalRoute,
-} from './tiers';
+import { useApiInfo } from '../hooks/useApiInfo';
+import { isExperimentalEnabled, isExperimentalRoute } from './tiers';
 
 export default function ExperimentalRouteGuard({
   path,
@@ -19,38 +13,8 @@ export default function ExperimentalRouteGuard({
   path: string;
   children: React.ReactNode;
 }) {
-  const backendStatus = useAppStore(s => s.backendStatus);
-  const [info, setInfo] = useState<ApiInfoCapabilityPayload | null>(null);
-  const [loaded, setLoaded] = useState(false);
-
-  useEffect(() => {
-    if (!isExperimentalRoute(path)) {
-      setLoaded(true);
-      return;
-    }
-    if (backendStatus !== 'connected') {
-      setLoaded(true);
-      return;
-    }
-    let cancelled = false;
-    apiClient
-      .get('/api/info')
-      .then(res => {
-        if (!cancelled) {
-          setInfo(res.data as ApiInfoCapabilityPayload);
-          setLoaded(true);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setInfo(null);
-          setLoaded(true);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [path, backendStatus]);
+  // 仅 experimental 路由需要请求 /api/info；与 Sidebar 共享同一在途请求
+  const { info, loaded } = useApiInfo(isExperimentalRoute(path));
 
   if (!isExperimentalRoute(path)) {
     return <>{children}</>;

@@ -30,83 +30,12 @@
   color: var(--warning);
 }
 
-.pageTitle {
-  font-size: 22px;
-  font-weight: var(--font-semibold);
-  font-family: var(--font-display);
-  color: var(--text-primary);
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 0 0 24px;
-}
-
-.pageTitle svg {
-  color: var(--accent-primary);
-}
-
 /* Stats row */
 .statsRow {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 16px;
   margin-bottom: 24px;
-}
-
-.statCard {
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 16px;
-  padding: 20px;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  transition:
-    transform 0.16s ease,
-    box-shadow 0.16s ease;
-}
-
-.statCard:hover {
-  box-shadow: var(--shadow-lg);
-  transform: translateY(-1px);
-}
-
-.statIcon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--accent-primary) 12%, transparent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 20px;
-  flex-shrink: 0;
-}
-
-.statInfo {
-  flex: 1;
-  min-width: 0;
-}
-
-.statLabel {
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-bottom: 4px;
-}
-
-.statValue {
-  font-size: 20px;
-  font-weight: var(--font-semibold);
-  font-family: var(--font-display);
-  color: var(--text-primary);
-  line-height: 1;
-}
-
-.statSuffix {
-  font-size: 12px;
-  color: var(--text-muted);
-  font-weight: 400;
-  margin-left: 4px;
 }
 
 /* Main layout */

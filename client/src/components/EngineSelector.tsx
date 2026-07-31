@@ -148,19 +148,19 @@ const EngineSelector: React.FC<EngineSelectorProps> = ({
         </div>
         <ul style={{ paddingLeft: 16, margin: 0 }}>
           <li>
-            <Tag color="#1890ff" style={{ marginRight: 4 }}>
+            <Tag color="blue" style={{ marginRight: 4 }}>
               HuggingFace
             </Tag>
             默认引擎，兼容性好，支持所有模型
           </li>
           <li>
-            <Tag color="#722ed1" style={{ marginRight: 4 }}>
+            <Tag color="purple" style={{ marginRight: 4 }}>
               vLLM
             </Tag>
             高性能引擎，推荐用于生产环境
           </li>
           <li>
-            <Tag color="#13c2c2" style={{ marginRight: 4 }}>
+            <Tag color="cyan" style={{ marginRight: 4 }}>
               Ollama
             </Tag>
             本地部署，支持多种开源模型

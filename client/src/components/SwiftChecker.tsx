@@ -63,7 +63,7 @@ export const SwiftChecker: React.FC<SwiftCheckerProps> = ({ onStatusChange }) =>
       style={{ marginBottom: 16 }}
       title={
         <Space>
-          <ThunderboltOutlined style={{ color: status?.available ? '#52c41a' : '#ff4d4f' }} />
+          <ThunderboltOutlined style={{ color: status?.available ? 'var(--success)' : 'var(--error)' }} />
           <span>阿里 SWIFT 框架</span>
         </Space>
       }
@@ -100,7 +100,7 @@ export const SwiftChecker: React.FC<SwiftCheckerProps> = ({ onStatusChange }) =>
             description={
               <div>
                 <p>请运行以下命令安装：</p>
-                <code style={{ background: '#f5f5f5', padding: '4px 8px', borderRadius: 4 }}>
+                <code style={{ background: 'var(--bg-elevated)', padding: '4px 8px', borderRadius: 4 }}>
                   pip install ms-swift -U
                 </code>
               </div>

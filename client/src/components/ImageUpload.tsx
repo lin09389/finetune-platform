@@ -205,7 +205,7 @@ const ImageUpload: React.FC<ImageUploadProps> = ({
                   </div>
                   <div
                     style={{
-                      background: '#f5f5f5',
+                      background: 'var(--bg-elevated)',
                       padding: 12,
                       borderRadius: 6,
                       maxHeight: 200,

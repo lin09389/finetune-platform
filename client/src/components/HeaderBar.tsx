@@ -12,6 +12,7 @@ import { useShallow } from 'zustand/react/shallow';
 import styles from './HeaderBar.module.css';
 import { NotificationPanel, useNotifications } from './NotificationPanel';
 import ThemeToggle from './ThemeToggle';
+import { transitions } from '../theme/motion-tokens';
 import { getRouteCapabilityTier, getRouteTitle } from '../navigation/routeMetadata';
 
 const { Header } = Layout;
@@ -73,7 +74,7 @@ export default function HeaderBar() {
     <motion.div
       initial={{ opacity: 0, y: -4 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.3, ease: [0.23, 1, 0.32, 1] }}
+      transition={transitions.smooth}
     >
       <Header className={styles.header} role="banner" aria-label="页头">
         <div className={styles.leftSection}>

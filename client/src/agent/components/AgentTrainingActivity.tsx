@@ -7,6 +7,7 @@ import {
   SafetyCertificateOutlined,
 } from '@ant-design/icons';
 import type { AgentTrainingActivity } from '../protocol/agentProtocol';
+import { formatDurationSeconds } from '../../utils/formatters';
 import styles from '../workbench/AgentWorkbench.module.css';
 
 interface TrainingActivityPresentation {
@@ -46,12 +47,6 @@ function statusIcon(tone: TrainingActivityPresentation['tone']) {
   if (tone === 'warning') return <ExclamationCircleOutlined aria-hidden="true" />;
   if (tone === 'pending') return <ClockCircleOutlined aria-hidden="true" />;
   return <SafetyCertificateOutlined aria-hidden="true" />;
-}
-
-function formatDuration(seconds: number): string {
-  const whole = Math.round(seconds);
-  if (whole < 60) return `${whole}s`;
-  return `${Math.floor(whole / 60)}m ${(whole % 60).toString().padStart(2, '0')}s`;
 }
 
 function formatUpdatedAt(value: string): string {
@@ -116,8 +111,8 @@ function DetailList({ activity }: { activity: AgentTrainingActivity }) {
     if (activity.phase) details.push(['阶段', activity.phase]);
     if (activity.epoch !== undefined) details.push(['轮次', String(activity.epoch)]);
     if (activity.loss !== undefined) details.push(['损失', activity.loss.toFixed(4)]);
-    if (activity.elapsedSeconds !== undefined) details.push(['耗时', formatDuration(activity.elapsedSeconds)]);
-    if (activity.etaSeconds !== undefined) details.push(['预计剩余', formatDuration(activity.etaSeconds)]);
+    if (activity.elapsedSeconds !== undefined) details.push(['耗时', formatDurationSeconds(activity.elapsedSeconds, true)]);
+    if (activity.etaSeconds !== undefined) details.push(['预计剩余', formatDurationSeconds(activity.etaSeconds, true)]);
     if (activity.updatedAt) details.push(['最后更新', formatUpdatedAt(activity.updatedAt)]);
   }
   if (activity.modelId) details.push(['模型', activity.modelId]);

@@ -11,6 +11,8 @@ import {
 import { Alert, Tag, message } from 'antd';
 import React, { useEffect, useState } from 'react';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import PageHeader from '../components/shared/PageHeader';
+import StatCard from '../components/shared/StatCard';
 import { apiClient } from '../services/api';
 import styles from './CUAControl.module.css';
 
@@ -183,20 +185,22 @@ export const CUAControl: React.FC = () => {
   };
 
   return (
-    <MotionList className={styles.page} stagger={0.08}>
+    <MotionList className={styles.page}>
       <MotionItem>
-        <h2 className={styles.pageTitle}>
-          <DesktopOutlined /> Computer Use Agent 控制面板（实验）
-        </h2>
-
-        <div style={{ marginBottom: 12 }}>
-          <Tag color="gold">Experimental</Tag>
-          {safetyStatus?.permissionLevel && (
-            <Tag color={safetyStatus.permissionLevel === 'read_only' ? 'blue' : 'volcano'}>
-              权限: {safetyStatus.permissionLevel}
-            </Tag>
-          )}
-        </div>
+        <PageHeader
+          title="Computer Use Agent 控制面板"
+          icon={<DesktopOutlined />}
+          status={{ text: '实验', color: 'gold' }}
+          subtitle="通过 AI 控制本机屏幕、鼠标与键盘"
+          style={{ marginBottom: 'var(--space-4)' }}
+          extraActions={
+            safetyStatus?.permissionLevel && (
+              <Tag color={safetyStatus.permissionLevel === 'read_only' ? 'blue' : 'volcano'}>
+                权限: {safetyStatus.permissionLevel}
+              </Tag>
+            )
+          }
+        />
 
         <div className={styles.experimentBanner}>
           <WarningOutlined style={{ color: 'var(--warning)', flexShrink: 0, marginTop: 2 }} />
@@ -218,48 +222,30 @@ export const CUAControl: React.FC = () => {
 
         {/* Stats */}
         <div className={styles.statsRow}>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon}>
-              <MonitorOutlined style={{ color: 'var(--accent-primary)' }} />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>屏幕分辨率</div>
-              <div className={styles.statValue} style={{ fontSize: 15 }}>
-                {screenInfo ? `${screenInfo.width}×${screenInfo.height}` : '-'}
-              </div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon}>
-              <DesktopOutlined style={{ color: 'var(--accent-primary)' }} />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>显示器数量</div>
-              <div className={styles.statValue}>{screenInfo?.monitorCount || 0}</div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon}>
-              <AimOutlined style={{ color: 'var(--accent-primary)' }} />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>鼠标位置</div>
-              <div className={styles.statValue} style={{ fontSize: 15 }}>
-                {mousePos.x}, {mousePos.y}
-              </div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon} style={{ background: 'rgba(250,173,20,0.12)' }}>
-              <KeyOutlined style={{ color: 'var(--warning)' }} />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>权限级别</div>
-              <div className={styles.statValue} style={{ fontSize: 15 }}>
-                {safetyStatus?.permissionLevel || '-'}
-              </div>
-            </div>
-          </div>
+          <StatCard
+            icon={<MonitorOutlined />}
+            label="屏幕分辨率"
+            value={screenInfo ? `${screenInfo.width}×${screenInfo.height}` : '-'}
+            valueStyle={{ fontSize: 15 }}
+          />
+          <StatCard
+            icon={<DesktopOutlined />}
+            label="显示器数量"
+            value={screenInfo?.monitorCount || 0}
+          />
+          <StatCard
+            icon={<AimOutlined />}
+            label="鼠标位置"
+            value={`${mousePos.x}, ${mousePos.y}`}
+            valueStyle={{ fontSize: 15 }}
+          />
+          <StatCard
+            icon={<KeyOutlined />}
+            tone="warning"
+            label="权限级别"
+            value={safetyStatus?.permissionLevel || '-'}
+            valueStyle={{ fontSize: 15 }}
+          />
         </div>
 
         {/* Tabs */}

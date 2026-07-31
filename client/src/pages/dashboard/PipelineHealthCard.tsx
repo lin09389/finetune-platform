@@ -4,6 +4,7 @@ import { motion } from 'framer-motion';
 import { memo } from 'react';
 import { useMotionConfig } from '../../components/motion';
 import GlassCard from '../../components/shared/GlassCard';
+import SectionTitle from '../../components/shared/SectionTitle';
 import { staggerItem } from '../../theme/motion-tokens';
 import styles from '../Dashboard.module.css';
 import type { ChainStep } from './types';
@@ -21,10 +22,10 @@ function PipelineHealthCard({ chainSteps, readyStepCount, chainHealthPercent }: 
     <motion.div variants={getSafeVariants(staggerItem)} style={{ marginBottom: 'var(--space-8)' }}>
       <GlassCard intensity="medium" noHover className={styles.pipelineCard}>
         <div className={styles.historyHeader}>
-          <span className={styles.sectionTitle} style={{ marginBottom: 0 }}>
+          <SectionTitle variant="eyebrow" as="span" style={{ marginBottom: 0 }}>
             <CheckCircleOutlined style={{ color: 'var(--success)' }} />
             工程闭环健康
-          </span>
+          </SectionTitle>
           <Tag
             color={chainHealthPercent >= 80 ? 'success' : chainHealthPercent >= 50 ? 'warning' : 'default'}
             style={{ borderRadius: 'var(--radius-sm)', fontWeight: 700 }}

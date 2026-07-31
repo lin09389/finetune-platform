@@ -627,7 +627,7 @@ export default function ContextPanel({ messages = [], onContextEnhanced }: Conte
                   value={Math.round(windowResult.utilization * 100)}
                   suffix="%"
                   valueStyle={{
-                    color: windowResult.utilization > 0.9 ? '#cf1322' : '#3f8600',
+                    color: windowResult.utilization > 0.9 ? 'var(--error)' : 'var(--success)',
                   }}
                 />
               </Col>
@@ -636,7 +636,7 @@ export default function ContextPanel({ messages = [], onContextEnhanced }: Conte
                   title="溢出消息"
                   value={windowResult.overflow_count}
                   valueStyle={{
-                    color: windowResult.overflow_count > 0 ? '#fa8c16' : '#52c41a',
+                    color: windowResult.overflow_count > 0 ? 'var(--warning)' : 'var(--success)',
                   }}
                 />
               </Col>

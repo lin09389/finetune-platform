@@ -20,9 +20,10 @@ import PageHeader from '../components/shared/PageHeader';
 import StatusState from '../components/shared/StatusState';
 import { getDeviceInfo } from '../services/api';
 import { useAppStore } from '../store/appStore';
+import { duration, easings } from '../theme/motion-tokens';
 import styles from './DeviceInfo.module.css';
 
-// 动画配置
+// 动画配置（duration/ease 引用 motion-tokens，页内仅保留结构差异）
 const containerVariants = {
   hidden: { opacity: 0 },
   show: {
@@ -37,7 +38,7 @@ const itemVariants = {
     opacity: 1,
     y: 0,
     filter: 'blur(0px)',
-    transition: { duration: 0.4, ease: [0.23, 1, 0.32, 1] as const },
+    transition: { duration: duration.slow, ease: easings.smoothOut },
   },
 };
 

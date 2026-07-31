@@ -16,8 +16,11 @@ import {
   WarningOutlined,
 } from '@ant-design/icons';
 import { Form, Switch, message } from 'antd';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import PageHeader from '../components/shared/PageHeader';
+import StatCard from '../components/shared/StatCard';
+import { usePolling } from '../hooks/usePolling';
 import { apiClient, getApiErrorMessage } from '../services/api';
 import styles from './HeartbeatPage.module.css';
 
@@ -106,11 +109,7 @@ export default function HeartbeatPage() {
     }
   }, []);
 
-  useEffect(() => {
-    void fetchHeartbeatData();
-    const interval = setInterval(fetchHeartbeatData, 5000);
-    return () => clearInterval(interval);
-  }, [fetchHeartbeatData]);
+  usePolling(fetchHeartbeatData, 5000);
 
   const handleCreateTask = async (values: CreateTaskValues) => {
     try {
@@ -219,8 +218,15 @@ export default function HeartbeatPage() {
     : 0;
 
   return (
-    <MotionList className={styles.page} stagger={0.08}>
+    <MotionList className={styles.page}>
       <MotionItem>
+        <PageHeader
+          title="Heartbeat 任务调度"
+          icon={<HeartOutlined />}
+          status={{ text: '实验', color: 'gold' }}
+          subtitle="定时任务调度与执行记录监控"
+          style={{ marginBottom: 'var(--space-4)' }}
+        />
         {/* Experiment banner */}
         <div className={styles.experimentBanner}>
           <WarningOutlined />
@@ -255,91 +261,44 @@ export default function HeartbeatPage() {
           </p>
         </div>
 
-        <h2 className={styles.pageTitle}>
-          <HeartOutlined /> Heartbeat 任务调度（实验）
-        </h2>
-
         {/* Stats */}
         <div className={styles.statsRow}>
-          <div className={styles.statCard}>
-            <div
-              className={styles.statIcon}
-              style={{
-                background: status?.scheduler?.running
-                  ? 'rgba(74,222,128,0.12)'
-                  : 'rgba(248,113,113,0.12)',
-              }}
-            >
-              {status?.scheduler?.running ? (
-                <PlayCircleOutlined style={{ color: 'var(--success)' }} />
-              ) : (
-                <PauseCircleOutlined style={{ color: 'var(--error)' }} />
-              )}
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>调度器状态</div>
-              <div
-                className={styles.statValue}
-                style={{ color: status?.scheduler?.running ? '#4ade80' : '#f87171', fontSize: 16 }}
-              >
-                {status?.scheduler?.running ? '运行中' : '已停止'}
-              </div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon}>
-              <ScheduleOutlined style={{ color: 'var(--accent-primary)' }} />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>任务总数</div>
-              <div className={styles.statValue}>
-                {status?.scheduler?.total_tasks || 0}
-                <span className={styles.statSuffix}>
-                  / {status?.scheduler?.enabled_tasks || 0} 启用
-                </span>
-              </div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div className={styles.statIcon}>
-              <SyncOutlined style={{ color: 'var(--accent-primary)' }} />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>执行次数</div>
-              <div className={styles.statValue}>{status?.executor?.total_executed || 0}</div>
-            </div>
-          </div>
-          <div className={styles.statCard}>
-            <div
-              className={styles.statIcon}
-              style={{
-                background:
-                  successRate >= 90
-                    ? 'rgba(74,222,128,0.12)'
-                    : successRate >= 70
-                      ? 'rgba(250,173,20,0.12)'
-                      : 'rgba(248,113,113,0.12)',
-              }}
-            >
-              <CheckCircleOutlined
-                style={{
-                  color: successRate >= 90 ? '#4ade80' : successRate >= 70 ? '#faad14' : '#f87171',
-                }}
-              />
-            </div>
-            <div className={styles.statInfo}>
-              <div className={styles.statLabel}>成功率</div>
-              <div
-                className={styles.statValue}
-                style={{
-                  color: successRate >= 90 ? '#4ade80' : successRate >= 70 ? '#faad14' : '#f87171',
-                }}
-              >
-                {successRate}
-                <span className={styles.statSuffix}>%</span>
-              </div>
-            </div>
-          </div>
+          <StatCard
+            icon={status?.scheduler?.running ? <PlayCircleOutlined /> : <PauseCircleOutlined />}
+            tone={status?.scheduler?.running ? 'success' : 'error'}
+            label="调度器状态"
+            value={status?.scheduler?.running ? '运行中' : '已停止'}
+            valueStyle={{
+              color: status?.scheduler?.running ? 'var(--success)' : 'var(--error)',
+              fontSize: 16,
+            }}
+          />
+          <StatCard
+            icon={<ScheduleOutlined />}
+            label="任务总数"
+            value={status?.scheduler?.total_tasks || 0}
+            suffix={`/ ${status?.scheduler?.enabled_tasks || 0} 启用`}
+          />
+          <StatCard
+            icon={<SyncOutlined />}
+            label="执行次数"
+            value={status?.executor?.total_executed || 0}
+          />
+          <StatCard
+            icon={<CheckCircleOutlined />}
+            tone={successRate >= 90 ? 'success' : successRate >= 70 ? 'warning' : 'error'}
+            label="成功率"
+            value={successRate}
+            suffix="%"
+            valueStyle={{
+              color:
+                successRate >= 90
+                  ? 'var(--success)'
+                  : successRate >= 70
+                    ? 'var(--warning)'
+                    : 'var(--error)',
+            }}
+          />
         </div>
 
         {/* Main layout */}

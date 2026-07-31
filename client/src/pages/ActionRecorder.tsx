@@ -26,15 +26,13 @@ import {
   Statistic,
   Table,
   Tag,
-  Typography,
   message,
 } from 'antd';
 import React, { useEffect, useMemo, useState } from 'react';
+import PageHeader from '../components/shared/PageHeader';
 import { apiClient } from '../services/api';
 import type { RecordedAction } from '../types';
 import { appModal } from '../utils/modal';
-
-const { Title } = Typography;
 
 type TableAction = RecordedAction & {
   _rowKey: string;
@@ -283,9 +281,13 @@ export const ActionRecorder: React.FC = () => {
 
   return (
     <div className="action-recorder-page" style={{ padding: 24 }}>
-      <Title level={2}>
-        <ClockCircleOutlined /> Action Recorder（实验）
-      </Title>
+      <PageHeader
+        title="Action Recorder"
+        icon={<ClockCircleOutlined />}
+        status={{ text: '实验', color: 'gold' }}
+        subtitle="录制并回放本机键鼠操作序列"
+        style={{ marginBottom: 'var(--space-4)' }}
+      />
 
       <Alert
         message="Experimental recording guide"
