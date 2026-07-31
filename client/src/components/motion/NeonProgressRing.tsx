@@ -1,5 +1,6 @@
 import { motion } from 'framer-motion';
 import React, { useId } from 'react';
+import { duration, easings } from '../../theme/motion-tokens';
 import { useMotionConfig } from './useMotionConfig';
 
 export interface NeonProgressRingProps {
@@ -89,7 +90,7 @@ export function NeonProgressRing({
           strokeDasharray={circumference}
           initial={false}
           animate={{ strokeDashoffset: targetOffset }}
-          transition={{ duration: shouldReduceMotion ? 0 : 0.35, ease: [0.23, 1, 0.32, 1] }}
+          transition={{ duration: shouldReduceMotion ? 0 : duration.slow, ease: easings.smoothOut }}
         />
       </svg>
       <div style={{ position: 'relative', zIndex: 2, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>

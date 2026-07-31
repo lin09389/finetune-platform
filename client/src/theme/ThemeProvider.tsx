@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 export type Theme = 'light' | 'dark';
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -61,14 +61,37 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children, defaultT
   });
 
   const [mounted, setMounted] = useState(false);
+  const isFirstThemeApply = useRef(true);
+  const switchTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setMounted(true);
+    return () => {
+      if (switchTimerRef.current !== null) {
+        window.clearTimeout(switchTimerRef.current);
+        switchTimerRef.current = null;
+      }
+      document.documentElement.classList.remove('theme-switching');
+    };
   }, []);
 
   useEffect(() => {
     const root = document.documentElement;
     const body = document.body;
+
+    // 切换（非首次挂载）时挂临时过渡类，让全站颜色平滑渐变（样式见 styles/index.css）
+    if (isFirstThemeApply.current) {
+      isFirstThemeApply.current = false;
+    } else {
+      root.classList.add('theme-switching');
+      if (switchTimerRef.current !== null) {
+        window.clearTimeout(switchTimerRef.current);
+      }
+      switchTimerRef.current = window.setTimeout(() => {
+        root.classList.remove('theme-switching');
+        switchTimerRef.current = null;
+      }, 300);
+    }
 
     root.classList.remove('light-theme', 'dark-theme');
     body.classList.remove('light-theme', 'dark-theme');

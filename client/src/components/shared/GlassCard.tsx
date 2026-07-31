@@ -1,5 +1,6 @@
 import { HTMLMotionProps, motion, useReducedMotion } from 'framer-motion';
 import React from 'react';
+import { transitions } from '../../theme/motion-tokens';
 import styles from './GlassCard.module.css';
 
 interface GlassCardProps extends HTMLMotionProps<'div'> {
@@ -34,10 +35,10 @@ const GlassCard: React.FC<GlassCardProps> = ({
       animate={{ opacity: 1, y: 0 }}
       whileHover={
         !noHover && !reduceMotion
-          ? { y: -1, transition: { type: 'tween', duration: 0.2, ease: [0.23, 1, 0.32, 1] as const } }
+          ? { y: -1, transition: transitions.fast }
           : undefined
       }
-      transition={reduceMotion ? { duration: 0 } : { duration: 0.3, ease: [0.23, 1, 0.32, 1] }}
+      transition={reduceMotion ? { duration: 0 } : transitions.smooth}
       {...props}
     >
       <div className={styles.content}>{children}</div>

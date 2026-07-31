@@ -52,6 +52,29 @@
       color var(--transition-base);
   }
 
+  /* 主题切换瞬间由 ThemeProvider 挂到 <html> 的临时类（约 300ms 后移除）：
+     让所有元素的颜色属性统一平滑渐变，避免深浅色切换时局部生硬跳变 */
+  .theme-switching,
+  .theme-switching *,
+  .theme-switching *::before,
+  .theme-switching *::after {
+    transition:
+      background-color var(--transition-base),
+      color var(--transition-base),
+      border-color var(--transition-base),
+      fill var(--transition-base),
+      stroke var(--transition-base) !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .theme-switching,
+    .theme-switching *,
+    .theme-switching *::before,
+    .theme-switching *::after {
+      transition: none !important;
+    }
+  }
+
   /* Claude editorial display headings — Newsreader serif with optical sizing */
   .app-content h1,
   .app-content h2,

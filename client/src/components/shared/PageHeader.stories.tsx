@@ -1,7 +1,7 @@
 import { RocketOutlined } from '@ant-design/icons';
 import { Button } from 'antd';
 import type { Meta, StoryObj } from '@storybook/react-vite';
-import PageHeader from './index';
+import PageHeader from './PageHeader';
 
 const meta = {
   title: 'Shared/PageHeader',
@@ -19,35 +19,26 @@ export const WithSubtitle: Story = {
   args: { title: '训练任务', subtitle: '管理 LoRA/QLoRA 微调任务，查看实时进度与检查点' },
 };
 
-export const WithIcon: Story = {
+export const WithIconAndStatus: Story = {
   args: {
     title: '推理服务',
     subtitle: '部署与调用微调后的模型',
     icon: <RocketOutlined />,
-    iconBgColor: 'var(--accent-primary)',
+    status: { text: '实验', color: 'gold' },
   },
 };
 
-export const WithBreadcrumbs: Story = {
+export const WithHelpTooltip: Story = {
   args: {
-    title: '评估详情',
-    subtitle: '查看评估指标与人工评分',
-    breadcrumbs: [
-      { title: '首页', href: '/' },
-      { title: '评估', href: '/evaluation' },
-      { title: '详情' },
-    ],
+    title: '评估实验室',
+    helpTooltip: '对比基础模型和微调模型在问答、结构化抽取场景下的输出效果。',
   },
 };
 
 export const WithActions: Story = {
   args: {
     title: '数据集',
-    actions: (
-      <>
-        <Button>导入</Button>
-        <Button type="primary">上传数据集</Button>
-      </>
-    ),
+    secondaryAction: <Button>导入</Button>,
+    primaryAction: <Button type="primary">上传数据集</Button>,
   },
 };

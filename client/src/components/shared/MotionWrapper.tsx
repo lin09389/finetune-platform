@@ -1,4 +1,5 @@
-import { m } from 'framer-motion';
+// eslint-disable-next-line no-restricted-imports -- Presence 出口统一收敛在 MotionWrapper 封装层
+import { AnimatePresence, m } from 'framer-motion';
 import React, { useEffect, useRef, useState } from 'react';
 import { buttonVariants, staggerContainer, staggerItem, transitions } from '../../theme/motion-tokens';
 import { useMotionConfig } from '../motion/useMotionConfig';
@@ -8,13 +9,12 @@ import { useMotionConfig } from '../motion/useMotionConfig';
 // ====================================================
 interface MotionListProps {
   children: React.ReactNode;
-  stagger?: number;
   className?: string;
   style?: React.CSSProperties;
   layout?: boolean | "position" | "size";
 }
 
-export function MotionList({ children, stagger: _stagger, className, style, layout }: MotionListProps) {
+export function MotionList({ children, className, style, layout }: MotionListProps) {
   const { shouldReduceMotion, getSafeVariants } = useMotionConfig();
   if (shouldReduceMotion)
     return (
@@ -46,7 +46,8 @@ interface MotionItemProps {
   variant?: MotionVariant;
   className?: string;
   style?: React.CSSProperties;
-  onClick?: () => void;
+  onClick?: (event: React.MouseEvent<HTMLDivElement>) => void;
+  title?: string;
   layout?: boolean | "position" | "size";
   layoutId?: string;
 }
@@ -63,13 +64,14 @@ export function MotionItem({
   className,
   style,
   onClick,
+  title,
   layout,
   layoutId,
 }: MotionItemProps) {
   const { shouldReduceMotion, getSafeVariants } = useMotionConfig();
   if (shouldReduceMotion)
     return (
-      <div className={className} style={style} onClick={onClick}>
+      <div className={className} style={style} onClick={onClick} title={title}>
         {children}
       </div>
     );
@@ -81,6 +83,7 @@ export function MotionItem({
       style={style}
       variants={getSafeVariants(variantMap[variant])}
       onClick={onClick}
+      title={title}
       whileHover={onClick ? { scale: 1.01, y: -1 } : undefined}
       whileTap={onClick ? { scale: 0.99, y: 0 } : undefined}
       exit={{ opacity: 0, y: -6, transition: transitions.fast }}
@@ -88,6 +91,18 @@ export function MotionItem({
       {children}
     </m.div>
   );
+}
+
+// ====================================================
+// MotionPresence — 删除型列表的退出动效出口
+// 子项需使用带 exit 的 MotionItem 并携带稳定 key
+// ====================================================
+interface MotionPresenceProps {
+  children: React.ReactNode;
+}
+
+export function MotionPresence({ children }: MotionPresenceProps) {
+  return <AnimatePresence initial={false}>{children}</AnimatePresence>;
 }
 
 // ====================================================

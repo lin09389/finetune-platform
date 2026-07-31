@@ -4,7 +4,8 @@ export default {
     "./index.html",
     "./src/**/*.{js,ts,tsx}",
   ],
-  darkMode: 'class',
+  // ThemeProvider 挂载的是 .dark-theme 类（非 .dark），自定义选择器保证 dark: 变体生效
+  darkMode: ['class', '.dark-theme'],
   theme: {
     extend: {
       colors: {
@@ -65,6 +66,7 @@ export default {
         mono: 'var(--font-mono)',
         serif: 'var(--font-serif)',
         reading: 'var(--font-reading)',
+        display: 'var(--font-display)',
       },
       borderRadius: {
         sm: 'var(--radius-sm)',
@@ -82,17 +84,14 @@ export default {
         xl: 'var(--shadow-xl)',
         '2xl': 'var(--shadow-2xl)',
         glass: 'var(--shadow-glass)',
-        'neumorph-out': 'var(--shadow-neumorph-out)',
-        'neumorph-in': 'var(--shadow-neumorph-in)',
       },
-      // 动画令牌 (Motion Tokens)
+      // 动画令牌：与 variables.css / theme/motion-tokens.ts 对齐（单一时长体系）
       transitionDuration: {
         instant: '100ms',
-        fast: '150ms',
-        base: '200ms',
-        smooth: '300ms',
-        slow: '500ms',
-        slower: '700ms',
+        fast: '100ms',
+        base: '160ms',
+        smooth: '240ms',
+        slow: '400ms',
       },
       transitionTimingFunction: {
         smooth: 'cubic-bezier(0.16, 1, 0.3, 1)',
@@ -114,10 +113,6 @@ export default {
         'popover': 'var(--z-popover)',
         'tooltip': 'var(--z-tooltip)',
         'toast': 'var(--z-toast)',
-      },
-      backdropBlur: {
-        glass: '0',
-        'glass-xl': '0',
       },
       keyframes: {
         shimmer: {

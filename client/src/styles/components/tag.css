@@ -51,6 +51,51 @@
   color: var(--info);
 }
 
+/* 调色板预设色 → 主题令牌收口
+   antd 默认蓝/绿/紫等冷色调与 terra-cotta 暖色系不协调，
+   映射基准与 StatCard tone 一致：blue→info、green→success、
+   purple→accent-tertiary、cyan→accent-secondary；背景统一 12% 派生 */
+.ant-tag-blue,
+.ant-tag-geekblue {
+  background: color-mix(in srgb, var(--info) 12%, transparent);
+  border-color: color-mix(in srgb, var(--info) 45%, transparent);
+  color: var(--info);
+}
+
+.ant-tag-green,
+.ant-tag-lime {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  color: var(--success);
+}
+
+.ant-tag-purple,
+.ant-tag-magenta {
+  background: color-mix(in srgb, var(--accent-tertiary) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent-tertiary) 45%, transparent);
+  color: var(--accent-tertiary);
+}
+
+.ant-tag-cyan {
+  background: color-mix(in srgb, var(--accent-secondary) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent-secondary) 45%, transparent);
+  color: var(--accent-secondary);
+}
+
+.ant-tag-red,
+.ant-tag-volcano {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--error) 45%, transparent);
+  color: var(--error);
+}
+
+.ant-tag-orange,
+.ant-tag-gold {
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  color: var(--warning);
+}
+
 /* 可选中标签 */
 .ant-tag-checkable {
   cursor: pointer;

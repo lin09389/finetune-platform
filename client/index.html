@@ -14,6 +14,19 @@
          request non-matching (non-blocking); onload swaps to "all" once loaded.
          display=swap in the URL keeps text visible in the fallback font meanwhile. -->
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=Poppins:wght@400;500;600;700&family=Lora:ital,wght@0,400;0,500;0,600;1,400;1,500&family=Geist+Mono:wght@400;500;600&display=swap" media="print" onload="this.media='all'">
+    <script>
+      // 防 FOUC：在 React/CSS 挂载前按存储偏好预挂主题类。
+      // 逻辑必须与 src/theme/ThemeProvider.tsx 保持一致（存储键/回退到系统偏好）。
+      (function () {
+        var mode = null;
+        try { mode = localStorage.getItem('finetune-theme'); } catch (e) { /* private mode */ }
+        if (mode !== 'light' && mode !== 'dark') {
+          mode = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        }
+        document.documentElement.classList.add(mode + '-theme');
+        document.documentElement.setAttribute('data-theme', mode);
+      })();
+    </script>
     <style>
       /* Inline first-paint skeleton: shown until the JS bundle mounts React.
          Replaced automatically when React renders into #root. Colors are
@@ -41,6 +54,13 @@
         .ft-skeleton__logo { background: #d97757; }
         .ft-skeleton__sub { color: #b7b5a9; }
       }
+      /* 防闪脚本预挂的主题类优先于系统偏好（存储偏好与系统不一致时以存储为准） */
+      .dark-theme .ft-skeleton { background: #262624; color: #f1f1ef; }
+      .dark-theme .ft-skeleton__logo { background: #d97757; }
+      .dark-theme .ft-skeleton__sub { color: #b7b5a9; }
+      .light-theme .ft-skeleton { background: #faf9f5; color: #3d3929; }
+      .light-theme .ft-skeleton__logo { background: #b35433; }
+      .light-theme .ft-skeleton__sub { color: #6e6d68; }
     </style>
   </head>
   <body>

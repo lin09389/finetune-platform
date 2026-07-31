@@ -8,10 +8,11 @@
   /* ============================================
      字体系统 - Claude 编辑感字体栈
      ============================================ */
-  --font-display: Newsreader, Georgia, ui-serif, serif;
+  /* 中文衬线回退：西文字体后接系统中文衬线（零网络成本），避免中文标题穿透到默认宋体渲染 */
+  --font-display: Newsreader, Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', SimSun, ui-serif, serif;
   --font-sans: Poppins, ui-sans-serif, system-ui, sans-serif;
-  --font-serif: Lora, Georgia, ui-serif, serif;
-  --font-reading: Lora, Georgia, ui-serif, serif;
+  --font-serif: Lora, Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', SimSun, ui-serif, serif;
+  --font-reading: Lora, Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', SimSun, ui-serif, serif;
   --font-mono: Geist Mono, ui-monospace, monospace;
 
   /* 字体大小 - 模块化流体缩放 */

@@ -6,6 +6,7 @@ import styles from './PageHeader.module.css';
 
 export interface PageHeaderProps {
   title: React.ReactNode;
+  subtitle?: React.ReactNode;
   icon?: React.ReactNode;
   status?: {
     text: string;
@@ -21,6 +22,7 @@ export interface PageHeaderProps {
 
 export default function PageHeader({
   title,
+  subtitle,
   icon,
   status,
   primaryAction,
@@ -33,22 +35,25 @@ export default function PageHeader({
   return (
     <GlassCard className={`${styles.headerCard} ${className}`} style={style} noHover>
       <div className={styles.left}>
-        <h1 className={styles.title}>
-          {icon}
-          {title}
-        </h1>
-        {status && (
-          <Tag color={status.color || 'blue'} className={styles.status}>
-            {status.text}
-          </Tag>
-        )}
-        {helpTooltip && (
-          <Tooltip title={helpTooltip}>
-            <div className={styles.helpIcon}>
-              <QuestionCircleOutlined />
-            </div>
-          </Tooltip>
-        )}
+        <div className={styles.titleRow}>
+          <h1 className={styles.title}>
+            {icon}
+            {title}
+          </h1>
+          {status && (
+            <Tag color={status.color || 'blue'} className={styles.status}>
+              {status.text}
+            </Tag>
+          )}
+          {helpTooltip && (
+            <Tooltip title={helpTooltip}>
+              <div className={styles.helpIcon}>
+                <QuestionCircleOutlined />
+              </div>
+            </Tooltip>
+          )}
+        </div>
+        {subtitle && <p className={styles.subtitle}>{subtitle}</p>}
       </div>
       <div className={styles.right}>
         <Space>
