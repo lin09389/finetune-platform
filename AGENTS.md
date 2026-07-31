@@ -35,7 +35,7 @@ Finetune Platform 2.0 - 企业级大模型微调平台，专为消费级显卡�
 - 关闭时：不注册 experimental 路由；`/api/info` 中 `experimental_enabled=false`，前端隐藏/守卫实验入口
 - 隔离：`experimental_isolation_middleware` 仅包裹 `/experimental/*` 异常 → 503，不影响 GA
 - 就绪信号：`GET /experimental/status`（与核心 `/health` 分离）
-- CUA 仍强制 ADMIN（阶段 0）；分层关闭不会削弱已开启时的鉴权
+- CUA 鉴权约束见「安全边界」的 CUA 强鉴权条目；分层关闭不会削弱已开启时的鉴权
 
 改动 GA 能力必须保证向后兼容并补回归测试；改动 Experimental 能力相对自由。分层语义详表见 `docs/capability-truth-table.md`。
 
@@ -191,22 +191,22 @@ npm run build:electron     # electron-builder 打包
 
 跨环境语义口径（详细注释见 `server/.env.example`）：
 - `PORT`：实际启动用 8010；`.env.example` 默认 8000，按需改
-- `ENVIRONMENT`：staging 与 production 同等安全基线（JWT 必填、禁默认推理密钥、禁本地 agent 免登）
-- `JWT_SECRET_KEY`：必填，禁止依赖自动生成（缺失则 JWT 初始化 / 启用 auth 时启动失败）
+- `ENVIRONMENT`：staging 与 production 同等安全基线（禁本地 agent 免登；JWT / 推理密钥约束见「安全边界」）
+- `JWT_SECRET_KEY`：必填；完整 fail-closed 语义见「安全边界」的 JWT fail-closed 条目
 - `ALLOW_LOCAL_AGENT_AUTH`：默认 false；仅非 production/staging 生效，生产即使设 true 也无效
-- `INFERENCE_INTERNAL_API_KEY`：production/staging 禁止默认值 `finetune-local-inference-dev-key`
+- `INFERENCE_INTERNAL_API_KEY`：生产禁默认值；权威陈述见「安全边界」的推理 internal key 条目
 - `GPU_COORDINATION`：默认 on；仅非生产可设 off
 - `ENABLE_EXPERIMENTAL_CAPABILITIES`：development 默认 true；production/staging 未显式设 true 时强制 false
-- `DEBUG`：生产环境必须 false；DEBUG 不会放行 CUA 鉴权
+- `DEBUG`：生产环境必须 false；与 CUA 鉴权的关系见「安全边界」的 CUA 强鉴权条目
 
 ### 本地 / 生产用法矩阵（阶段 0）
 
 | 场景 | 推荐配置 | 说明 |
 |------|----------|------|
 | **本地 UI 联调** | `ENVIRONMENT=development` `ENABLE_AUTH=true` `JWT_SECRET_KEY=...` `ALLOW_LOCAL_AGENT_AUTH=true` | Agent 本机可免 token；普通接口仍建议登录 |
-| **测 CUA** | 同上 + **ADMIN** 账号登录 | `/cua/*` 在 `ENABLE_AUTH=true` 时强制 ADMIN；USER→403，无 token→401；`DEBUG` **不会**绕过 |
+| **测 CUA** | 同上 + **ADMIN** 账号登录 | 鉴权语义见「安全边界」的 CUA 强鉴权条目 |
 | **pytest** | conftest 已 `setdefault`：`JWT_SECRET_KEY`、`ALLOW_LOCAL_AGENT_AUTH=true`、`INFERENCE_INTERNAL_API_KEY=test-...`、`ENABLE_AUTH=false`、`ENABLE_EXPERIMENTAL_CAPABILITIES=true`、`TRAINING_EXECUTION_MODE=worker`、`INFERENCE_EXECUTION_MODE=service` | 多数单测免登；默认走 worker/service 边界 + Test Double；安全契约在 `tests/test_phase0_security.py` 自行 opt-in auth |
-| **生产 / staging** | `ENVIRONMENT=production` `ENABLE_AUTH=true` 强随机 `JWT_SECRET_KEY` + 非默认 `INFERENCE_INTERNAL_API_KEY` | 禁止 `ALLOW_LOCAL_AGENT_AUTH` 生效；缺 JWT 或用默认推理密钥 → 配置/启动失败 |
+| **生产 / staging** | `ENVIRONMENT=production` `ENABLE_AUTH=true` 强随机 `JWT_SECRET_KEY` + 非默认 `INFERENCE_INTERNAL_API_KEY` | 禁止 `ALLOW_LOCAL_AGENT_AUTH` 生效；密钥缺失/默认值的 fail-closed 语义见「安全边界」 |
 
 **常用自测路径：**
 
@@ -224,7 +224,7 @@ uv run --extra all python -m uvicorn server.main:app --host 127.0.0.1 --port 801
 # POST /auth/register 或 /auth/login → access_token
 # 请求头：Authorization: Bearer <token>
 
-# 4) CUA：使用 role=admin 的用户；USER 会 403
+# 4) CUA：使用 role=admin 的用户（鉴权规则见「安全边界」）
 # 5) Agent 本机免 token：ALLOW_LOCAL_AGENT_AUTH=true 且非 production
 # 6) 边训边推：GPU_COORDINATION=on 时一方占卡另一方会受控拒绝；仅开发可 GPU_COORDINATION=off
 ```
@@ -236,10 +236,10 @@ uv run --extra all python -m uvicorn server.main:app --host 127.0.0.1 --port 801
 - 路径遍历防护：严格路径验证
 - CORS：可配置允许来源
 - **活鉴权链**：仅 `apps/factory.authentication_middleware` 注册为 HTTP 中间件；`JWTAuthMiddleware` 类版为 legacy，勿与 factory 双挂
-- **JWT fail-closed**：`JWTAuth` **禁止**静默 `secrets.token_hex` 自动生成密钥；必须设置 `JWT_SECRET_KEY`（见 `security/runtime_policy.require_configured_jwt_secret`）
+- **JWT fail-closed**：`JWTAuth` **禁止**静默 `secrets.token_hex` 自动生成密钥；必须设置 `JWT_SECRET_KEY`，缺失则 JWT 初始化 / 启用 auth 时启动失败（见 `security/runtime_policy.require_configured_jwt_secret`；production/staging 由 `core/config.py` 的 `validate_environment_security` 强制）
 - **Agent 本地免登**：生产/staging 硬关；非生产需显式 `ALLOW_LOCAL_AGENT_AUTH=true`（`factory._allows_local_agent_auth_fallback` + `get_agent_session_user`）
-- **CUA 强鉴权**：`/cua/*` 路由级 `Depends(require_cua_admin)`——`ENABLE_AUTH=true` 时需 ADMIN/SUPER_ADMIN；**DEBUG 不放行 CUA**
-- **推理 internal key**：`INFERENCE_INTERNAL_API_KEY` 在 production/staging 禁止默认值 `finetune-local-inference-dev-key`（settings 校验 + `assert_inference_internal_key_safe` + inference_server lifespan）
+- **CUA 强鉴权**：`/cua/*` 路由级 `Depends(require_cua_admin)`——`ENABLE_AUTH=true` 时需 ADMIN/SUPER_ADMIN（USER→403，无 token→401）；**DEBUG 不放行 CUA**
+- **推理 internal key**：`INFERENCE_INTERNAL_API_KEY` 在 production/staging 禁止默认值 `finetune-local-inference-dev-key`，用默认值则配置/启动失败（settings 校验 + `assert_inference_internal_key_safe` + inference_server lifespan）
 - **GPU 训练/推理互斥**：`core/gpu_coordination.py` 文件 lease；训练 claim（model_loader）/ 结束 release（pipeline cleanup + worker finally）；推理 load claim / 最后卸载或 shutdown release；`GPU_COORDINATION=off` 仅非生产
 - **训练日志 XSS 防护**：前端 `highlightLog` 先 HTML 转义再高亮（`Training/components/highlightLog.ts`）
 - **chatStore 不持久化 API key**：`partialize` 剥离 `cloudConfig.config.api_key`
@@ -254,12 +254,12 @@ uv run --extra all python -m uvicorn server.main:app --host 127.0.0.1 --port 801
 
 位于 `server/tests/`。仓库根目录运行：`python -m pytest server/tests -q`
 
-**CI 测试口径（最小依赖覆盖边界）**：CI（`.github/workflows/ci.yml`）以 `uv sync --frozen --extra dev --extra agent` 安装依赖，不装 training/inference/cua 等重型 extras（torch、aiohttp、pynput）。本文档不维护用例计数快照；排除清单以 `ci.yml` 单元测试步骤的 `--ignore` / `--deselect` 参数为单一事实源，当前收集数量在该依赖口径下用 `uv run pytest server/tests/ -m "not integration and not e2e" --collect-only -q`（并附加 `ci.yml` 中相同的 `--ignore` / `--deselect` 参数）实测获取。以下依赖边界用例在 CI 主流水线中被排除，由补充轨道 `.github/workflows/heavy-tests.yml`（workflow_dispatch + 每周定时，`--extra all --extra dev` 全量依赖）执行，本地可用 `--extra all` 环境运行：
+**CI 测试口径（最小依赖覆盖边界）**：CI（`.github/workflows/ci.yml`）以 `uv sync --frozen --extra dev --extra agent` 安装依赖，不装 training/inference/cua 等重型 extras（torch、aiohttp、pynput）。本文档不维护用例计数快照；排除清单以 `ci.yml` 单元测试步骤的 `--ignore` / `--deselect` 参数为单一事实源，当前收集数量在该依赖口径下用 `uv run pytest server/tests/ -m "not integration and not e2e" --collect-only -q`（并附加 `ci.yml` 中相同的 `--ignore` / `--deselect` 参数）实测获取。以下依赖边界用例在 CI 主流水线中被排除，由补充轨道 `.github/workflows/heavy-tests.yml`（workflow_dispatch + 每周定时，`--extra all --extra dev` 全量依赖）执行，本地可用 `--extra all` 环境运行；两份清单的互补一致性由 `scripts/check_ci_heavy_consistency.py` 只读校验守卫（挂在 `ci.yml` lint job 的 "Check ci/heavy-tests case-set consistency" 阻断步骤），任一侧增删而未同步另一侧时 CI 失败：
 - `test_cua.py`、`test_architecture_cleanup.py`（模块级 `from pynput import ...`；heavy-tests 轨道通过 xvfb 虚拟显示运行）
 - `test_openai_compatible_api.py`（导入 `aiohttp`，属 inference extra）
 - `test_inference_service_boundary.py` 的 native 服务用例与 `test_phase0_capability_fact_source.py` 的 backend-aware 工具事实用例（运行时需 torch；确切 nodeid 见 `ci.yml` 的 `--deselect` 参数）
 
-**CI lint 门控口径（阻断 vs advisory）**：阻断与 advisory 门控的步骤清单、命令参数与清偿节奏注释，均以 `.github/workflows/ci.yml` lint job 为单一事实源，本文档不复述参数。当前已收口为阻断的子树：`server/security/`、`server/core/`（core 的 mypy 用 `--follow-imports=silent` 限定在 core 自身文件）；其余全量 ruff / black / 全量 mypy 仍为 advisory。
+**CI lint 门控口径（阻断 vs advisory）**：阻断与 advisory 门控的步骤清单、命令参数与清偿节奏注释，均以 `.github/workflows/ci.yml` lint job 为单一事实源，本文档不复述参数。当前已收口为阻断的子树：`server/security/`、`server/core/`、`server/apps/`（core 与 apps 的 mypy 用 `--follow-imports=silent` 限定在各自子树文件）；其余全量 ruff / black / 全量 mypy 仍为 advisory。
 
 **Advisory 清偿节奏**：advisory 门控按子树逐个清零后升级为阻断：某子树的 standalone ruff + mypy 本地实跑零错误后，在 `ci.yml` lint job 按 `server/security` / `server/core` 现有阻断步骤的模式新增对应步骤，无需回写本节。
 
@@ -295,16 +295,14 @@ python -m pytest server/tests/test_agent_session_deepagents_runtime.py server/te
 - 验证防火墙规则
 
 **5. 启动报 JWT secret is required / 生产配置校验失败**
-- 在 `server/.env` 设置 `JWT_SECRET_KEY`（不要依赖自动生成）
-- production/staging：必须 `ENABLE_AUTH=true`，且 `INFERENCE_INTERNAL_API_KEY` 不能是 `finetune-local-inference-dev-key`
+- 在 `server/.env` 设置 `JWT_SECRET_KEY`；生产另需非默认 `INFERENCE_INTERNAL_API_KEY`——完整约束见「安全边界」
 
 **6. Agent 接口无 token 变 401**
 - 生产/staging：必须带 `Authorization: Bearer ...`
 - 本地：设置 `ALLOW_LOCAL_AGENT_AUTH=true` 且 `ENVIRONMENT=development`（仅 development 裸环境不够，还要显式 flag）
 
 **7. CUA 403 / 401**
-- `ENABLE_AUTH=true` 时需要 **ADMIN**（或 SUPER_ADMIN）JWT；普通 USER 固定 403
-- `DEBUG=true` **不会**关闭 CUA 鉴权
+- 改用 ADMIN（或 SUPER_ADMIN）JWT 重试；鉴权规则（含 DEBUG 不放行）见「安全边界」的 CUA 强鉴权条目
 
 **8. 训练结束后推理仍提示 GPU busy**
 - 正常路径会在 pipeline cleanup / unload 时 release lease；若进程被强杀，lease 文件可能残留
