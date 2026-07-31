@@ -15,6 +15,6 @@ if str(_SERVER_DIR) not in sys.path:
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 os.environ.setdefault("PYTHONUTF8", "1")
 
-from .profiles import ApplicationProfile
+from .profiles import ApplicationProfile  # noqa: E402  (import after sys.path bootstrap)
 
 __all__ = ["ApplicationProfile"]

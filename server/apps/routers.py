@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 from importlib import import_module
 
 from fastapi import FastAPI
@@ -34,12 +35,8 @@ class RouterSpec:
 
     def register(self, app: FastAPI) -> None:
         router = getattr(import_module(self.module), self.attribute)
-        kwargs: dict[str, object] = {}
-        if self.prefix:
-            kwargs["prefix"] = self.prefix
-        if self.tags:
-            kwargs["tags"] = list(self.tags)
-        app.include_router(router, **kwargs)
+        tags: list[str | Enum] | None = list(self.tags) if self.tags else None
+        app.include_router(router, prefix=self.prefix, tags=tags)
 
 
 SHARED_ROUTERS = (
@@ -129,10 +126,10 @@ def _register_experimental_routers(app: FastAPI) -> None:
         app.include_router(
             router,
             prefix=EXPERIMENTAL_MOUNT_PREFIX,
-            tags=(f"Experimental/{tag}",),
+            tags=[f"Experimental/{tag}"],
         )
         # Legacy alias for existing clients/tests (same router object, dual mount)
-        app.include_router(router, tags=(tag,))
+        app.include_router(router, tags=[tag])
         logger.info(
             "Registered experimental %s under %s/* and legacy paths",
             tag,

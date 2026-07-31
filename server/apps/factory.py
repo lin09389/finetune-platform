@@ -11,6 +11,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -183,7 +184,7 @@ def _allows_local_agent_auth_fallback(path: str) -> bool:
 
 def _authentication_error_response(request: Request, message: str) -> JSONResponse:
     path = request.url.path.rstrip("/") or "/"
-    content = (
+    content: dict[str, Any] = (
         {
             "error": {
                 "message": message,
@@ -671,8 +672,10 @@ def _register_common_behavior(app: FastAPI, profile: ApplicationProfile) -> None
     from api.errors import APIError
 
     app.add_exception_handler(APIError, custom_api_error_handler)
-    app.add_exception_handler(RequestValidationError, request_validation_error_handler)
-    app.add_exception_handler(HTTPException, http_exception_handler)
+    # FastAPI's add_exception_handler is typed for Exception-based handlers;
+    # the runtime dispatches by registered exception class, so these are safe.
+    app.add_exception_handler(RequestValidationError, request_validation_error_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(HTTPException, http_exception_handler)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, general_exception_handler)
 
 

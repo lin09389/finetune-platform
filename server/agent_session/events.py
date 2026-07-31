@@ -36,6 +36,12 @@ _AUTHORIZATION_VALUE = re.compile(
 _API_KEY_VALUE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 
 
+def _is_work_unit_event_type(event_type: str) -> bool:
+    return event_type == "work_units_compiled" or event_type.startswith(
+        _WORK_UNIT_EVENT_TYPES_PREFIX
+    )
+
+
 def _safe_work_unit_event_value(value: object) -> Any:
     if isinstance(value, Mapping):
         safe: dict[str, Any] = {}
@@ -79,7 +85,7 @@ def canonicalize_work_unit_event(
 ) -> dict[str, Any]:
     """Return the versioned, display-safe envelope for a WorkUnit event."""
     event_type = str(event.get("event_type") or "")
-    if not event_type.startswith(_WORK_UNIT_EVENT_TYPES_PREFIX):
+    if not _is_work_unit_event_type(event_type):
         return dict(event)
 
     raw_payload = event.get("payload")
@@ -122,6 +128,7 @@ def canonicalize_work_unit_event(
         "attempt",
         "phase",
         "plan_fingerprint",
+        "summary",
         "evidence_refs",
         "artifact_refs",
     }
@@ -136,11 +143,23 @@ def canonicalize_work_unit_event(
         "attempt": attempt,
         "phase": phase,
         "plan_fingerprint": plan_fingerprint,
+        "summary": str(
+            _safe_work_unit_event_value(
+                payload.get("summary") or event.get("message") or ""
+            )
+        ),
         "evidence_refs": _safe_refs(payload.get("evidence_refs"), WorkUnitEvidenceRef),
         "artifact_refs": _safe_refs(payload.get("artifact_refs"), WorkUnitArtifactRef),
         "data": safe_data,
     }
-    return {**dict(event), "id": event_id, "payload": safe_payload}
+    return {
+        **dict(event),
+        "id": event_id,
+        "message": str(
+            _safe_work_unit_event_value(event.get("message") or "")
+        ),
+        "payload": safe_payload,
+    }
 
 
 @dataclass(frozen=True)
@@ -247,6 +266,5 @@ class AgentSessionEventBus:
             self._remove_global_subscriber(subscriber)
 
     def _remove_global_subscriber(self, subscriber: _EventSubscriber) -> None:
-        with self._lock:
-            with suppress(ValueError):
-                self._global_subscribers.remove(subscriber)
+        with self._lock, suppress(ValueError):
+            self._global_subscribers.remove(subscriber)

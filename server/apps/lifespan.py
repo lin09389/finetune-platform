@@ -348,10 +348,8 @@ async def _shutdown_finetune_services(grpc_server) -> None:
     global _TRAINING_RECOVER_TASK
     if _TRAINING_RECOVER_TASK is not None:
         _TRAINING_RECOVER_TASK.cancel()
-        try:
+        with suppress(asyncio.CancelledError):
             await _TRAINING_RECOVER_TASK
-        except asyncio.CancelledError:
-            pass
         _TRAINING_RECOVER_TASK = None
         logger.info("Training recover loop stopped")
 
@@ -456,8 +454,10 @@ async def _initialize_training_reconciler() -> None:
         service = get_agent_session_service()
 
         def publish(session_id: str, part: dict[str, Any]) -> None:
-            payload = part.get("payload") if isinstance(part.get("payload"), dict) else {}
-            activity = payload.get("training_activity") if isinstance(payload.get("training_activity"), dict) else {}
+            raw_payload = part.get("payload")
+            payload = raw_payload if isinstance(raw_payload, dict) else {}
+            raw_activity = payload.get("training_activity")
+            activity = raw_activity if isinstance(raw_activity, dict) else {}
             service._event(
                 session_id,
                 "training_progress",

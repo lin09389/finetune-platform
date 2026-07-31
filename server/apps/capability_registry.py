@@ -131,7 +131,7 @@ def build_info_capability_payload(settings: Any | None = None) -> dict[str, Any]
     """Machine-checkable tier payload for GET /api/info."""
     enabled = experimental_enabled(settings)
     tiers = capability_ids_by_tier()
-    experimental_detail = []
+    experimental_detail: list[dict[str, Any]] = []
     for cap in list_capabilities(tier="experimental"):
         experimental_detail.append(
             {
