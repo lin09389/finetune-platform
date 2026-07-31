@@ -42,6 +42,13 @@ jobs:
       - name: Check encoding hygiene
         run: uv run python scripts/check_encoding.py
 
+      # Blocking: the --ignore/--deselect exclusion set of backend-test's
+      # "Run unit tests" step must stay exactly complementary to the
+      # execution case set of heavy-tests.yml's "Run heavy path tests" step.
+      # Read-only stdlib guard; fails on any omission or extra in either list.
+      - name: Check ci/heavy-tests case-set consistency
+        run: uv run python scripts/check_ci_heavy_consistency.py
+
       - name: Ruff (focused gate)
         run: uv run ruff check server --select W291,W293,I001,UP015,UP012 --output-format=github
 
@@ -64,6 +71,17 @@ jobs:
       # they are promoted in their own right.
       - name: MyPy (server/core blocking gate)
         run: uv run --extra dev --extra agent python -m mypy server/core/ --follow-imports=silent
+
+      # Blocking: server/apps/ is fully ruff-clean and must stay that way.
+      - name: Ruff (server/apps blocking gate)
+        run: uv run --extra dev --extra agent python -m ruff check server/apps/ --output-format=github
+
+      # Blocking: server/apps/ itself is mypy-clean. --follow-imports=silent
+      # scopes errors to server/apps files only; sibling subtrees imported by
+      # apps (e.g. api, agent_session) stay on the advisory track until they
+      # are promoted in their own right.
+      - name: MyPy (server/apps blocking gate)
+        run: uv run --extra dev --extra agent python -m mypy server/apps/ --follow-imports=silent
 
       # Advisory (non-blocking): the full ruff surface still reports
       # pre-existing violations beyond the blocking gates above. Kept advisory
@@ -120,7 +138,9 @@ jobs:
       # --ignore/--deselect args below; AGENTS.md 「测试」 links here).
       # The excluded set runs on the complementary full-extras track in
       # .github/workflows/heavy-tests.yml (workflow_dispatch + weekly cron);
-      # keep both lists in sync when changing either:
+      # keep both lists in sync when changing either — the lint job's
+      # "Check ci/heavy-tests case-set consistency" step
+      # (scripts/check_ci_heavy_consistency.py) mechanically enforces this:
       # - test_cua.py, test_architecture_cleanup.py: import pynput (cua extra;
       #   also unusable on headless runners)
       # - test_openai_compatible_api.py: imports aiohttp (inference extra)

@@ -4,7 +4,9 @@ name: Heavy Path Tests
 # ci.yml's minimal-dependency backend-test job. The case set below must stay
 # exactly complementary to (and sourced from) the --ignore/--deselect args of
 # the "Run unit tests" step in ci.yml — update both files together whenever
-# either list changes.
+# either list changes. Complementarity is mechanically enforced by ci.yml's
+# lint job ("Check ci/heavy-tests case-set consistency" step, backed by
+# scripts/check_ci_heavy_consistency.py).
 
 on:
   workflow_dispatch:
