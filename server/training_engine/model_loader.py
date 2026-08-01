@@ -134,6 +134,9 @@ def _check_vram_before_load(config: ModelLoadConfig) -> None:
 
     Also claims the cross-process training GPU lease (released in pipeline cleanup).
     """
+    available = get_available_memory()
+    estimated_gb = _estimate_vram_required(config) if available is not None else None
+
     # Cross-process GPU coordination: refuse train load while inference holds lease.
     try:
         from core.gpu_coordination import (
@@ -143,19 +146,21 @@ def _check_vram_before_load(config: ModelLoadConfig) -> None:
         )
 
         assert_training_gpu_available()
+        claim_kwargs = {}
+        if estimated_gb is not None:
+            claim_kwargs["requested_bytes"] = int(estimated_gb * 1024**3)
         claim_training_gpu(
-            owner=f"training:{getattr(config, 'model_name', None) or getattr(config, 'model_path', 'model')}"
+            owner=f"training:{getattr(config, 'model_name', None) or getattr(config, 'model_path', 'model')}",
+            **claim_kwargs,
         )
     except GpuCoordinationError:
         raise
     except Exception as exc:
         logger.debug("GPU coordination precheck skipped: %s", exc)
 
-    available = get_available_memory()
-    if available is None:
+    if available is None or estimated_gb is None:
         return
 
-    estimated_gb = _estimate_vram_required(config)
     if available < estimated_gb:
         logger.warning(
             f"可用显存 {available:.2f}GB 可能不足，预估需要 {estimated_gb:.2f}GB"

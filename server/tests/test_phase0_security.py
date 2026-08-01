@@ -6,6 +6,9 @@ Exercises shipped policy helpers and dependency chains (not re-implementations).
 from __future__ import annotations
 
 import os
+import json
+import multiprocessing
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -310,6 +313,44 @@ def test_assert_inference_key_dev_default_warns(caplog):
 # ---------------------------------------------------------------------------
 
 
+def _claim_gpu_from_process(lease_path, start_event, ready_event, read_barrier, holder, owner, result_queue):
+    """Synchronize legacy JSON reads, then attempt an isolated GPU claim."""
+    from core.gpu_coordination import GpuCoordinationError, GpuCoordinator
+
+    target = Path(lease_path).resolve()
+    original_read_text = Path.read_text
+
+    def synchronized_read_text(path, *args, **kwargs):
+        value = original_read_text(path, *args, **kwargs)
+        if path.resolve() == target:
+            try:
+                read_barrier.wait(timeout=2)
+            except Exception:
+                # New SQLite migration may have only one process read the
+                # legacy file; the old JSON implementation has both readers.
+                pass
+        return value
+
+    Path.read_text = synchronized_read_text
+    coordinator = GpuCoordinator(target)
+    ready_event.set()
+    start_event.wait(timeout=15)
+    try:
+        state = coordinator.claim(
+            holder,
+            owner=owner,
+            device_id="cuda:0",
+            requested_bytes=1024,
+            reserved_bytes=2048,
+            total_bytes=4096,
+        )
+        result_queue.put({"ok": True, "owner": owner, "state": state.to_dict()})
+    except GpuCoordinationError as exc:
+        result_queue.put({"ok": False, "owner": owner, "code": exc.code, "error": str(exc)})
+    except Exception as exc:  # pragma: no cover - diagnostics for child-process failures
+        result_queue.put({"ok": False, "owner": owner, "code": "unexpected", "error": repr(exc)})
+
+
 def test_gpu_lease_training_blocks_inference(tmp_path, monkeypatch):
     monkeypatch.delenv("GPU_COORDINATION", raising=False)
     from core.gpu_coordination import (
@@ -347,6 +388,108 @@ def test_gpu_lease_inference_blocks_training(tmp_path, monkeypatch):
     coord.release(INFERENCE_HOLDER, owner="infer-1")
 
 
+def test_gpu_claim_is_atomic_across_independent_processes(tmp_path, monkeypatch):
+    monkeypatch.delenv("GPU_COORDINATION", raising=False)
+    from core.gpu_coordination import INFERENCE_HOLDER, TRAINING_HOLDER
+
+    lease_path = tmp_path / "gpu_lease_atomic.json"
+    lease_path.write_text("{}", encoding="utf-8")
+    context = multiprocessing.get_context("spawn")
+    start_event = context.Event()
+    ready_events = [context.Event(), context.Event()]
+    read_barrier = context.Barrier(2)
+    result_queue = context.Queue()
+    processes = [
+        context.Process(
+            target=_claim_gpu_from_process,
+            args=(
+                str(lease_path),
+                start_event,
+                ready_events[0],
+                read_barrier,
+                TRAINING_HOLDER,
+                "worker-a",
+                result_queue,
+            ),
+        ),
+        context.Process(
+            target=_claim_gpu_from_process,
+            args=(
+                str(lease_path),
+                start_event,
+                ready_events[1],
+                read_barrier,
+                INFERENCE_HOLDER,
+                "worker-b",
+                result_queue,
+            ),
+        ),
+    ]
+    for process in processes:
+        process.start()
+
+    try:
+        assert all(event.wait(timeout=15) for event in ready_events)
+        start_event.set()
+        results = [result_queue.get(timeout=20) for _ in processes]
+    finally:
+        start_event.set()
+        for process in processes:
+            process.join(timeout=20)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+    assert all(process.exitcode == 0 for process in processes)
+    successful = [result for result in results if result["ok"]]
+    rejected = [result for result in results if not result["ok"]]
+    assert len(successful) == 1
+    assert len(rejected) == 1
+    assert rejected[0]["code"] == "gpu_lease_conflict"
+    assert "cuda:0" in rejected[0]["error"]
+    assert str(lease_path) not in rejected[0]["error"]
+    assert successful[0]["state"]["device_id"] == "cuda:0"
+    assert successful[0]["state"]["requested_bytes"] == 1024
+    assert successful[0]["state"]["reserved_bytes"] == 2048
+    assert successful[0]["state"]["total_bytes"] == 4096
+
+
+def test_gpu_lease_schema_migrates_legacy_state_and_preserves_owner_guards(tmp_path, monkeypatch):
+    monkeypatch.delenv("GPU_COORDINATION", raising=False)
+    from core.gpu_coordination import (
+        TRAINING_HOLDER,
+        GpuCoordinationError,
+        GpuCoordinator,
+    )
+
+    lease_path = tmp_path / "gpu_lease_legacy.json"
+    lease_path.write_text(
+        json.dumps(
+            {
+                "holder": TRAINING_HOLDER,
+                "owner": "legacy-worker",
+                "acquired_at": time.time() - 5,
+                "expires_at": time.time() + 60,
+            }
+        ),
+        encoding="utf-8",
+    )
+    coordinator = GpuCoordinator(lease_path)
+    migrated = coordinator.get_state()
+    assert migrated.schema_version == 1
+    assert migrated.holder == TRAINING_HOLDER
+    assert migrated.device_id is None
+
+    with pytest.raises(GpuCoordinationError) as exc_info:
+        coordinator.renew(TRAINING_HOLDER, owner="other-worker")
+    assert exc_info.value.code == "gpu_lease_owner_mismatch"
+
+    coordinator.release(TRAINING_HOLDER, owner="other-worker")
+    assert coordinator.get_state().holder == TRAINING_HOLDER
+    coordinator.release(TRAINING_HOLDER, owner="legacy-worker")
+    assert coordinator.get_state().holder is None
+
+
 def test_gpu_coordination_disable_only_non_production(monkeypatch):
     monkeypatch.setenv("GPU_COORDINATION", "off")
     assert gpu_coordination_enabled(SimpleNamespace(environment="development", gpu_coordination=True)) is False
@@ -376,6 +519,31 @@ def test_vram_precheck_consults_gpu_coordination(monkeypatch, tmp_path):
     coord.claim(INFERENCE_HOLDER, owner="infer")
     with pytest.raises(Exception):
         model_loader._check_vram_before_load(Cfg())
+
+
+def test_vram_precheck_passes_requested_admission_bytes(monkeypatch):
+    from training_engine import model_loader
+    from core import gpu_coordination
+
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(model_loader, "get_available_memory", lambda: 8.0)
+    monkeypatch.setattr(model_loader, "_estimate_vram_required", lambda _config: 1.5)
+
+    def capture_claim(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(gpu_coordination, "claim_training_gpu", capture_claim)
+
+    class Cfg:
+        model_name = "m"
+        method = "qlora"
+        quantize = 4
+
+    model_loader._check_vram_before_load(Cfg())
+
+    assert captured["requested_bytes"] == int(1.5 * 1024**3)
 
 
 @pytest.mark.asyncio
