@@ -161,14 +161,18 @@ class ModelScheduler:
     ) -> bool:
         # Refuse new loads while training holds the cross-process GPU lease.
         # Claim only when actually loading; release when last model unloads or load fails idle.
+        inference_gpu_owner = None
         try:
             from core.gpu_coordination import (
+                INFERENCE_HOLDER,
                 GpuCoordinationError,
                 assert_inference_gpu_available,
                 claim_inference_gpu,
+                gpu_owner_identity,
                 release_inference_gpu,
             )
 
+            inference_gpu_owner = gpu_owner_identity(INFERENCE_HOLDER)
             assert_inference_gpu_available()
         except GpuCoordinationError as exc:
             logger.warning("Inference load refused by GPU coordination: %s", exc)
@@ -261,14 +265,14 @@ class ModelScheduler:
         load_started_at = datetime.now()
         claimed = False
         try:
-            claim_inference_gpu(owner=f"inference:{model_name}")
+            claim_inference_gpu(owner=inference_gpu_owner)
             claimed = True
             logger.info(f"开始加载模型: {model_name} (后端: {model_backend.value})")
             success = await backend_instance.load_model(model_path, runtime_policy=runtime_policy, **kwargs)
             if not success:
                 model_info.status = ModelStatus.ERROR
                 if claimed and not self._loaded_models:
-                    release_inference_gpu(owner=f"inference:{model_name}")
+                    release_inference_gpu(owner=inference_gpu_owner)
                 return False
 
             model_info.status = ModelStatus.LOADED
@@ -304,7 +308,7 @@ class ModelScheduler:
             logger.error(f"模型加载失败: {model_name}, {exc}")
             if claimed and not self._loaded_models:
                 try:
-                    release_inference_gpu(owner=f"inference:{model_name}")
+                    release_inference_gpu(owner=inference_gpu_owner)
                 except Exception:
                     logger.debug("failed to release inference gpu lease", exc_info=True)
             return False
@@ -429,9 +433,13 @@ class ModelScheduler:
             # Release cross-process inference lease when GPU is idle again.
             if not self._loaded_models:
                 try:
-                    from core.gpu_coordination import release_inference_gpu
+                    from core.gpu_coordination import (
+                        INFERENCE_HOLDER,
+                        gpu_owner_identity,
+                        release_inference_gpu,
+                    )
 
-                    release_inference_gpu()
+                    release_inference_gpu(owner=gpu_owner_identity(INFERENCE_HOLDER))
                 except Exception as lease_exc:
                     logger.debug("GPU inference lease release skipped: %s", lease_exc)
 
@@ -532,9 +540,13 @@ class ModelScheduler:
                 logger.error(f"Error cleaning up backend {name}: {e}")
         self._backends.clear()
         try:
-            from core.gpu_coordination import release_inference_gpu
+            from core.gpu_coordination import (
+                INFERENCE_HOLDER,
+                gpu_owner_identity,
+                release_inference_gpu,
+            )
 
-            release_inference_gpu()
+            release_inference_gpu(owner=gpu_owner_identity(INFERENCE_HOLDER))
         except Exception as lease_exc:
             logger.debug("GPU inference lease release on shutdown skipped: %s", lease_exc)
 

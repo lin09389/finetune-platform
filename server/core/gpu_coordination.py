@@ -19,6 +19,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ _LEASE_SCHEMA_VERSION = 1
 _MIGRATION_WAIT_SECONDS = 15.0
 _SQLITE_HEADER = b"SQLite format 3\x00"
 _T = TypeVar("_T")
+_PROCESS_OWNER_TOKEN = uuid.uuid4().hex
 
 _LEASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS gpu_leases (
@@ -48,6 +50,17 @@ CREATE TABLE IF NOT EXISTS gpu_leases (
     total_bytes INTEGER
 );
 """
+
+
+def gpu_owner_identity(holder: str) -> str:
+    """Return a stable, process-scoped owner token for a GPU holder.
+
+    The token deliberately contains no model, workspace, or host path.  The
+    PID distinguishes forked workers that inherited this module's state, while
+    the random process token avoids relying on PID uniqueness over time.
+    """
+
+    return f"{holder}:process:{os.getpid()}:{_PROCESS_OWNER_TOKEN}"
 
 
 class GpuCoordinationError(RuntimeError):
@@ -437,12 +450,11 @@ class GpuCoordinator:
             if (
                 not self._expired(current, now)
                 and current.holder
-                and current.holder != holder
-                and not force
+                and (current.holder != holder or current.owner != owner)
             ):
                 active_device = current.device_id or "unknown device"
                 raise GpuCoordinationError(
-                    f"GPU leased by {current.holder!r} (owner={current.owner!r}, device={active_device!r}); "
+                    f"GPU leased by {current.holder!r} (device={active_device!r}); "
                     f"cannot claim for {holder!r}. Stop the active workload or wait for its lease to expire.",
                     code="gpu_lease_conflict",
                 )
@@ -560,7 +572,7 @@ class GpuCoordinator:
             device = state.device_id or "unknown device"
             raise GpuCoordinationError(
                 "Inference model load refused: training holds the GPU lease "
-                f"(device={device!r}, owner={state.owner!r}). Stop training or wait for the lease to expire.",
+                f"(device={device!r}). Stop training or wait for the lease to expire.",
                 code="gpu_training_active",
             )
 
@@ -574,7 +586,7 @@ class GpuCoordinator:
             device = state.device_id or "unknown device"
             raise GpuCoordinationError(
                 "Training refused: inference holds the GPU lease "
-                f"(device={device!r}, owner={state.owner!r}). Unload inference models or wait for the lease to expire.",
+                f"(device={device!r}). Unload inference models or wait for the lease to expire.",
                 code="gpu_inference_active",
             )
 

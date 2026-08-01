@@ -140,9 +140,11 @@ def _check_vram_before_load(config: ModelLoadConfig) -> None:
     # Cross-process GPU coordination: refuse train load while inference holds lease.
     try:
         from core.gpu_coordination import (
+            TRAINING_HOLDER,
             GpuCoordinationError,
             assert_training_gpu_available,
             claim_training_gpu,
+            gpu_owner_identity,
         )
 
         assert_training_gpu_available()
@@ -150,7 +152,7 @@ def _check_vram_before_load(config: ModelLoadConfig) -> None:
         if estimated_gb is not None:
             claim_kwargs["requested_bytes"] = int(estimated_gb * 1024**3)
         claim_training_gpu(
-            owner=f"training:{getattr(config, 'model_name', None) or getattr(config, 'model_path', 'model')}",
+            owner=gpu_owner_identity(TRAINING_HOLDER),
             **claim_kwargs,
         )
     except GpuCoordinationError:

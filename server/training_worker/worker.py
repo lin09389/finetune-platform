@@ -195,9 +195,13 @@ class TrainingWorker:
             # Safety net: always drop training GPU lease after a job ends
             # (pipeline cleanup should already release; this covers hard failures).
             try:
-                from core.gpu_coordination import release_training_gpu
+                from core.gpu_coordination import (
+                    TRAINING_HOLDER,
+                    gpu_owner_identity,
+                    release_training_gpu,
+                )
 
-                release_training_gpu()
+                release_training_gpu(owner=gpu_owner_identity(TRAINING_HOLDER))
             except Exception:
                 pass
             logging.getLogger().removeHandler(durable_log_handler)
@@ -245,9 +249,16 @@ class TrainingWorker:
                     return
                 continue
             try:
-                from core.gpu_coordination import renew_training_gpu
+                from core.gpu_coordination import (
+                    TRAINING_HOLDER,
+                    gpu_owner_identity,
+                    renew_training_gpu,
+                )
 
-                renew_training_gpu(lease_seconds=gpu_lease_seconds)
+                renew_training_gpu(
+                    owner=gpu_owner_identity(TRAINING_HOLDER),
+                    lease_seconds=gpu_lease_seconds,
+                )
             except Exception:
                 pass
             current = self.repository.get_job(job_id)

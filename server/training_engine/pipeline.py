@@ -857,11 +857,14 @@ class TrainingPipeline:
 
         # Release cross-process training GPU lease so inference can load again.
         try:
-            from core.gpu_coordination import release_training_gpu
+            from core.gpu_coordination import (
+                TRAINING_HOLDER,
+                gpu_owner_identity,
+                release_training_gpu,
+            )
 
-            owner = f"training:{getattr(self.ctx, 'task_id', None) or 'pipeline'}"
-            release_training_gpu(owner=None)  # clear training holder regardless of owner id
-            logger.debug("Released training GPU lease for %s", owner)
+            release_training_gpu(owner=gpu_owner_identity(TRAINING_HOLDER))
+            logger.debug("Released training GPU lease")
         except Exception as lease_exc:
             logger.debug("GPU training lease release skipped: %s", lease_exc)
 

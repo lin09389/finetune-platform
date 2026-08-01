@@ -213,9 +213,13 @@ class ProgressCallback:
         self.current_epoch = state.epoch
         self.state.update_heartbeat()
         try:
-            from core.gpu_coordination import renew_training_gpu
+            from core.gpu_coordination import (
+                TRAINING_HOLDER,
+                gpu_owner_identity,
+                renew_training_gpu,
+            )
 
-            renew_training_gpu()
+            renew_training_gpu(owner=gpu_owner_identity(TRAINING_HOLDER))
         except Exception:
             pass
 

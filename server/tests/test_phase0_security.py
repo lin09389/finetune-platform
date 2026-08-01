@@ -5,9 +5,9 @@ Exercises shipped policy helpers and dependency chains (not re-implementations).
 
 from __future__ import annotations
 
-import os
 import json
 import multiprocessing
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -351,17 +351,75 @@ def _claim_gpu_from_process(lease_path, start_event, ready_event, read_barrier, 
         result_queue.put({"ok": False, "owner": owner, "code": "unexpected", "error": repr(exc)})
 
 
+def _run_gpu_claim_contention(lease_path, holders, owners):
+    from core.gpu_coordination import GpuCoordinator
+
+    lease_path.write_text("{}", encoding="utf-8")
+    GpuCoordinator(lease_path)
+    context = multiprocessing.get_context("spawn")
+    start_event = context.Event()
+    ready_events = [context.Event(), context.Event()]
+    read_barrier = context.Barrier(2)
+    result_queue = context.Queue()
+    processes = [
+        context.Process(
+            target=_claim_gpu_from_process,
+            args=(
+                str(lease_path),
+                start_event,
+                ready_events[index],
+                read_barrier,
+                holders[index],
+                owners[index],
+                result_queue,
+            ),
+        )
+        for index in range(2)
+    ]
+    for process in processes:
+        process.start()
+
+    try:
+        assert all(event.wait(timeout=15) for event in ready_events)
+        start_event.set()
+        results = [result_queue.get(timeout=20) for _ in processes]
+    finally:
+        start_event.set()
+        for process in processes:
+            process.join(timeout=20)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+    assert all(process.exitcode == 0 for process in processes)
+    return results
+
+
 def test_gpu_lease_training_blocks_inference(tmp_path, monkeypatch):
     monkeypatch.delenv("GPU_COORDINATION", raising=False)
     from core.gpu_coordination import (
+        INFERENCE_HOLDER,
         TRAINING_HOLDER,
         GpuCoordinationError,
-        GpuCoordinator,
         assert_inference_gpu_available,
         reset_gpu_coordinator,
     )
 
     coord = reset_gpu_coordinator(tmp_path / "gpu_lease.json")
+
+    secret_path = tmp_path / "private-model"
+    secret_owner = f"training:{secret_path}"
+    coord.claim(TRAINING_HOLDER, owner=secret_owner, device_id="cuda:0")
+    with pytest.raises(GpuCoordinationError) as conflict:
+        coord.claim(INFERENCE_HOLDER, owner="inference-worker", device_id="cuda:0")
+    assert str(secret_path) not in str(conflict.value)
+    assert "owner=" not in str(conflict.value)
+    with pytest.raises(GpuCoordinationError) as assertion:
+        assert_inference_gpu_available()
+    assert str(secret_path) not in str(assertion.value)
+    assert "owner=" not in str(assertion.value)
+    coord.release(TRAINING_HOLDER, owner=secret_owner)
+
     coord.claim(TRAINING_HOLDER, owner="worker-1")
 
     with pytest.raises(GpuCoordinationError) as ei:
@@ -392,66 +450,33 @@ def test_gpu_claim_is_atomic_across_independent_processes(tmp_path, monkeypatch)
     monkeypatch.delenv("GPU_COORDINATION", raising=False)
     from core.gpu_coordination import INFERENCE_HOLDER, TRAINING_HOLDER
 
-    lease_path = tmp_path / "gpu_lease_atomic.json"
-    lease_path.write_text("{}", encoding="utf-8")
-    context = multiprocessing.get_context("spawn")
-    start_event = context.Event()
-    ready_events = [context.Event(), context.Event()]
-    read_barrier = context.Barrier(2)
-    result_queue = context.Queue()
-    processes = [
-        context.Process(
-            target=_claim_gpu_from_process,
-            args=(
-                str(lease_path),
-                start_event,
-                ready_events[0],
-                read_barrier,
-                TRAINING_HOLDER,
-                "worker-a",
-                result_queue,
-            ),
+    contention_cases = (
+        (
+            tmp_path / "gpu_lease_atomic.json",
+            (TRAINING_HOLDER, INFERENCE_HOLDER),
+            ("worker-a", "worker-b"),
         ),
-        context.Process(
-            target=_claim_gpu_from_process,
-            args=(
-                str(lease_path),
-                start_event,
-                ready_events[1],
-                read_barrier,
-                INFERENCE_HOLDER,
-                "worker-b",
-                result_queue,
-            ),
+        (
+            tmp_path / "gpu_lease_same_holder_atomic.json",
+            (TRAINING_HOLDER, TRAINING_HOLDER),
+            ("worker-a", "worker-b"),
         ),
-    ]
-    for process in processes:
-        process.start()
+    )
 
-    try:
-        assert all(event.wait(timeout=15) for event in ready_events)
-        start_event.set()
-        results = [result_queue.get(timeout=20) for _ in processes]
-    finally:
-        start_event.set()
-        for process in processes:
-            process.join(timeout=20)
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=5)
-
-    assert all(process.exitcode == 0 for process in processes)
-    successful = [result for result in results if result["ok"]]
-    rejected = [result for result in results if not result["ok"]]
-    assert len(successful) == 1
-    assert len(rejected) == 1
-    assert rejected[0]["code"] == "gpu_lease_conflict"
-    assert "cuda:0" in rejected[0]["error"]
-    assert str(lease_path) not in rejected[0]["error"]
-    assert successful[0]["state"]["device_id"] == "cuda:0"
-    assert successful[0]["state"]["requested_bytes"] == 1024
-    assert successful[0]["state"]["reserved_bytes"] == 2048
-    assert successful[0]["state"]["total_bytes"] == 4096
+    for lease_path, holders, owners in contention_cases:
+        results = _run_gpu_claim_contention(lease_path, holders, owners)
+        successful = [result for result in results if result["ok"]]
+        rejected = [result for result in results if not result["ok"]]
+        assert len(successful) == 1
+        assert len(rejected) == 1
+        assert rejected[0]["code"] == "gpu_lease_conflict"
+        assert "cuda:0" in rejected[0]["error"]
+        assert "owner=" not in rejected[0]["error"]
+        assert str(lease_path) not in rejected[0]["error"]
+        assert successful[0]["state"]["device_id"] == "cuda:0"
+        assert successful[0]["state"]["requested_bytes"] == 1024
+        assert successful[0]["state"]["reserved_bytes"] == 2048
+        assert successful[0]["state"]["total_bytes"] == 4096
 
 
 def test_gpu_lease_schema_migrates_legacy_state_and_preserves_owner_guards(tmp_path, monkeypatch):
@@ -511,18 +536,19 @@ def test_vram_precheck_consults_gpu_coordination(monkeypatch, tmp_path):
         method = "qlora"
         quantize = 4
 
-    # training claim by this process conflicts with existing training holder of different
-    # owner — claim with same holder replaces; use inference holder to block training
+    # Use the opposite holder to exercise the training admission conflict path.
     coord.release(TRAINING_HOLDER, owner="other-worker")
     from core.gpu_coordination import INFERENCE_HOLDER
 
     coord.claim(INFERENCE_HOLDER, owner="infer")
     with pytest.raises(Exception):
         model_loader._check_vram_before_load(Cfg())
+    coord.release(INFERENCE_HOLDER, owner="infer")
 
 
 def test_vram_precheck_passes_requested_admission_bytes(monkeypatch):
     from training_engine import model_loader
+
     from core import gpu_coordination
 
     captured: dict[str, object] = {}
@@ -592,11 +618,12 @@ async def test_scheduler_releases_inference_lease_on_unload(tmp_path, monkeypatc
         INFERENCE_HOLDER,
         TRAINING_HOLDER,
         assert_training_gpu_available,
+        gpu_owner_identity,
         reset_gpu_coordinator,
     )
 
     coord = reset_gpu_coordinator(tmp_path / "gpu_lease_release.json")
-    coord.claim(INFERENCE_HOLDER, owner="inference:m1")
+    coord.claim(INFERENCE_HOLDER, owner=gpu_owner_identity(INFERENCE_HOLDER))
 
     sched = ModelScheduler.__new__(ModelScheduler)
     sched._models = {
@@ -631,15 +658,24 @@ def test_training_pipeline_cleanup_releases_gpu_lease(tmp_path, monkeypatch):
     from core.gpu_coordination import (
         TRAINING_HOLDER,
         assert_inference_gpu_available,
+        gpu_owner_identity,
         reset_gpu_coordinator,
     )
 
     coord = reset_gpu_coordinator(tmp_path / "gpu_lease_train_release.json")
-    coord.claim(TRAINING_HOLDER, owner="training:task-1")
+    coord.claim(TRAINING_HOLDER, owner=gpu_owner_identity(TRAINING_HOLDER))
 
     # Minimal fake pipeline with only what _run_cleanup needs
     pipe = TrainingPipeline.__new__(TrainingPipeline)
-    pipe.ctx = SimpleNamespace(task_id="task-1", model=None, tokenizer=None, trainer=None, train_logger=None, state=SimpleNamespace(unregister_training_task=lambda *_: None))
+    pipe.ctx = SimpleNamespace(
+        task_id="task-1",
+        model=None,
+        tokenizer=None,
+        trainer=None,
+        train_logger=None,
+        settings=SimpleNamespace(training_cleanup_timeout_seconds=0.1),
+        state=SimpleNamespace(unregister_training_task=lambda *_: None),
+    )
     pipe.bus = SimpleNamespace(publish_training_state=lambda *_: None)
     pipe._current_phase = TrainingPhase.CLEANUP
     pipe._set_phase = lambda p: None
