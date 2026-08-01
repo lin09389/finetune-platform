@@ -5,6 +5,28 @@ import { buttonVariants, staggerContainer, staggerItem, transitions } from '../.
 import { useMotionConfig } from '../motion/useMotionConfig';
 
 // ====================================================
+// a11y 契约：凡转发 onClick 的封装点位，统一补
+// role="button" + tabIndex + Enter/Space 键盘触发
+// ====================================================
+function interactiveProps(
+  onClick?: React.MouseEventHandler<HTMLDivElement>,
+  disabled = false,
+) {
+  if (!onClick || disabled) return {};
+  return {
+    role: 'button' as const,
+    tabIndex: 0,
+    onClick,
+    onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        event.currentTarget.click();
+      }
+    },
+  };
+}
+
+// ====================================================
 // MotionList — stagger 容器
 // ====================================================
 interface MotionListProps {
@@ -71,7 +93,7 @@ export function MotionItem({
   const { shouldReduceMotion, getSafeVariants } = useMotionConfig();
   if (shouldReduceMotion)
     return (
-      <div className={className} style={style} onClick={onClick} title={title}>
+      <div className={className} style={style} title={title} {...interactiveProps(onClick)}>
         {children}
       </div>
     );
@@ -82,11 +104,11 @@ export function MotionItem({
       className={className}
       style={style}
       variants={getSafeVariants(variantMap[variant])}
-      onClick={onClick}
       title={title}
       whileHover={onClick ? { scale: 1.01, y: -1 } : undefined}
       whileTap={onClick ? { scale: 0.99, y: 0 } : undefined}
       exit={{ opacity: 0, y: -6, transition: transitions.fast }}
+      {...interactiveProps(onClick)}
     >
       {children}
     </m.div>
@@ -122,7 +144,7 @@ export function MotionCard({ children, className, style, onClick, lift = false, 
   const { shouldReduceMotion, getSafeVariants } = useMotionConfig();
   if (shouldReduceMotion)
     return (
-      <div className={className} style={style} onClick={onClick}>
+      <div className={className} style={style} {...interactiveProps(onClick)}>
         {children}
       </div>
     );
@@ -133,12 +155,12 @@ export function MotionCard({ children, className, style, onClick, lift = false, 
       className={className}
       style={style}
       variants={getSafeVariants(staggerItem)}
-      onClick={onClick}
       whileHover={
         lift ? { boxShadow: 'var(--shadow-md)' } : { borderColor: 'var(--border-hover)' }
       }
       whileTap={onClick ? { scale: 0.99, y: 0 } : undefined}
       transition={transitions.fast}
+      {...interactiveProps(onClick)}
     >
       {children}
     </m.div>
@@ -265,7 +287,7 @@ export function MotionButton({ children, className, style, onClick, disabled }: 
   const { shouldReduceMotion } = useMotionConfig();
   if (shouldReduceMotion || disabled)
     return (
-      <div className={className} style={style} onClick={!disabled ? onClick : undefined}>
+      <div className={className} style={style} {...interactiveProps(onClick, disabled)}>
         {children}
       </div>
     );
@@ -273,10 +295,10 @@ export function MotionButton({ children, className, style, onClick, disabled }: 
     <m.div
       className={className}
       style={style}
-      onClick={onClick}
       whileHover="hover"
       whileTap="tap"
       variants={buttonVariants}
+      {...interactiveProps(onClick)}
     >
       {children}
     </m.div>

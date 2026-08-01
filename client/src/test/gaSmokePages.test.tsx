@@ -723,9 +723,11 @@ describe('GA smoke pages', () => {
 
     await waitFor(() => {
       expect(screen.getByText('部分监控数据加载失败')).toBeInTheDocument();
-      expect(screen.getByText(/以下数据暂时不可用：.*训练历史/)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /重新加载/ })).toBeInTheDocument();
     });
+    // getByRole 会对全树做可达名计算（MotionItem a11y 契约后 role=button 增多），
+    // 放在 waitFor 轮询外一次性断言，避免超时
+    expect(screen.getByText(/以下数据暂时不可用：.*训练历史/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /重新加载/ })).toBeInTheDocument();
   });
 
   it('renders dataset workbench and opens analysis actions', async () => {
