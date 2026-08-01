@@ -867,7 +867,7 @@ async def stream_training_logs(
                     if tail:
                         yield f"data: {json.dumps({'lines': [line.rstrip() for line in tail]})}\n\n"
                 except Exception:
-                    pass
+                    logger.debug("training log tail read failed", exc_info=True)
 
             # 流式跟踪新增行（200ms 轮询 + 每 5s 心跳保活）
             last_size = log_path.stat().st_size if log_path.exists() else 0

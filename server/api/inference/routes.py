@@ -1578,7 +1578,7 @@ async def get_ollama_status():
             ollama_models = await scheduler.list_models(BackendType.OLLAMA.value)
             models = [{"name": m.get("name", ""), "size": m.get("size", 0)} for m in ollama_models]
         except Exception:
-            pass
+            logger.debug("failed to list ollama models", exc_info=True)
 
     return {
         "running": available,

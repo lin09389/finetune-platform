@@ -669,7 +669,7 @@ async def _run_llm_judge_batch(
                     if raw in {"a", "b", "tie"}:
                         winner = raw
             except Exception:
-                pass
+                logger.debug("winner parse failed, falling back to regex", exc_info=True)
             if winner is None:
                 match = re.search(r'\b(a|b|tie)\b', result_lower)
                 winner = match.group(1) if match else "tie"
@@ -697,7 +697,7 @@ async def _flush_progress(run_id: str, case_payloads: list[dict[str, Any]]):
         if run_id in _run_events:
             _run_events[run_id].set()
     except Exception:
-        pass
+        logger.debug("failed to signal run event", exc_info=True)
 
 
 async def _populate_inference_outputs(

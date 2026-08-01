@@ -306,7 +306,7 @@ class ModelScheduler:
                 try:
                     release_inference_gpu(owner=f"inference:{model_name}")
                 except Exception:
-                    pass
+                    logger.debug("failed to release inference gpu lease", exc_info=True)
             return False
 
     async def load_model(

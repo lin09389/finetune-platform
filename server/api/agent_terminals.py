@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 from agent_session.service import AgentSessionService
@@ -17,6 +18,8 @@ from core.db_manager import run_sync
 from security.jwt_auth import TokenPayload
 
 router = APIRouter(prefix="/agent-terminals", tags=["Agent Terminals"])
+
+logger = logging.getLogger(__name__)
 
 
 @router.websocket("/{terminal_id}/ws")
@@ -87,7 +90,7 @@ async def agent_terminal_websocket(
             try:
                 task.result()
             except Exception:
-                pass
+                logger.debug("agent terminal background task raised", exc_info=True)
     except WebSocketDisconnect:
         pass
     finally:
