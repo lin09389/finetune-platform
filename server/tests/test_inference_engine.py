@@ -2,8 +2,12 @@
 推理引擎单元测试
 """
 
+import asyncio
+import time
+
 import pytest
 
+from api import inference_engine as inference_engine_api
 from core.inference.engine_base import (
     BaseInferenceEngine,
     ChatMessage,
@@ -265,3 +269,73 @@ class TestInferenceEngineFactory:
         stats = InferenceEngineFactory.get_stats()
 
         assert "mock" in stats["registered_engines"]
+
+
+async def _assert_event_loop_heartbeat_progress(coro_factory):
+    """Ensure a route's synchronous work does not monopolize the event loop."""
+    ready = asyncio.Event()
+    finished = False
+    heartbeat_count = 0
+
+    async def heartbeat():
+        nonlocal heartbeat_count
+        ready.set()
+        await asyncio.sleep(0)
+        while not finished:
+            heartbeat_count += 1
+            await asyncio.sleep(0.001)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    await ready.wait()
+    try:
+        result = await coro_factory()
+    finally:
+        finished = True
+        await heartbeat_task
+
+    assert heartbeat_count > 0
+    return result
+
+
+@pytest.mark.asyncio
+async def test_list_engines_does_not_block_event_loop_on_slow_sync_probe(monkeypatch):
+    engine = MockInferenceEngine()
+
+    def slow_probe():
+        time.sleep(0.05)
+        return True
+
+    engine.is_available = slow_probe  # type: ignore[method-assign]
+
+    class Factory:
+        _default_engine = "mock"
+
+        def get_registered_engines(self):
+            return ["mock"]
+
+        def get_or_create(self, _name):
+            return engine
+
+    monkeypatch.setattr(inference_engine_api, "get_engine_factory", lambda: Factory())
+
+    result = await _assert_event_loop_heartbeat_progress(inference_engine_api.list_engines)
+
+    assert result["engines"][0]["available"] is True
+
+
+@pytest.mark.asyncio
+async def test_load_model_does_not_block_event_loop_on_slow_sync_engine(monkeypatch):
+    engine = MockInferenceEngine()
+
+    def slow_load(_model_id, **_kwargs):
+        time.sleep(0.05)
+        return True
+
+    engine.load_model = slow_load  # type: ignore[method-assign]
+    monkeypatch.setattr(inference_engine_api, "get_engine", lambda _backend: engine)
+
+    result = await _assert_event_loop_heartbeat_progress(
+        lambda: inference_engine_api.load_model("model-a")
+    )
+
+    assert result == {"success": True, "model_id": "model-a"}

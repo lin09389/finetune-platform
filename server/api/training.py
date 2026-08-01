@@ -83,6 +83,7 @@ from training_engine.schemas import (
 from training_engine.training_thread import finalize_stop_requested, handle_training_failure
 
 from core.config import get_settings
+from core.db_manager import run_sync
 from core.logging import get_logger
 from core.training_context import get_training_context
 from core.training_events_v2 import get_training_event_hub_v2
@@ -340,14 +341,16 @@ async def training_events_websocket_v2(websocket: WebSocket, task_id: str):
 async def get_training_overview_v2():
     """训练概览"""
     if _worker_mode():
-        repository = _training_job_repository()
-        active = repository.active_job()
-        history = _training_records()
-        queue_payload = repository.queue_status()
+        repository = await run_sync(_training_job_repository)
+        active = await run_sync(repository.active_job)
+        history = await run_sync(_training_records)
+        queue_payload = await run_sync(repository.queue_status)
         running_payload = {
             "is_training": active is not None,
             "record": active.record if active else None,
-            "progress": _worker_progress(active.job_id if active else None).model_dump(),
+            "progress": (
+                await run_sync(_worker_progress, active.job_id if active else None)
+            ).model_dump(),
         }
     else:
         ctx = get_training_context()
@@ -723,7 +726,7 @@ async def get_checkpoints(task_id: str):
     state = get_training_context().state
     settings = get_settings()
     if _worker_mode():
-        checkpoint_dir = _training_output_dir(task_id, state) / "checkpoints"
+        checkpoint_dir = await run_sync(_training_output_dir, task_id, state) / "checkpoints"
         if not checkpoint_dir.exists():
             return []
     return load_checkpoints_for_task(state, settings, task_id)
@@ -926,7 +929,8 @@ async def resume_training(
     if state is not None:
         original_record = _get_training_record_by_id(state, task_id)
     if not original_record and _worker_mode():
-        durable_job = _training_job_repository().get_job(task_id)
+        repository = await run_sync(_training_job_repository)
+        durable_job = await run_sync(repository.get_job, task_id)
         if durable_job:
             from services.training.records import find_training_record
 
@@ -1274,7 +1278,8 @@ async def start_training(
 async def get_queue_status():
     """获取任务队列状态"""
     if _worker_mode():
-        return _training_job_repository().queue_status()
+        repository = await run_sync(_training_job_repository)
+        return await run_sync(repository.queue_status)
     queue = get_training_context().queue
     return queue.get_queue_status()
 
@@ -1283,7 +1288,8 @@ async def get_queue_status():
 async def get_task_status(task_id: str):
     """获取任务状态"""
     if _worker_mode():
-        job = _training_job_repository().get_job(task_id)
+        repository = await run_sync(_training_job_repository)
+        job = await run_sync(repository.get_job, task_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Task not found")
         return {

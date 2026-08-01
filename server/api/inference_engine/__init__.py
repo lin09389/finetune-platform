@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from core.inference.engine_base import ChatMessage, ChatRequest, InferenceRequest
 from core.inference.engine_factory import get_engine, get_engine_factory
+from core.db_manager import run_sync
 
 router = APIRouter(prefix="/inference-engine", tags=["Inference Engine"])
 
@@ -40,18 +41,18 @@ class ChatGenerateRequest(BaseModel):
 @router.get("/engines")
 async def list_engines():
     """列出可用引擎"""
-    factory = get_engine_factory()
+    factory = await run_sync(get_engine_factory)
 
     engines = []
-    for name in factory.get_registered_engines():
+    for name in await run_sync(factory.get_registered_engines):
         try:
-            engine = factory.get_or_create(name)
+            engine = await run_sync(factory.get_or_create, name)
             engines.append({
                 "name": name,
                 "backend": engine.backend.value,
-                "available": engine.is_available(),
-                "supports_streaming": engine.supports_streaming(),
-                "supports_chat": engine.supports_chat(),
+                "available": await run_sync(engine.is_available),
+                "supports_streaming": await run_sync(engine.supports_streaming),
+                "supports_chat": await run_sync(engine.supports_chat),
             })
         except Exception as e:
             engines.append({
@@ -68,27 +69,27 @@ async def list_engines():
 @router.get("/engines/{engine_name}")
 async def get_engine_info(engine_name: str):
     """获取引擎详情"""
-    factory = get_engine_factory()
+    factory = await run_sync(get_engine_factory)
 
-    if engine_name not in factory.get_registered_engines():
+    if engine_name not in await run_sync(factory.get_registered_engines):
         raise HTTPException(status_code=404, detail=f"Engine not found: {engine_name}")
 
-    engine = factory.get_or_create(engine_name)
+    engine = await run_sync(factory.get_or_create, engine_name)
 
     return {
         "name": engine_name,
         "backend": engine.backend.value,
         "display_name": engine.name,
-        "available": engine.is_available(),
-        "models": engine.get_available_models(),
-        "stats": engine.get_stats(),
+        "available": await run_sync(engine.is_available),
+        "models": await run_sync(engine.get_available_models),
+        "stats": await run_sync(engine.get_stats),
     }
 
 
 @router.post("/generate")
 async def generate_text(request: GenerateRequest):
     """生成文本"""
-    engine = get_engine(request.backend)
+    engine = await run_sync(get_engine, request.backend)
 
     inference_request = InferenceRequest(
         model_id=request.model_id,
@@ -110,7 +111,7 @@ async def generate_text(request: GenerateRequest):
 @router.post("/chat")
 async def chat_generate(request: ChatGenerateRequest):
     """聊天生成"""
-    engine = get_engine(request.backend)
+    engine = await run_sync(get_engine, request.backend)
 
     messages = [
         ChatMessage(role=m["role"], content=m["content"])
@@ -136,9 +137,9 @@ async def chat_generate(request: ChatGenerateRequest):
 @router.post("/stream")
 async def stream_generate(request: GenerateRequest):
     """流式生成"""
-    engine = get_engine(request.backend)
+    engine = await run_sync(get_engine, request.backend)
 
-    if not engine.supports_streaming():
+    if not await run_sync(engine.supports_streaming):
         raise HTTPException(status_code=400, detail="Engine does not support streaming")
 
     inference_request = InferenceRequest(
@@ -178,9 +179,10 @@ async def load_model(
     load_in_4bit: bool = False,
 ):
     """加载模型"""
-    engine = get_engine(backend)
+    engine = await run_sync(get_engine, backend)
 
-    success = engine.load_model(
+    success = await run_sync(
+        engine.load_model,
         model_id,
         load_in_8bit=load_in_8bit,
         load_in_4bit=load_in_4bit,
@@ -195,9 +197,9 @@ async def load_model(
 @router.delete("/models/{model_id}")
 async def unload_model(model_id: str, backend: str | None = None):
     """卸载模型"""
-    engine = get_engine(backend)
+    engine = await run_sync(get_engine, backend)
 
-    success = engine.unload_model(model_id)
+    success = await run_sync(engine.unload_model, model_id)
 
     if success:
         return {"success": True, "model_id": model_id}
@@ -208,9 +210,9 @@ async def unload_model(model_id: str, backend: str | None = None):
 @router.get("/models/{model_id}/info")
 async def get_model_info(model_id: str, backend: str | None = None):
     """获取模型信息"""
-    engine = get_engine(backend)
+    engine = await run_sync(get_engine, backend)
 
-    info = engine.get_model_info(model_id)
+    info = await run_sync(engine.get_model_info, model_id)
 
     if info:
         return info
@@ -221,8 +223,8 @@ async def get_model_info(model_id: str, backend: str | None = None):
 @router.get("/stats")
 async def get_inference_stats():
     """获取推理统计"""
-    factory = get_engine_factory()
-    return factory.get_stats()
+    factory = await run_sync(get_engine_factory)
+    return await run_sync(factory.get_stats)
 
 
 __all__ = ["router"]

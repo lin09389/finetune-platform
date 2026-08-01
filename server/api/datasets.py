@@ -4,6 +4,7 @@
 import json
 import random
 import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
 from core.config import get_settings
+from core.db_manager import run_sync
 from core.logging import get_logger
 from core.utils import (
     format_bytes,
@@ -25,6 +27,12 @@ router = APIRouter()
 _datasets_dir: Path | None = None
 _max_upload_size: int = 100 * 1024 * 1024  # 100MB
 _allowed_types: list[str] = [".json", ".jsonl"]
+_DATASET_LIST_CACHE_TTL_SECONDS = 1.0
+_DATASET_LIST_CACHE_MAX_ENTRIES = 16
+_dataset_list_cache: dict[
+    str,
+    tuple[float, tuple[tuple[str, int, int], ...], list["DatasetInfo"]],
+] = {}
 
 
 def get_datasets_dir() -> Path:
@@ -542,9 +550,43 @@ def compute_statistics(file_path: Path, sample_limit: int = 1000) -> DatasetStat
     )
 
 
+def _dataset_info_facts(datasets_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """Return cheap display-cache facts without walking dataset contents."""
+    facts: list[tuple[str, int, int]] = []
+    try:
+        for dataset_path in datasets_dir.iterdir():
+            if not dataset_path.is_dir():
+                continue
+            info_file = dataset_path / "info.json"
+            try:
+                stat = info_file.stat()
+            except OSError:
+                continue
+            facts.append((dataset_path.name, stat.st_mtime_ns, stat.st_size))
+    except OSError:
+        return ()
+    return tuple(sorted(facts))
+
+
+def _invalidate_dataset_list_cache() -> None:
+    """Invalidate display metadata after a dataset mutation."""
+    _dataset_list_cache.clear()
+
+
 def get_datasets_list() -> list[DatasetInfo]:
     """获取数据集列表"""
     datasets_dir = get_datasets_dir()
+    cache_key = str(datasets_dir.resolve())
+    facts = _dataset_info_facts(datasets_dir)
+    cached = _dataset_list_cache.get(cache_key)
+    now = time.monotonic()
+    if (
+        cached is not None
+        and now - cached[0] <= _DATASET_LIST_CACHE_TTL_SECONDS
+        and cached[1] == facts
+    ):
+        return [dataset.model_copy(deep=True) for dataset in cached[2]]
+
     datasets = []
 
     if not datasets_dir.exists():
@@ -584,18 +626,22 @@ def get_datasets_list() -> list[DatasetInfo]:
             logger.error(f"加载数据集失败 {dataset_path}: {e}")
             continue
 
-    return datasets
+    if len(_dataset_list_cache) >= _DATASET_LIST_CACHE_MAX_ENTRIES and cache_key not in _dataset_list_cache:
+        oldest_key = min(_dataset_list_cache, key=lambda key: _dataset_list_cache[key][0])
+        _dataset_list_cache.pop(oldest_key, None)
+    _dataset_list_cache[cache_key] = (now, facts, datasets)
+    return [dataset.model_copy(deep=True) for dataset in datasets]
 
 
 @router.get("")
 async def list_datasets():
     """列出所有数据集"""
-    return get_datasets_list()
+    return await run_sync(get_datasets_list)
 
 
 @router.get("/list")
 async def list_datasets_compat():
-    return get_datasets_list()
+    return await run_sync(get_datasets_list)
 
 
 @router.post("/analyze", response_model=DatasetAnalysisResponse)
@@ -819,6 +865,7 @@ async def upload_dataset(
     with open(info_file, "w", encoding="utf-8") as f:
         json.dump(info, f, ensure_ascii=False, indent=2)
 
+    _invalidate_dataset_list_cache()
     logger.info(f"数据集上传成功：{dataset_id}, 样本数：{sample_count}")
 
     return DatasetUploadResponse(
@@ -876,6 +923,7 @@ async def transform_dataset(dataset_id: str, request: DatasetTransformRequest):
         for item in transformed:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
+    _invalidate_dataset_list_cache()
     return DatasetTransformResponse(
         message="数据集转换完成",
         dataset_id=dataset_id,
@@ -932,6 +980,7 @@ async def split_dataset(dataset_id: str, request: DatasetSplitRequest):
             "sample_count": len(split_samples),
         }
 
+    _invalidate_dataset_list_cache()
     return DatasetSplitResponse(
         message="数据集切分完成",
         dataset_id=dataset_id,
@@ -954,6 +1003,7 @@ async def delete_dataset(dataset_id: str):
 
     try:
         shutil.rmtree(dataset_path)
+        _invalidate_dataset_list_cache()
         logger.info(f"数据集已删除：{dataset_id}")
         return {"message": "数据集删除成功"}
     except Exception as e:
@@ -964,7 +1014,7 @@ async def delete_dataset(dataset_id: str):
 @router.get("/{dataset_id}", response_model=DatasetInfo)
 async def get_dataset(dataset_id: str):
     """获取数据集详情"""
-    datasets = get_datasets_list()
+    datasets = await run_sync(get_datasets_list)
     dataset = next((d for d in datasets if d.id == dataset_id), None)
 
     if not dataset:
@@ -1073,6 +1123,7 @@ async def refresh_dataset_statistics(dataset_id: str):
     with open(info_file, "w", encoding="utf-8") as f:
         json.dump(info, f, ensure_ascii=False, indent=2)
 
+    _invalidate_dataset_list_cache()
     return {
         "message": "统计信息已更新",
         "statistics": statistics.model_dump()

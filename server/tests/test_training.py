@@ -2,9 +2,12 @@
 训练 API 测试
 """
 import importlib.util
+import asyncio
 import json
 import os
 import sys
+import time
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -43,6 +46,32 @@ get_checkpoints = training_module.get_checkpoints
 handle_training_failure = training_module._handle_training_failure
 finalize_stop_requested = training_module._finalize_stop_requested
 sync_training_record_metadata = training_module._sync_training_record_metadata
+
+
+async def _assert_training_route_heartbeat_progress(coro_factory):
+    """Ensure worker-mode repository reads yield to an independent heartbeat."""
+    ready = asyncio.Event()
+    finished = False
+    heartbeat_count = 0
+
+    async def heartbeat():
+        nonlocal heartbeat_count
+        ready.set()
+        await asyncio.sleep(0)
+        while not finished:
+            heartbeat_count += 1
+            await asyncio.sleep(0.001)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    await ready.wait()
+    try:
+        result = await coro_factory()
+    finally:
+        finished = True
+        await heartbeat_task
+
+    assert heartbeat_count > 0
+    return result
 
 try:
     from fastapi.testclient import TestClient
@@ -962,3 +991,49 @@ class TestTrainingReleaseFeatureGuards:
 
         assert result["id"] == "started-1"
         assert captured["dataset_file"] == dataset_file
+
+
+@pytest.mark.asyncio
+async def test_worker_queue_status_does_not_block_event_loop_on_slow_repository(monkeypatch):
+    class SlowRepository:
+        def queue_status(self):
+            time.sleep(0.05)
+            return {"queue_size": 0}
+
+    monkeypatch.setattr(training_module, "_worker_mode", lambda: True)
+    monkeypatch.setattr(training_module, "_training_job_repository", lambda: SlowRepository())
+
+    result = await _assert_training_route_heartbeat_progress(training_module.get_queue_status)
+
+    assert result == {"queue_size": 0}
+
+
+@pytest.mark.asyncio
+async def test_worker_task_status_does_not_block_event_loop_on_slow_repository(monkeypatch):
+    job = SimpleNamespace(
+        job_id="job-1",
+        status="running",
+        priority="normal",
+        attempt=1,
+        max_attempts=3,
+        cancel_requested=False,
+        error=None,
+        created_at="created",
+        started_at="started",
+        finished_at=None,
+        lease_owner="worker-1",
+    )
+
+    class SlowRepository:
+        def get_job(self, _task_id):
+            time.sleep(0.05)
+            return job
+
+    monkeypatch.setattr(training_module, "_worker_mode", lambda: True)
+    monkeypatch.setattr(training_module, "_training_job_repository", lambda: SlowRepository())
+
+    result = await _assert_training_route_heartbeat_progress(
+        lambda: training_module.get_task_status("job-1")
+    )
+
+    assert result["task_id"] == "job-1"
