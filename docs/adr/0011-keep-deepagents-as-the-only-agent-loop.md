@@ -66,8 +66,9 @@ approval, token, and completion semantics.
 
 ### Replace DeepAgents with Pi now
 
-Rejected. It would discard mature interrupt/resume, subagent, persistence, and test coverage without evidence
-that the replacement improves product outcomes.
+Deferred pending ADR-0015's feasibility and parity gates. DeepAgents remains the production loop until the
+replacement passes the recorded model-stream, durable-HITL, recovery, Windows packaging, and product-eval
+acceptance matrix. At final cutover ADR-0015 may supersede this ADR in one atomic documentation change.
 
 ### Put a second AI workflow planner above DeepAgents
 
