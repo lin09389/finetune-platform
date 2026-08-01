@@ -33,90 +33,95 @@ class HuggingFaceBackend(InferenceBackend):
 
     async def load_model(self, model_name: str, **kwargs) -> bool:
         """加载模型"""
-        try:
-            import torch
-            from transformers import AutoModelForCausalLM, AutoTokenizer
+        def _load_model_sync() -> bool:
+            try:
+                import torch
+                from transformers import AutoModelForCausalLM, AutoTokenizer
 
-            logger.info(f"Loading HuggingFace model: {model_name}")
+                logger.info(f"Loading HuggingFace model: {model_name}")
 
-            runtime_policy = kwargs.get("runtime_policy", {})
-            quant_payload = runtime_policy.get("quantization", {})
-            self.quantization = quant_payload
-            self.device = runtime_policy.get("device_map", self.device)
-            self.torch_dtype = runtime_policy.get("torch_dtype", self.torch_dtype)
-            self.load_in_8bit = runtime_policy.get("load_in_8bit", self.load_in_8bit)
-            self.load_in_4bit = runtime_policy.get("load_in_4bit", self.load_in_4bit)
-            enable_flash_attn = runtime_policy.get("enable_flash_attention", False)
+                runtime_policy = kwargs.get("runtime_policy", {})
+                quant_payload = runtime_policy.get("quantization", {})
+                self.quantization = quant_payload
+                self.device = runtime_policy.get("device_map", self.device)
+                self.torch_dtype = runtime_policy.get("torch_dtype", self.torch_dtype)
+                self.load_in_8bit = runtime_policy.get("load_in_8bit", self.load_in_8bit)
+                self.load_in_4bit = runtime_policy.get("load_in_4bit", self.load_in_4bit)
+                enable_flash_attn = runtime_policy.get("enable_flash_attention", False)
 
-            torch_dtype = self.torch_dtype
-            if torch_dtype == "auto":
-                torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-            elif isinstance(torch_dtype, str):
-                torch_dtype = getattr(torch, torch_dtype, torch.float32)
+                torch_dtype = self.torch_dtype
+                if torch_dtype == "auto":
+                    torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+                elif isinstance(torch_dtype, str):
+                    torch_dtype = getattr(torch, torch_dtype, torch.float32)
 
-            self._tokenizer = AutoTokenizer.from_pretrained(
-                model_name,
-                trust_remote_code=self.trust_remote_code
-            )
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    model_name,
+                    trust_remote_code=self.trust_remote_code,
+                )
 
-            model_kwargs = {
-                "pretrained_model_name_or_path": model_name,
-                "torch_dtype": torch_dtype,
-                "device_map": self.device,
-                "trust_remote_code": self.trust_remote_code,
-            }
+                model_kwargs = {
+                    "pretrained_model_name_or_path": model_name,
+                    "torch_dtype": torch_dtype,
+                    "device_map": self.device,
+                    "trust_remote_code": self.trust_remote_code,
+                }
 
-            # --- Flash Attention 2 / SDPA acceleration ---
-            if enable_flash_attn and torch.cuda.is_available():
-                try:
-                    import flash_attn  # noqa: F401
-                    model_kwargs["attn_implementation"] = "flash_attention_2"
-                    logger.info("Flash Attention 2 enabled for model loading")
-                except ImportError:
+                # --- Flash Attention 2 / SDPA acceleration ---
+                if enable_flash_attn and torch.cuda.is_available():
+                    try:
+                        import flash_attn  # noqa: F401
+
+                        model_kwargs["attn_implementation"] = "flash_attention_2"
+                        logger.info("Flash Attention 2 enabled for model loading")
+                    except ImportError:
+                        model_kwargs["attn_implementation"] = "sdpa"
+                        logger.info("flash-attn not installed, using SDPA attention")
+                elif torch.cuda.is_available():
+                    # SDPA (Scaled Dot-Product Attention) is always faster than eager
                     model_kwargs["attn_implementation"] = "sdpa"
-                    logger.info("flash-attn not installed, using SDPA attention")
-            elif torch.cuda.is_available():
-                # SDPA (Scaled Dot-Product Attention) is always faster than eager
-                model_kwargs["attn_implementation"] = "sdpa"
 
-            if quant_payload:
-                quant_config = QuantizationConfig.from_dict(quant_payload)
-                model_kwargs.update(QuantizationLoader.get_loader_args(model_name, quant_config))
-            elif self.load_in_8bit:
-                model_kwargs["load_in_8bit"] = True
-            elif self.load_in_4bit:
-                model_kwargs["load_in_4bit"] = True
+                if quant_payload:
+                    quant_config = QuantizationConfig.from_dict(quant_payload)
+                    model_kwargs.update(QuantizationLoader.get_loader_args(model_name, quant_config))
+                elif self.load_in_8bit:
+                    model_kwargs["load_in_8bit"] = True
+                elif self.load_in_4bit:
+                    model_kwargs["load_in_4bit"] = True
 
-            self._model = AutoModelForCausalLM.from_pretrained(**model_kwargs)
+                self._model = AutoModelForCausalLM.from_pretrained(**model_kwargs)
 
-            # --- BetterTransformer fallback for models without native FA/SDPA ---
-            if not model_kwargs.get("attn_implementation"):
-                try:
-                    self._model = self._model.to_bettertransformer()
-                    logger.info("BetterTransformer optimization applied")
-                except Exception as bt_err:
-                    logger.debug(f"BetterTransformer not applicable: {bt_err}")
+                # --- BetterTransformer fallback for models without native FA/SDPA ---
+                if not model_kwargs.get("attn_implementation"):
+                    try:
+                        self._model = self._model.to_bettertransformer()
+                        logger.info("BetterTransformer optimization applied")
+                    except Exception as bt_err:
+                        logger.debug(f"BetterTransformer not applicable: {bt_err}")
 
-            # --- Dynamic PEFT Adapter Loading ---
-            adapter_path = runtime_policy.get("lora_adapter")
-            if adapter_path:
-                try:
-                    from peft import PeftModel
-                    logger.info(f"Dynamically loading LoRA adapter from {adapter_path}")
-                    self._model = PeftModel.from_pretrained(self._model, adapter_path)
-                except Exception as peft_err:
-                    logger.error(f"Failed to load LoRA adapter {adapter_path}: {peft_err}")
-                    raise
+                # --- Dynamic PEFT Adapter Loading ---
+                adapter_path = runtime_policy.get("lora_adapter")
+                if adapter_path:
+                    try:
+                        from peft import PeftModel
 
-            self._is_loaded = True
-            logger.info(f"HuggingFace model loaded: {model_name}")
+                        logger.info(f"Dynamically loading LoRA adapter from {adapter_path}")
+                        self._model = PeftModel.from_pretrained(self._model, adapter_path)
+                    except Exception as peft_err:
+                        logger.error(f"Failed to load LoRA adapter {adapter_path}: {peft_err}")
+                        raise
 
-            return True
+                self._is_loaded = True
+                logger.info(f"HuggingFace model loaded: {model_name}")
 
-        except Exception as e:
-            logger.error(f"Failed to load HuggingFace model: {e}")
-            self._is_loaded = False
-            return False
+                return True
+
+            except Exception as e:
+                logger.error(f"Failed to load HuggingFace model: {e}")
+                self._is_loaded = False
+                return False
+
+        return await asyncio.to_thread(_load_model_sync)
 
     async def unload_model(self) -> bool:
         """卸载模型"""

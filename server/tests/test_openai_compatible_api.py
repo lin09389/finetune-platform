@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -413,6 +415,91 @@ def test_non_stream_deadline_covers_model_acquisition(runtime):
     assert response.status_code == 504
     assert response.json()["error"]["code"] == "inference_timeout"
     assert scheduler.released == []
+
+
+@pytest.mark.asyncio
+async def test_real_huggingface_acquisition_timeout_releases_late_reference(monkeypatch, tmp_path):
+    import transformers
+
+    from api.inference.backends.huggingface import HuggingFaceBackend
+    from api.inference.scheduler import ModelScheduler, ModelStatus
+    from core.gpu_coordination import INFERENCE_HOLDER, reset_gpu_coordinator
+
+    scheduler = ModelScheduler(max_loaded_models=1)
+    backend = HuggingFaceBackend()
+    coordinator = reset_gpu_coordinator(tmp_path / "gpu_lease_late_hf.json")
+    loader_started = threading.Event()
+    loader_finished = threading.Event()
+
+    class FakeModel:
+        pass
+
+    def slow_tokenizer(*_args, **_kwargs):
+        loader_started.set()
+        time.sleep(0.12)
+        return object()
+
+    def slow_model(*_args, **_kwargs):
+        time.sleep(0.12)
+        loader_finished.set()
+        return FakeModel()
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", slow_tokenizer)
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", slow_model)
+    monkeypatch.setattr(scheduler, "is_backend_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(scheduler, "get_backend", AsyncMock(return_value=backend))
+    monkeypatch.setattr("api.inference.openai_routes.get_scheduler", lambda: scheduler)
+    monkeypatch.setattr(
+        "api.inference.openai_routes._list_runtime_models",
+        AsyncMock(
+            return_value=[
+                {
+                    "name": "review-model",
+                    "backend": "huggingface",
+                    "path": "/models/review-model",
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr("api.inference.openai_routes._active_runtime_selection", lambda: {})
+    monkeypatch.setattr("api.deployment.resolve_deployed_model", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        "api.inference.openai_routes.get_settings",
+        lambda: SimpleNamespace(inference_service_read_timeout_seconds=0.02),
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as async_client:
+        request_task = asyncio.create_task(
+            async_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "review-model",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                },
+            )
+        )
+        await asyncio.wait_for(asyncio.to_thread(loader_started.wait, 1), timeout=1)
+        response = await request_task
+
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "inference_timeout"
+    assert not loader_finished.is_set()
+    assert coordinator.get_state().holder == INFERENCE_HOLDER
+
+    for _ in range(100):
+        info = scheduler.get_model_info("review-model")
+        if info and info.status == ModelStatus.LOADED and info.ref_count == 0:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        pytest.fail("late HuggingFace acquisition did not settle to a cached zero-ref model")
+
+    assert loader_finished.is_set()
+    assert scheduler.get_loaded_models() == ["review-model"]
+    assert coordinator.get_state().holder == INFERENCE_HOLDER
+
+    assert await scheduler.unload_model("review-model", force=True) is True
+    assert coordinator.get_state().holder is None
 
 
 def test_active_runtime_selection_resolves_duplicate_raw_model(runtime):

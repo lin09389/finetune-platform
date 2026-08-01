@@ -264,6 +264,54 @@ async def _resolve_runtime_target(
     return model_name, backend_name, model_path, lora_adapter
 
 
+async def _acquire_model_cancellation_safe(
+    scheduler: ModelScheduler,
+    model_name: str,
+    model_path: str,
+    backend_name: str,
+    **kwargs: Any,
+):
+    """Keep a cancelled model acquisition alive until its resources settle.
+
+    The backend may be finishing synchronous work in a worker thread after the
+    HTTP request deadline. Cancelling the request must not cancel the
+    scheduler task before it can record the loaded model and reference count.
+    A late successful acquisition is immediately balanced with one release.
+    """
+
+    acquire_task = asyncio.create_task(
+        scheduler.acquire_model(
+            model_name,
+            model_path,
+            backend_name,
+            **kwargs,
+        )
+    )
+
+    def release_late_acquisition(task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        try:
+            acquired_model = task.result()
+        except Exception:
+            return
+        if acquired_model is None:
+            return
+
+        asyncio.create_task(
+            _release_model(
+                scheduler,
+                getattr(acquired_model, "name", model_name),
+            )
+        )
+
+    try:
+        return await asyncio.shield(acquire_task)
+    except asyncio.CancelledError:
+        acquire_task.add_done_callback(release_late_acquisition)
+        raise
+
+
 async def _prepare_runtime(
     requested_model: str,
     explicit_backend: str | None,
@@ -312,7 +360,8 @@ async def _prepare_runtime(
 
     resolved_path = model_path or scheduler.resolve_model_path(model_name, backend_name)
     try:
-        leased_model = await scheduler.acquire_model(
+        leased_model = await _acquire_model_cancellation_safe(
+            scheduler,
             model_name,
             resolved_path,
             backend_name,

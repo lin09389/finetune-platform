@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -91,6 +94,52 @@ def test_backend_batch_capability_is_explicit():
     assert HuggingFaceBackend.supports_native_batch is True
     assert OllamaResilientBackend.supports_native_batch is False
     assert LlamaCppBackend.supports_native_batch is False
+
+
+@pytest.mark.asyncio
+async def test_huggingface_sync_loader_does_not_block_event_loop(monkeypatch):
+    import transformers
+
+    from api.inference.backends.huggingface import HuggingFaceBackend
+
+    started = threading.Event()
+    finished = threading.Event()
+
+    class FakeModel:
+        pass
+
+    def slow_tokenizer(*_args, **_kwargs):
+        started.set()
+        time.sleep(0.08)
+        return object()
+
+    def slow_model(*_args, **_kwargs):
+        time.sleep(0.08)
+        finished.set()
+        return FakeModel()
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", slow_tokenizer)
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", slow_model)
+
+    heartbeat_ticks = 0
+
+    async def heartbeat():
+        nonlocal heartbeat_ticks
+        while not finished.is_set():
+            heartbeat_ticks += 1
+            await asyncio.sleep(0.005)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0)
+    load_task = asyncio.create_task(HuggingFaceBackend().load_model("review-model"))
+    await asyncio.wait_for(asyncio.to_thread(started.wait, 1), timeout=1)
+    ticks_before_loader_window = heartbeat_ticks
+    await asyncio.sleep(0.03)
+
+    assert heartbeat_ticks > ticks_before_loader_window
+    assert not finished.is_set()
+    assert await load_task is True
+    await heartbeat_task
 
 
 @pytest.mark.asyncio
