@@ -234,7 +234,7 @@ export default function Inference() {
                     message="Ollama 未运行"
                     description="请确保 Ollama 已启动，然后刷新页面"
                     showIcon
-                    style={{ marginBottom: 'var(--space-4)', borderRadius: 'var(--radius-sm)' }}
+                    style={{ marginBottom: 'var(--space-4)' }}
                     action={
                       <Button size="small" onClick={() => void refreshInference()}>
                         刷新
@@ -247,7 +247,7 @@ export default function Inference() {
                   <Alert
                     type="info"
                     showIcon
-                    style={{ marginBottom: 'var(--space-4)', borderRadius: 'var(--radius-sm)' }}
+                    style={{ marginBottom: 'var(--space-4)' }}
                     message={`当前设备推荐优先使用 ${recommendedBackend}`}
                     description={`硬件档位：${recommendedProfile || 'unknown'}，推荐量化：${recommendedQuantization || 'auto'}。如果你更关注低显存稳定性，可优先尝试推荐组合。`}
                   />
@@ -301,7 +301,7 @@ export default function Inference() {
                       }}
                       rows={4}
                       disabled={loading || !selectedModel}
-                      style={{ marginBottom: 'var(--space-4)', borderRadius: 'var(--radius-sm)' }}
+                      style={{ marginBottom: 'var(--space-4)' }}
                       className="glass-input"
                     />
 
@@ -312,7 +312,6 @@ export default function Inference() {
                         onClick={handleSend}
                         loading={loading}
                         disabled={!selectedModel || !prompt.trim()}
-                        style={{ borderRadius: 'var(--radius-sm)' }}
                       >
                         发送
                       </Button>
@@ -320,11 +319,10 @@ export default function Inference() {
                         icon={<ClearOutlined />}
                         onClick={handleClear}
                         disabled={loading}
-                        style={{ borderRadius: 'var(--radius-sm)' }}
                       >
                         清空
                       </Button>
-                      <Tag color="blue" style={{ borderRadius: 'var(--radius-sm)' }}>
+                      <Tag color="blue">
                         Shift+Enter 换行
                       </Tag>
                       {getBackendBadge()}
@@ -342,7 +340,7 @@ export default function Inference() {
                   <div className={styles.paramBlock}>
                     <div className={styles.paramRow}>
                       <span>最大Token数</span>
-                      <Tag color="blue" style={{ borderRadius: 'var(--radius-sm)' }}>
+                      <Tag color="blue">
                         {maxTokens}
                       </Tag>
                     </div>
@@ -359,7 +357,7 @@ export default function Inference() {
                   <div className={styles.paramBlock}>
                     <div className={styles.paramRow}>
                       <span>Temperature (创造性)</span>
-                      <Tag color="blue" style={{ borderRadius: 'var(--radius-sm)' }}>
+                      <Tag color="blue">
                         {temperature}
                       </Tag>
                     </div>

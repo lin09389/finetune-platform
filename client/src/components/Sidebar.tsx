@@ -1,5 +1,6 @@
 import { MenuFoldOutlined, MenuUnfoldOutlined } from '@ant-design/icons';
 import { Layout, Tooltip } from 'antd';
+// eslint-disable-next-line no-restricted-imports -- layoutId 共享布局与函数型 custom 变体无封装出口；已用 useMotionConfig 手工降级
 import { motion, type Variants } from 'framer-motion';
 import { useMemo } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';

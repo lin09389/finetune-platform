@@ -9,38 +9,17 @@ import {
   ExclamationCircleOutlined,
 } from '@ant-design/icons';
 import { Button, Tag } from 'antd';
-import { motion } from 'framer-motion';
 import { useCallback, useEffect, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { GlassHoverCard, NeonProgressRing } from '../components/motion';
-import { CountUp } from '../components/shared/MotionWrapper';
+import { CountUp, FadeInSection, MotionItem, MotionList } from '../components/shared/MotionWrapper';
 import AnimatedLayout from '../components/shared/AnimatedLayout';
 import LoadingState from '../components/shared/LoadingState';
 import PageHeader from '../components/shared/PageHeader';
 import StatusState from '../components/shared/StatusState';
 import { getDeviceInfo } from '../services/api';
 import { useAppStore } from '../store/appStore';
-import { duration, easings } from '../theme/motion-tokens';
 import styles from './DeviceInfo.module.css';
-
-// 动画配置（duration/ease 引用 motion-tokens，页内仅保留结构差异）
-const containerVariants = {
-  hidden: { opacity: 0 },
-  show: {
-    opacity: 1,
-    transition: { staggerChildren: 0.1 },
-  },
-};
-
-const itemVariants = {
-  hidden: { opacity: 0, y: 15, filter: 'blur(4px)' },
-  show: {
-    opacity: 1,
-    y: 0,
-    filter: 'blur(0px)',
-    transition: { duration: duration.slow, ease: easings.smoothOut },
-  },
-};
 
 export default function DeviceInfo() {
   const { backendStatus, deviceInfo, setDeviceInfo } = useAppStore(useShallow(state => ({
@@ -153,7 +132,6 @@ export default function DeviceInfo() {
               onClick={fetchInfo}
               loading={loading}
               type="primary"
-              style={{ borderRadius: 8 }}
             >
               刷新状态
             </Button>
@@ -162,7 +140,7 @@ export default function DeviceInfo() {
         />
 
         {error && (
-          <motion.div initial="hidden" animate="show" variants={itemVariants} style={{ marginTop: 'var(--space-6)' }}>
+          <FadeInSection style={{ marginTop: 'var(--space-6)' }}>
             <StatusState
               tone={backendStatus === 'connected' ? 'error' : 'offline'}
               title={backendStatus === 'connected' ? '设备状态暂时无法读取' : '后端服务未连接'}
@@ -173,22 +151,22 @@ export default function DeviceInfo() {
               }
               action={{ text: '重试读取', onClick: () => void fetchInfo() }}
             />
-          </motion.div>
+          </FadeInSection>
         )}
 
         {deviceInfo && (
-          <motion.div variants={containerVariants} initial="hidden" animate="show">
+          <MotionList>
             <div className={styles.deviceGrid}>
               
               {/* Card 1: 计算平台 */}
               <div className={styles['span-4']}>
-                <motion.div variants={itemVariants} style={{ height: '100%' }}>
+                <MotionItem style={{ height: '100%' }}>
                   <GlassHoverCard className={styles.statCard} tilt3D={true}>
                     <div className={styles.cardHeader}>
                       <div className={styles.cardTitle}>计算平台</div>
                       <Tag
                         color={deviceInfo.platform === 'cuda' ? 'success' : 'processing'}
-                        style={{ margin: 0, borderRadius: 'var(--radius-sm)' }}
+                        style={{ margin: 0 }}
                       >
                         {deviceInfo.platform.toUpperCase()}
                       </Tag>
@@ -231,12 +209,12 @@ export default function DeviceInfo() {
                       )}
                     </div>
                   </GlassHoverCard>
-                </motion.div>
+                </MotionItem>
               </div>
 
               {/* Card 2: GPU 显存 */}
               <div className={styles['span-4']}>
-                <motion.div variants={itemVariants} style={{ height: '100%' }}>
+                <MotionItem style={{ height: '100%' }}>
                   <GlassHoverCard className={styles.statCard} tilt3D={true}>
                     <div className={styles.cardHeader}>
                       <div className={styles.cardTitle}>GPU 显存 (VRAM)</div>
@@ -287,12 +265,12 @@ export default function DeviceInfo() {
                       </div>
                     </div>
                   </GlassHoverCard>
-                </motion.div>
+                </MotionItem>
               </div>
 
               {/* Card 3: 系统内存 */}
               <div className={styles['span-4']}>
-                <motion.div variants={itemVariants} style={{ height: '100%' }}>
+                <MotionItem style={{ height: '100%' }}>
                   <GlassHoverCard className={styles.statCard} tilt3D={true}>
                     <div className={styles.cardHeader}>
                       <div className={styles.cardTitle}>系统内存 (RAM)</div>
@@ -341,12 +319,12 @@ export default function DeviceInfo() {
                       </div>
                     </div>
                   </GlassHoverCard>
-                </motion.div>
+                </MotionItem>
               </div>
 
               {/* 显存建议卡片 */}
               <div className={styles['span-12']}>
-                <motion.div variants={itemVariants}>
+                <MotionItem>
                   <GlassHoverCard className={styles.statCard} tilt3D={false}>
                     <div className={styles.cardHeader} style={{ borderBottom: 'none', paddingBottom: 0 }}>
                       <div className={styles.cardTitle}>微调配置建议</div>
@@ -406,11 +384,11 @@ export default function DeviceInfo() {
                       );
                     })()}
                   </GlassHoverCard>
-                </motion.div>
+                </MotionItem>
               </div>
 
             </div>
-          </motion.div>
+          </MotionList>
         )}
       </div>
     </AnimatedLayout>

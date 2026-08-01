@@ -387,7 +387,7 @@ export default function KnowledgeBase() {
                     <div className={styles.docItemName}>
                       <FileTextOutlined style={{ color: 'var(--accent-primary)' }} />
                       <span>{doc.source}</span>
-                      <Tag color="blue" style={{ borderRadius: 4 }}>
+                      <Tag color="blue">
                         {doc.chunk_count} 块
                       </Tag>
                     </div>

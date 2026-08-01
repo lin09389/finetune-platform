@@ -10,13 +10,11 @@ import {
 } from '@ant-design/icons';
 import { Button, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { motion } from 'framer-motion';
 import { memo, useMemo } from 'react';
-import { useMotionConfig } from '../../components/motion';
 import EmptyState from '../../components/shared/EmptyState';
 import GlassCard from '../../components/shared/GlassCard';
 import SectionTitle from '../../components/shared/SectionTitle';
-import { staggerItem } from '../../theme/motion-tokens';
+import { MotionItem } from '../../components/shared/MotionWrapper';
 import type { Checkpoint, DatasetInfo, ModelInfo, TrainingRecord } from '../../types';
 import styles from '../Dashboard.module.css';
 
@@ -36,7 +34,6 @@ const getStatusBadge = (status: string) => {
         <Tag
           icon={<CheckCircleOutlined />}
           style={{
-            borderRadius: 'var(--radius-sm)',
             fontWeight: 600,
             background: 'var(--success-light)',
             borderColor: 'var(--success-border)',
@@ -52,7 +49,6 @@ const getStatusBadge = (status: string) => {
         <Tag
           icon={<CloseCircleOutlined />}
           style={{
-            borderRadius: 'var(--radius-sm)',
             fontWeight: 600,
             background: 'var(--error-light)',
             borderColor: 'var(--error-border)',
@@ -68,7 +64,6 @@ const getStatusBadge = (status: string) => {
         <Tag
           icon={<ExclamationCircleOutlined />}
           style={{
-            borderRadius: 'var(--radius-sm)',
             fontWeight: 600,
             background: 'var(--warning-light)',
             borderColor: 'var(--warning-border)',
@@ -84,7 +79,6 @@ const getStatusBadge = (status: string) => {
         <Tag
           icon={<ClockCircleOutlined spin />}
           style={{
-            borderRadius: 'var(--radius-sm)',
             fontWeight: 600,
             background: 'var(--info-light)',
             borderColor: 'var(--info-border)',
@@ -107,7 +101,6 @@ function TrainingHistoryTable({
   onGoHistory,
   onGoTraining,
 }: TrainingHistoryTableProps) {
-  const { getSafeVariants } = useMotionConfig();
 
   const trainingColumns = useMemo<ColumnsType<TrainingRecord>>(() => [
     {
@@ -148,7 +141,6 @@ function TrainingHistoryTable({
         return (
           <Tag
             style={{
-              borderRadius: 'var(--radius-sm)',
               fontWeight: 600,
               background: method === 'qlora' ? 'var(--success-light)' : 'var(--info-light)',
               borderColor: method === 'qlora' ? 'var(--success)' : 'var(--info)',
@@ -189,7 +181,6 @@ function TrainingHistoryTable({
           <div>
             <Tag
               style={{
-                borderRadius: 'var(--radius-sm)',
                 fontWeight: 600,
                 background: 'var(--accent-primary-light)',
                 borderColor: 'var(--accent-primary)',
@@ -210,7 +201,7 @@ function TrainingHistoryTable({
   ], [models, datasets, latestCheckpoints]);
 
   return (
-    <motion.div variants={getSafeVariants(staggerItem)}>
+    <MotionItem>
       <GlassCard className={styles.historyCard} intensity="medium" noHover>
         <div className={styles.historyHeader}>
           <SectionTitle variant="eyebrow" as="span" style={{ marginBottom: 0 }}>
@@ -251,7 +242,7 @@ function TrainingHistoryTable({
           )}
         </div>
       </GlassCard>
-    </motion.div>
+    </MotionItem>
   );
 }
 

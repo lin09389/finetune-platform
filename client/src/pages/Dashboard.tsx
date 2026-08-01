@@ -6,12 +6,11 @@ import {
   RocketOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
-import { motion } from 'framer-motion';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
-import { useMotionConfig } from '../components/motion';
 import AnimatedLayout from '../components/shared/AnimatedLayout';
+import { MotionList } from '../components/shared/MotionWrapper';
 import GlassCard from '../components/shared/GlassCard';
 import LoadingState from '../components/shared/LoadingState';
 import PageHeader from '../components/shared/PageHeader';
@@ -20,7 +19,6 @@ import ThemeToggle from '../components/ThemeToggle';
 import { getDatasetList, getDeviceInfo, getModelList, listDeploymentPackages } from '../services/api';
 import { getTrainingCheckpoints, getTrainingHistory } from '../services/trainingApi';
 import { useAppStore } from '../store/appStore';
-import { staggerContainer } from '../theme/motion-tokens';
 import type { Checkpoint, TrainingRecord } from '../types';
 import { useRuntimeContext } from '../runtime/RuntimeContext';
 import styles from './Dashboard.module.css';
@@ -57,7 +55,6 @@ export default function Dashboard() {
     setTrainingRecords: state.setTrainingRecords
   })));
   const { inference, summary } = useRuntimeContext();
-  const { getSafeVariants } = useMotionConfig();
   const [deploymentPackageCount, setDeploymentPackageCount] = useState(0);
   const [latestCheckpoints, setLatestCheckpoints] = useState<Record<string, Checkpoint>>({});
   // 链路数据加载态与失败源清单：失败时给出卡片级降级提示而非静默展示空数据
@@ -346,7 +343,7 @@ export default function Dashboard() {
             />
           </GlassCard>
         ) : (
-          <motion.div variants={getSafeVariants(staggerContainer)} initial="initial" animate="animate">
+          <MotionList>
             {/* 数据加载失败降级提示：明确"加载失败"而非"空数据" */}
             {chainLoadFailures.length > 0 && (
               <div style={{ marginBottom: 'var(--space-4)' }}>
@@ -409,7 +406,7 @@ export default function Dashboard() {
                 onGoTraining={goTraining}
               />
             </LoadingState>
-          </motion.div>
+          </MotionList>
         )}
       </div>
     </AnimatedLayout>

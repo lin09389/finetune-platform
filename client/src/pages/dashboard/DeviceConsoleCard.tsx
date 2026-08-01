@@ -1,10 +1,9 @@
 import { DesktopOutlined } from '@ant-design/icons';
-import { motion } from 'framer-motion';
 import { memo } from 'react';
-import { GlassHoverCard, useMotionConfig } from '../../components/motion';
+import { GlassHoverCard } from '../../components/motion';
 import { CountUp } from '../../components/shared/MotionWrapper';
 import SectionTitle from '../../components/shared/SectionTitle';
-import { staggerItem } from '../../theme/motion-tokens';
+import { MotionItem } from '../../components/shared/MotionWrapper';
 import styles from '../Dashboard.module.css';
 
 interface DeviceConsoleCardProps {
@@ -18,9 +17,8 @@ interface DeviceConsoleCardProps {
 
 /** Bento Card 1: 硬件设备控制台（VRAM / 内存占用条） */
 function DeviceConsoleCard({ vramUsed, vramTotal, vramPercent, memUsed, memTotal, memPercent }: DeviceConsoleCardProps) {
-  const { getSafeVariants } = useMotionConfig();
   return (
-    <motion.div variants={getSafeVariants(staggerItem)} style={{ height: '100%' }}>
+    <MotionItem style={{ height: '100%' }}>
       <GlassHoverCard className={styles.statCard}>
         <div className={styles.deviceConsole}>
           <div className={styles.deviceTitleArea}>
@@ -94,7 +92,7 @@ function DeviceConsoleCard({ vramUsed, vramTotal, vramPercent, memUsed, memTotal
           </div>
         </div>
       </GlassHoverCard>
-    </motion.div>
+    </MotionItem>
   );
 }
 

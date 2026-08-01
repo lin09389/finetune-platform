@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Form, InputNumber, Select, Switch, Slider } from 'antd';
 import type { FormInstance } from 'antd';
+// eslint-disable-next-line no-restricted-imports -- SVG path/circle 绘制动画无 MotionWrapper 出口；纯装饰性入场曲线
 import { motion } from 'framer-motion';
 import {
   ThunderboltOutlined,
@@ -89,7 +90,7 @@ const LrDecayVisualizer = () => (
       />
       <motion.circle
         cx="120" cy="30" r="2"
-        fill="#FF6B6B"
+        fill="var(--error)"
         initial={{ scale: 0, opacity: 0 }}
         animate={{ scale: 1, opacity: 0.8 }}
         transition={{ delay: 1.2 }}

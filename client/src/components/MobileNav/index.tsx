@@ -1,5 +1,6 @@
 import { CloseOutlined, MenuOutlined, SettingOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { Avatar, Button, Drawer } from 'antd';
+// eslint-disable-next-line no-restricted-imports -- whileTap 触摸微反馈无封装出口；已用 shouldReduceMotion 降级
 import { motion } from 'framer-motion';
 import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';

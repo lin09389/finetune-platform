@@ -7,7 +7,8 @@ import {
   ExclamationCircleOutlined,
   InfoCircleOutlined,
 } from '@ant-design/icons';
-import { Avatar, Badge, Button, Drawer, Empty, List, Space, Tag, Tooltip } from 'antd';
+import { Avatar, Badge, Button, Drawer, List, Space, Tag, Tooltip } from 'antd';
+import EmptyState from './shared/EmptyState';
 import { useCallback, useState } from 'react';
 import { formatRelativeTime } from '../utils/formatters';
 
@@ -184,17 +185,12 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({
         }}
       >
         {notifications.length === 0 ? (
-          <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={
-              <div>
-                <p style={{ color: 'var(--text-secondary)', marginBottom: 8 }}>暂无通知</p>
-                <p style={{ fontSize: '12px', color: 'var(--text-tertiary)' }}>
-                  当有新的系统消息时，会显示在这里
-                </p>
-              </div>
-            }
-            style={{ marginTop: 60 }}
+          <EmptyState
+            compact
+            type="data"
+            title="暂无通知"
+            description="当有新的系统消息时，会显示在这里"
+            style={{ marginTop: 40 }}
           />
         ) : (
           <List

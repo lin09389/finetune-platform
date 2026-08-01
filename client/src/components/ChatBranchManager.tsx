@@ -10,6 +10,7 @@ import {
 import { Button, Card, Dropdown, Input, Modal, Space, Tag, Tree, Typography, message } from 'antd';
 import type { DataNode } from 'antd/es/tree';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import EmptyState from './shared/EmptyState';
 import {
   createConversationBranch,
   deleteConversationBranch,
@@ -224,7 +225,7 @@ const ChatBranchManager: React.FC<ChatBranchManagerProps> = ({
 
         <Card title="分支列表" size="small" loading={loading}>
           {branches.length === 0 ? (
-            <Text type="secondary">暂无分支</Text>
+            <EmptyState compact title="暂无分支" description="选择一条消息作为分叉点即可创建分支。" />
           ) : (
             <Space direction="vertical" style={{ width: '100%' }}>
               {branches.map((branch) => (

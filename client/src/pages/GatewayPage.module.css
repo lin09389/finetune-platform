@@ -6,8 +6,8 @@
 }
 
 .warningBanner {
-  background: rgba(250, 173, 20, 0.08);
-  border: 1px solid rgba(250, 173, 20, 0.25);
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 25%, transparent);
   border-radius: var(--radius-md);
   padding: var(--space-3) var(--space-4);
   display: flex;

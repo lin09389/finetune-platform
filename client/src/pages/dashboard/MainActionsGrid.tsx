@@ -1,10 +1,9 @@
 import { PlayCircleOutlined } from '@ant-design/icons';
-import { motion } from 'framer-motion';
 import { memo } from 'react';
 import type { KeyboardEvent } from 'react';
-import { GlassHoverCard, useMotionConfig } from '../../components/motion';
+import { GlassHoverCard } from '../../components/motion';
 import SectionTitle from '../../components/shared/SectionTitle';
-import { staggerItem } from '../../theme/motion-tokens';
+import { MotionItem } from '../../components/shared/MotionWrapper';
 import styles from '../Dashboard.module.css';
 import type { MainAction } from './types';
 
@@ -18,7 +17,6 @@ const withAlpha = (color: string, percent: number) =>
 
 /** 主要操作入口卡片网格（可点击卡片带键盘支持） */
 function MainActionsGrid({ actions }: MainActionsGridProps) {
-  const { getSafeVariants } = useMotionConfig();
 
   const onActivateKey = (event: KeyboardEvent, action: () => void) => {
     if (event.key === 'Enter' || event.key === ' ') {
@@ -36,7 +34,7 @@ function MainActionsGrid({ actions }: MainActionsGridProps) {
       <div className={styles.bentoGrid}>
         {actions.map((action) => (
           <div key={action.title} className={styles['span-3']}>
-            <motion.div variants={getSafeVariants(staggerItem)} style={{ height: '100%' }}>
+            <MotionItem style={{ height: '100%' }}>
               <GlassHoverCard
                 className={styles.quickActionCard}
                 role="button"
@@ -64,7 +62,7 @@ function MainActionsGrid({ actions }: MainActionsGridProps) {
                   <div className={styles.quickActionDesc}>{action.description}</div>
                 </div>
               </GlassHoverCard>
-            </motion.div>
+            </MotionItem>
           </div>
         ))}
       </div>

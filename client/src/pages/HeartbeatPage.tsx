@@ -1,7 +1,6 @@
 import {
   CheckCircleOutlined,
   ClockCircleOutlined,
-  CloseOutlined,
   DashboardOutlined,
   DeleteOutlined,
   DesktopOutlined,
@@ -15,8 +14,9 @@ import {
   SyncOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
-import { Form, Switch, message } from 'antd';
+import { Form, Modal, Switch, message } from 'antd';
 import { useCallback, useState } from 'react';
+import EmptyState from '../components/shared/EmptyState';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
 import PageHeader from '../components/shared/PageHeader';
 import StatCard from '../components/shared/StatCard';
@@ -242,12 +242,12 @@ export default function HeartbeatPage() {
             marginTop: 12,
             background:
               status?.runtime_status === 'ready'
-                ? 'rgba(74,222,128,0.12)'
-                : 'rgba(250,173,20,0.14)',
+                ? 'color-mix(in srgb, var(--success) 12%, transparent)'
+                : 'color-mix(in srgb, var(--warning) 14%, transparent)',
             borderColor:
               status?.runtime_status === 'ready'
-                ? 'rgba(74,222,128,0.28)'
-                : 'rgba(250,173,20,0.28)',
+                ? 'color-mix(in srgb, var(--success) 28%, transparent)'
+                : 'color-mix(in srgb, var(--warning) 28%, transparent)',
           }}
         >
           <WarningOutlined />
@@ -356,7 +356,7 @@ export default function HeartbeatPage() {
                   {tasks.length === 0 ? (
                     <tr>
                       <td colSpan={6} className={styles.emptyCell}>
-                        暂无任务
+                        <EmptyState compact title="暂无任务" description="创建心跳任务后会显示在这里。" />
                       </td>
                     </tr>
                   ) : (
@@ -426,7 +426,7 @@ export default function HeartbeatPage() {
             </div>
             <div className={styles.timeline}>
               {results.length === 0 ? (
-                <div className={styles.timelineEmpty}>暂无执行记录</div>
+                <EmptyState compact title="暂无执行记录" description="任务执行后，历史会显示在这里。" />
               ) : (
                 results.slice(0, 10).map((result, idx) => {
                   const dotCls =
@@ -477,83 +477,64 @@ export default function HeartbeatPage() {
         </div>
 
         {/* Create task modal */}
-        {createModalVisible && (
-          <div className={styles.modalOverlay} onClick={() => setCreateModalVisible(false)}>
-            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
-              <div className={styles.modalHeader}>
-                <span className={styles.modalTitle}>创建任务</span>
-                <button className={styles.closeBtn} onClick={() => setCreateModalVisible(false)}>
-                  <CloseOutlined />
-                </button>
+        <Modal
+          title="创建任务"
+          open={createModalVisible}
+          onCancel={() => setCreateModalVisible(false)}
+          onOk={() => createForm.submit()}
+          okText="创建"
+          cancelText="取消"
+        >
+          <Form form={createForm} layout="vertical" onFinish={handleCreateTask}>
+            <div className={styles.modalFields}>
+              <div className={styles.formField}>
+                <label className={styles.formLabel}>任务名称 *</label>
+                <Form.Item
+                  name="name"
+                  noStyle
+                  rules={[{ required: true, message: '请输入任务名称' }]}
+                >
+                  <input className={styles.formInput} placeholder="例如: 定期检查 GPU 状态" />
+                </Form.Item>
               </div>
-              <Form form={createForm} layout="vertical" onFinish={handleCreateTask}>
-                <div className={styles.modalBody}>
-                  <div className={styles.formField}>
-                    <label className={styles.formLabel}>任务名称 *</label>
-                    <Form.Item
-                      name="name"
-                      noStyle
-                      rules={[{ required: true, message: '请输入任务名称' }]}
-                    >
-                      <input className={styles.formInput} placeholder="例如: 定期检查 GPU 状态" />
-                    </Form.Item>
-                  </div>
-                  <div className={styles.formField}>
-                    <label className={styles.formLabel}>描述</label>
-                    <Form.Item name="description" noStyle>
-                      <input className={styles.formInput} placeholder="任务描述（可选）" />
-                    </Form.Item>
-                  </div>
-                  <div className={styles.formField}>
-                    <label className={styles.formLabel}>任务类型 *</label>
-                    <Form.Item
-                      name="task_type"
-                      noStyle
-                      rules={[{ required: true, message: '请选择任务类型' }]}
-                    >
-                      <select className={styles.formSelect}>
-                        <option value="">请选择</option>
-                        <option value="check">检查任务</option>
-                        <option value="report">汇报任务</option>
-                        <option value="reminder">提醒任务</option>
-                        <option value="custom">自定义任务</option>
-                      </select>
-                    </Form.Item>
-                  </div>
-                  <div className={styles.formField}>
-                    <label className={styles.formLabel}>调度周期 *</label>
-                    <Form.Item
-                      name="schedule"
-                      noStyle
-                      rules={[{ required: true, message: '请输入调度周期' }]}
-                    >
-                      <input className={styles.formInput} placeholder="例如: 60 或 '0 * * * *'" />
-                    </Form.Item>
-                    <span className={styles.formHint}>
-                      支持秒数（如 60）或 Cron 表达式（如 '0 * * * *'）
-                    </span>
-                  </div>
-                </div>
-                <div className={styles.modalFooter}>
-                  <button
-                    type="button"
-                    className={`${styles.btn} ${styles.btnDefault}`}
-                    onClick={() => setCreateModalVisible(false)}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    className={`${styles.btn} ${styles.btnPrimary}`}
-                    onClick={() => createForm.submit()}
-                  >
-                    创建
-                  </button>
-                </div>
-              </Form>
+              <div className={styles.formField}>
+                <label className={styles.formLabel}>描述</label>
+                <Form.Item name="description" noStyle>
+                  <input className={styles.formInput} placeholder="任务描述（可选）" />
+                </Form.Item>
+              </div>
+              <div className={styles.formField}>
+                <label className={styles.formLabel}>任务类型 *</label>
+                <Form.Item
+                  name="task_type"
+                  noStyle
+                  rules={[{ required: true, message: '请选择任务类型' }]}
+                >
+                  <select className={styles.formSelect}>
+                    <option value="">请选择</option>
+                    <option value="check">检查任务</option>
+                    <option value="report">汇报任务</option>
+                    <option value="reminder">提醒任务</option>
+                    <option value="custom">自定义任务</option>
+                  </select>
+                </Form.Item>
+              </div>
+              <div className={styles.formField}>
+                <label className={styles.formLabel}>调度周期 *</label>
+                <Form.Item
+                  name="schedule"
+                  noStyle
+                  rules={[{ required: true, message: '请输入调度周期' }]}
+                >
+                  <input className={styles.formInput} placeholder="例如: 60 或 '0 * * * *'" />
+                </Form.Item>
+                <span className={styles.formHint}>
+                  支持秒数（如 60）或 Cron 表达式（如 '0 * * * *'）
+                </span>
+              </div>
             </div>
-          </div>
-        )}
+          </Form>
+        </Modal>
       </MotionItem>
     </MotionList>
   );

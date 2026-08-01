@@ -3,7 +3,6 @@ import {
   UserOutlined,
 } from '@ant-design/icons';
 import { Avatar, Button, Layout, Space, Tooltip } from 'antd';
-import { motion } from 'framer-motion';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { getDeviceInfo } from '../services/api';
@@ -12,7 +11,7 @@ import { useShallow } from 'zustand/react/shallow';
 import styles from './HeaderBar.module.css';
 import { NotificationPanel, useNotifications } from './NotificationPanel';
 import ThemeToggle from './ThemeToggle';
-import { transitions } from '../theme/motion-tokens';
+import { FadeInSection } from './shared/MotionWrapper';
 import { getRouteCapabilityTier, getRouteTitle } from '../navigation/routeMetadata';
 
 const { Header } = Layout;
@@ -71,11 +70,7 @@ export default function HeaderBar() {
   }, [addNotification, backendStatus]);
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: -4 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={transitions.smooth}
-    >
+    <FadeInSection>
       <Header className={styles.header} role="banner" aria-label="页头">
         <div className={styles.leftSection}>
           {currentTitle && (
@@ -118,6 +113,6 @@ export default function HeaderBar() {
           </div>
         </Space>
       </Header>
-    </motion.div>
+    </FadeInSection>
   );
 }

@@ -1,9 +1,8 @@
 import { ApiOutlined, CloudOutlined, DatabaseOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import { motion } from 'framer-motion';
 import { memo } from 'react';
-import { GlassHoverCard, useMotionConfig } from '../../components/motion';
+import { GlassHoverCard } from '../../components/motion';
 import SectionTitle from '../../components/shared/SectionTitle';
-import { staggerItem } from '../../theme/motion-tokens';
+import { MotionItem } from '../../components/shared/MotionWrapper';
 import styles from '../Dashboard.module.css';
 
 interface ServiceMatrixCardProps {
@@ -15,9 +14,8 @@ interface ServiceMatrixCardProps {
 
 /** Bento Card 2: 运行服务矩阵（API / Ollama / 存储 LED 状态） */
 function ServiceMatrixCard({ backendConnected, ollamaAvailable, storageReady, storageStatusLabel }: ServiceMatrixCardProps) {
-  const { getSafeVariants } = useMotionConfig();
   return (
-    <motion.div variants={getSafeVariants(staggerItem)} style={{ height: '100%' }}>
+    <MotionItem style={{ height: '100%' }}>
       <GlassHoverCard className={styles.statCard}>
         <div className={styles.servicesMatrix}>
           <SectionTitle variant="eyebrow" as="span" style={{ marginBottom: 'var(--space-2)' }}>
@@ -66,7 +64,7 @@ function ServiceMatrixCard({ backendConnected, ollamaAvailable, storageReady, st
           </div>
         </div>
       </GlassHoverCard>
-    </motion.div>
+    </MotionItem>
   );
 }
 

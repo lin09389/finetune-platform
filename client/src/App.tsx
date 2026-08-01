@@ -411,8 +411,11 @@ function AppContent() {
           activeBarBorderWidth: 0,
         },
         Tag: {
-          borderRadius: 6,
+          borderRadius: 8, // 与 --radius-sm 及 styles/components/tag.css 对齐
           fontSize: 12,
+        },
+        Alert: {
+          borderRadiusLG: 8, // 提示条收敛为 --radius-sm，避免各页内联覆盖
         },
         Table: {
           borderRadius: 16,

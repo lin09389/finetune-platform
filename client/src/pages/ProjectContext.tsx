@@ -8,6 +8,7 @@ import {
 } from '@ant-design/icons';
 import { Button, Input, message, Popconfirm, Progress, Tag } from 'antd';
 import { useCallback, useEffect, useState } from 'react';
+import EmptyState from '../components/shared/EmptyState';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
 import PageHeader from '../components/shared/PageHeader';
 import SectionTitle from '../components/shared/SectionTitle';
@@ -201,11 +202,11 @@ export default function ProjectContext() {
           </div>
 
           {projects.length === 0 ? (
-            <div className={styles.emptyState}>
-              <div className={styles.emptyIcon}>📂</div>
-              <div>暂无已索引的项目</div>
-              <div style={{ fontSize: 13, marginTop: 4 }}>输入项目路径并点击"扫描项目"开始</div>
-            </div>
+            <EmptyState
+              compact
+              title="暂无已索引的项目"
+              description={'输入项目路径并点击"扫描项目"开始'}
+            />
           ) : (
             projects.map((project) => (
               <div key={project.path} className={styles.projectItem}>

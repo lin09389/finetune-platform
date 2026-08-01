@@ -1,6 +1,5 @@
 import {
   ApiOutlined,
-  CloseOutlined,
   DeleteOutlined,
   LinkOutlined,
   PlayCircleOutlined,
@@ -8,8 +7,9 @@ import {
   ReloadOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
-import { message } from 'antd';
+import { Modal, message } from 'antd';
 import { useEffect, useState } from 'react';
+import EmptyState from '../components/shared/EmptyState';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
 import PageHeader from '../components/shared/PageHeader';
 import StatCard from '../components/shared/StatCard';
@@ -221,17 +221,17 @@ export default function MCPTools() {
             marginTop: 12,
             background:
               status?.runtime_status === 'ready'
-                ? 'rgba(74, 222, 128, 0.12)'
-                : 'rgba(250, 173, 20, 0.14)',
+                ? 'color-mix(in srgb, var(--success) 12%, transparent)'
+                : 'color-mix(in srgb, var(--warning) 14%, transparent)',
             borderColor:
               status?.runtime_status === 'ready'
-                ? 'rgba(74, 222, 128, 0.28)'
-                : 'rgba(250, 173, 20, 0.28)',
+                ? 'color-mix(in srgb, var(--success) 28%, transparent)'
+                : 'color-mix(in srgb, var(--warning) 28%, transparent)',
           }}
         >
           <WarningOutlined
             style={{
-              color: status?.runtime_status === 'ready' ? '#4ade80' : '#faad14',
+              color: status?.runtime_status === 'ready' ? 'var(--success)' : 'var(--warning)',
               flexShrink: 0,
               marginTop: 2,
             }}
@@ -309,7 +309,7 @@ export default function MCPTools() {
                 {servers.length === 0 ? (
                   <tr>
                     <td colSpan={5} className={styles.emptyCell}>
-                      暂无服务器
+                      <EmptyState compact title="暂无服务器" description="添加一个 MCP 服务器后开始使用。" />
                     </td>
                   </tr>
                 ) : (
@@ -391,7 +391,7 @@ export default function MCPTools() {
                   {tools.length === 0 ? (
                     <tr>
                       <td colSpan={4} className={styles.emptyCell}>
-                        暂无工具，请先添加 MCP 服务器
+                        <EmptyState compact title="暂无工具" description="请先添加 MCP 服务器。" />
                       </td>
                     </tr>
                   ) : (
@@ -441,131 +441,105 @@ export default function MCPTools() {
         </div>
 
         {/* Add server modal */}
-        {addModalVisible && (
-          <div className={styles.modalOverlay} onClick={() => setAddModalVisible(false)}>
-            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
-              <div className={styles.modalHeader}>
-                <span className={styles.modalTitle}>添加 MCP 服务器</span>
-                <button className={styles.closeBtn} onClick={() => setAddModalVisible(false)}>
-                  <CloseOutlined />
-                </button>
-              </div>
-              <div className={styles.modalBody}>
+        <Modal
+          title="添加 MCP 服务器"
+          open={addModalVisible}
+          onCancel={() => setAddModalVisible(false)}
+          onOk={() => void handleAddServer()}
+          okText="添加"
+          cancelText="取消"
+        >
+          <div className={styles.modalFields}>
+            <div className={styles.formField}>
+              <label className={styles.formLabel}>服务器名称 *</label>
+              <input
+                className={styles.formInput}
+                placeholder="例如: filesystem"
+                value={addForm.name}
+                onChange={(e) => setAddForm({ ...addForm, name: e.target.value })}
+              />
+            </div>
+            <div className={styles.formField}>
+              <label className={styles.formLabel}>传输类型 *</label>
+              <select
+                className={styles.formSelect}
+                value={addForm.transport}
+                onChange={(e) =>
+                  setAddForm({ ...addForm, transport: e.target.value as 'stdio' | 'sse' })
+                }
+              >
+                <option value="stdio">stdio (本地进程)</option>
+                <option value="sse">sse (HTTP/SSE)</option>
+              </select>
+            </div>
+            {addForm.transport === 'stdio' ? (
+              <>
                 <div className={styles.formField}>
-                  <label className={styles.formLabel}>服务器名称 *</label>
+                  <label className={styles.formLabel}>命令 *</label>
                   <input
                     className={styles.formInput}
-                    placeholder="例如: filesystem"
-                    value={addForm.name}
-                    onChange={(e) => setAddForm({ ...addForm, name: e.target.value })}
+                    placeholder="例如: npx"
+                    value={addForm.command}
+                    onChange={(e) => setAddForm({ ...addForm, command: e.target.value })}
                   />
                 </div>
                 <div className={styles.formField}>
-                  <label className={styles.formLabel}>传输类型 *</label>
-                  <select
-                    className={styles.formSelect}
-                    value={addForm.transport}
-                    onChange={(e) =>
-                      setAddForm({ ...addForm, transport: e.target.value as 'stdio' | 'sse' })
-                    }
-                  >
-                    <option value="stdio">stdio (本地进程)</option>
-                    <option value="sse">sse (HTTP/SSE)</option>
-                  </select>
+                  <label className={styles.formLabel}>参数 (空格分隔)</label>
+                  <input
+                    className={styles.formInput}
+                    placeholder="例如: -y @modelcontextprotocol/server-filesystem /path"
+                    value={addForm.args}
+                    onChange={(e) => setAddForm({ ...addForm, args: e.target.value })}
+                  />
                 </div>
-                {addForm.transport === 'stdio' ? (
-                  <>
-                    <div className={styles.formField}>
-                      <label className={styles.formLabel}>命令 *</label>
-                      <input
-                        className={styles.formInput}
-                        placeholder="例如: npx"
-                        value={addForm.command}
-                        onChange={(e) => setAddForm({ ...addForm, command: e.target.value })}
-                      />
-                    </div>
-                    <div className={styles.formField}>
-                      <label className={styles.formLabel}>参数 (空格分隔)</label>
-                      <input
-                        className={styles.formInput}
-                        placeholder="例如: -y @modelcontextprotocol/server-filesystem /path"
-                        value={addForm.args}
-                        onChange={(e) => setAddForm({ ...addForm, args: e.target.value })}
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <div className={styles.formField}>
-                    <label className={styles.formLabel}>URL *</label>
-                    <input
-                      className={styles.formInput}
-                      placeholder="例如: http://localhost:8080/sse"
-                      value={addForm.url}
-                      onChange={(e) => setAddForm({ ...addForm, url: e.target.value })}
-                    />
-                  </div>
-                )}
+              </>
+            ) : (
+              <div className={styles.formField}>
+                <label className={styles.formLabel}>URL *</label>
+                <input
+                  className={styles.formInput}
+                  placeholder="例如: http://localhost:8080/sse"
+                  value={addForm.url}
+                  onChange={(e) => setAddForm({ ...addForm, url: e.target.value })}
+                />
               </div>
-              <div className={styles.modalFooter}>
-                <button
-                  className={`${styles.btn} ${styles.btnDefault}`}
-                  onClick={() => setAddModalVisible(false)}
-                >
-                  取消
-                </button>
-                <button className={`${styles.btn} ${styles.btnPrimary}`} onClick={handleAddServer}>
-                  添加
-                </button>
-              </div>
-            </div>
+            )}
           </div>
-        )}
+        </Modal>
 
         {/* Call tool modal */}
-        {callModalVisible && selectedTool && (
-          <div className={styles.modalOverlay} onClick={() => setCallModalVisible(false)}>
-            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
-              <div className={styles.modalHeader}>
-                <span className={styles.modalTitle}>调用工具: {selectedTool.name}</span>
-                <button className={styles.closeBtn} onClick={() => setCallModalVisible(false)}>
-                  <CloseOutlined />
-                </button>
+        {selectedTool && (
+          <Modal
+            title={`调用工具: ${selectedTool.name}`}
+            open={callModalVisible}
+            onCancel={() => setCallModalVisible(false)}
+            onOk={() => void handleCallTool()}
+            okText="调用"
+            cancelText="取消"
+          >
+            <div className={styles.modalFields}>
+              <p className={styles.schemaDesc}>{selectedTool.description}</p>
+              <hr className={styles.divider} />
+              <div className={styles.formField}>
+                <label className={styles.formLabel}>参数 (JSON 格式)</label>
+                <textarea
+                  className={styles.codeTextarea}
+                  rows={8}
+                  value={callArgs}
+                  onChange={(e) => setCallArgs(e.target.value)}
+                />
               </div>
-              <div className={styles.modalBody}>
-                <p className={styles.schemaDesc}>{selectedTool.description}</p>
-                <hr className={styles.divider} />
-                <div className={styles.formField}>
-                  <label className={styles.formLabel}>参数 (JSON 格式)</label>
-                  <textarea
-                    className={styles.codeTextarea}
-                    rows={8}
-                    value={callArgs}
-                    onChange={(e) => setCallArgs(e.target.value)}
-                  />
-                </div>
-                {selectedTool.input_schema && (
-                  <>
-                    <hr className={styles.divider} />
-                    <p className={styles.schemaTitle}>参数 Schema:</p>
-                    <pre className={styles.schemaPre}>
-                      {JSON.stringify(selectedTool.input_schema, null, 2)}
-                    </pre>
-                  </>
-                )}
-              </div>
-              <div className={styles.modalFooter}>
-                <button
-                  className={`${styles.btn} ${styles.btnDefault}`}
-                  onClick={() => setCallModalVisible(false)}
-                >
-                  取消
-                </button>
-                <button className={`${styles.btn} ${styles.btnPrimary}`} onClick={handleCallTool}>
-                  调用
-                </button>
-              </div>
+              {selectedTool.input_schema && (
+                <>
+                  <hr className={styles.divider} />
+                  <p className={styles.schemaTitle}>参数 Schema:</p>
+                  <pre className={styles.schemaPre}>
+                    {JSON.stringify(selectedTool.input_schema, null, 2)}
+                  </pre>
+                </>
+              )}
             </div>
-          </div>
+          </Modal>
         )}
       </MotionItem>
     </MotionList>

@@ -1,10 +1,9 @@
 import { CheckCircleOutlined, ExclamationCircleOutlined, InfoCircleOutlined } from '@ant-design/icons';
-import { motion } from 'framer-motion';
 import { memo } from 'react';
-import { InteractiveButton, useMotionConfig } from '../../components/motion';
+import { InteractiveButton } from '../../components/motion';
 import GlassCard from '../../components/shared/GlassCard';
 import SectionTitle from '../../components/shared/SectionTitle';
-import { staggerItem } from '../../theme/motion-tokens';
+import { MotionItem } from '../../components/shared/MotionWrapper';
 import styles from '../Dashboard.module.css';
 import type { Suggestion } from './types';
 
@@ -26,7 +25,6 @@ const suggestionColor = (type: Suggestion['type']) => {
 
 /** 下一步建议卡片网格 */
 function SuggestionsGrid({ suggestions }: SuggestionsGridProps) {
-  const { getSafeVariants } = useMotionConfig();
   return (
     <div style={{ marginBottom: 'var(--space-8)' }}>
       <SectionTitle variant="eyebrow" as="h3">
@@ -37,7 +35,7 @@ function SuggestionsGrid({ suggestions }: SuggestionsGridProps) {
         {suggestions.map((suggestion, index) => {
           const color = suggestionColor(suggestion.type);
           return (
-            <motion.div variants={getSafeVariants(staggerItem)} key={index} style={{ height: '100%' }}>
+            <MotionItem key={index} style={{ height: '100%' }}>
               <GlassCard
                 intensity="low"
                 style={{
@@ -83,7 +81,7 @@ function SuggestionsGrid({ suggestions }: SuggestionsGridProps) {
                   </div>
                 </div>
               </GlassCard>
-            </motion.div>
+            </MotionItem>
           );
         })}
       </div>

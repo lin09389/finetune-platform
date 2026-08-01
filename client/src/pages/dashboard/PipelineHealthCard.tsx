@@ -1,11 +1,10 @@
 import { CheckCircleOutlined } from '@ant-design/icons';
 import { Tag } from 'antd';
-import { motion } from 'framer-motion';
 import { memo } from 'react';
 import { useMotionConfig } from '../../components/motion';
 import GlassCard from '../../components/shared/GlassCard';
 import SectionTitle from '../../components/shared/SectionTitle';
-import { staggerItem } from '../../theme/motion-tokens';
+import { MotionItem } from '../../components/shared/MotionWrapper';
 import styles from '../Dashboard.module.css';
 import type { ChainStep } from './types';
 
@@ -17,9 +16,9 @@ interface PipelineHealthCardProps {
 
 /** 工程闭环健康 - 虚线与流光折线可视化图 */
 function PipelineHealthCard({ chainSteps, readyStepCount, chainHealthPercent }: PipelineHealthCardProps) {
-  const { getSafeVariants, shouldReduceMotion } = useMotionConfig();
+  const { shouldReduceMotion } = useMotionConfig();
   return (
-    <motion.div variants={getSafeVariants(staggerItem)} style={{ marginBottom: 'var(--space-8)' }}>
+    <MotionItem style={{ marginBottom: 'var(--space-8)' }}>
       <GlassCard intensity="medium" noHover className={styles.pipelineCard}>
         <div className={styles.historyHeader}>
           <SectionTitle variant="eyebrow" as="span" style={{ marginBottom: 0 }}>
@@ -28,7 +27,7 @@ function PipelineHealthCard({ chainSteps, readyStepCount, chainHealthPercent }: 
           </SectionTitle>
           <Tag
             color={chainHealthPercent >= 80 ? 'success' : chainHealthPercent >= 50 ? 'warning' : 'default'}
-            style={{ borderRadius: 'var(--radius-sm)', fontWeight: 700 }}
+            style={{ fontWeight: 700 }}
           >
             {readyStepCount}/{chainSteps.length} 节点就绪 ({chainHealthPercent}%)
           </Tag>
@@ -61,7 +60,7 @@ function PipelineHealthCard({ chainSteps, readyStepCount, chainHealthPercent }: 
           </div>
         </div>
       </GlassCard>
-    </motion.div>
+    </MotionItem>
   );
 }
 

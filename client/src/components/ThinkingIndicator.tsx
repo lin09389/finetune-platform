@@ -193,7 +193,7 @@ const ThinkingIndicator: React.FC<ThinkingIndicatorProps> = memo(
                           ? 'var(--primary-500)'
                           : 'var(--border-color)'
                     }`,
-                    color: isCompleted || isCurrent ? '#fff' : 'var(--text-tertiary)',
+                    color: isCompleted || isCurrent ? 'var(--text-inverse)' : 'var(--text-tertiary)',
                   }}
                 >
                   {isCompleted ? (

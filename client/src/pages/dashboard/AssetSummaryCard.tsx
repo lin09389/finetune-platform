@@ -1,10 +1,8 @@
 import { ArrowRightOutlined, FolderOutlined } from '@ant-design/icons';
-import { motion } from 'framer-motion';
 import { memo } from 'react';
-import { GlassHoverCard, useMotionConfig } from '../../components/motion';
-import { CountUp } from '../../components/shared/MotionWrapper';
+import { GlassHoverCard } from '../../components/motion';
+import { CountUp, MotionItem } from '../../components/shared/MotionWrapper';
 import SectionTitle from '../../components/shared/SectionTitle';
-import { staggerItem } from '../../theme/motion-tokens';
 import styles from '../Dashboard.module.css';
 
 interface AssetSummaryCardProps {
@@ -16,9 +14,8 @@ interface AssetSummaryCardProps {
 
 /** Bento Card 3: 平台资产仓（模型 / 数据集数量与入口） */
 function AssetSummaryCard({ availableModelCount, datasetCount, onGoModels, onGoDatasets }: AssetSummaryCardProps) {
-  const { getSafeVariants } = useMotionConfig();
   return (
-    <motion.div variants={getSafeVariants(staggerItem)} style={{ height: '100%' }}>
+    <MotionItem style={{ height: '100%' }}>
       <GlassHoverCard className={styles.statCard}>
         <div className={styles.assetStatusCard}>
           <SectionTitle variant="eyebrow" as="span">
@@ -52,7 +49,7 @@ function AssetSummaryCard({ availableModelCount, datasetCount, onGoModels, onGoD
           </div>
         </div>
       </GlassHoverCard>
-    </motion.div>
+    </MotionItem>
   );
 }
 

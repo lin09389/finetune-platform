@@ -238,61 +238,11 @@ table.dataTable tbody td {
   }
 }
 
-/* Modal */
-.modalOverlay {
-  position: fixed;
-  inset: 0;
-  background: var(--bg-overlay);
-  z-index: 1000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.modal {
-  background: var(--surface);
-  border: 1px solid var(--border-color);
-  border-radius: 16px;
-  width: 520px;
-  max-width: 90vw;
-  max-height: 85vh;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
-.modalHeader {
-  padding: 20px 24px 16px;
-  border-bottom: 1px solid var(--border-color);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-shrink: 0;
-}
-
-.modalTitle {
-  font-size: 16px;
-  font-weight: var(--font-semibold);
-  font-family: var(--font-display);
-  color: var(--text-primary);
-}
-
-.modalBody {
-  padding: 20px 24px;
-  overflow-y: auto;
-  flex: 1;
+/* Modal（骨架已收敛到 antd Modal，仅保留表单布局） */
+.modalFields {
   display: flex;
   flex-direction: column;
   gap: 14px;
-}
-
-.modalFooter {
-  padding: 14px 24px;
-  border-top: 1px solid var(--border-color);
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-  flex-shrink: 0;
 }
 
 .formField {
@@ -378,22 +328,3 @@ table.dataTable tbody td {
   white-space: pre;
 }
 
-.closeBtn {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  color: var(--text-muted);
-  font-size: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.16s ease;
-}
-
-.closeBtn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}

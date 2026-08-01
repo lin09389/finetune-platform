@@ -204,7 +204,7 @@ export default function MemoryManager({ open, onClose }: MemoryManagerProps) {
               <List.Item
                 style={{
                   cursor: 'pointer',
-                  background: file.id === selectedFile?.id ? '#f0f7ff' : undefined,
+                  background: file.id === selectedFile?.id ? 'var(--accent-primary-light)' : undefined,
                 }}
                 onClick={() => setSelectedFileId(file.id)}
               >

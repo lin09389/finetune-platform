@@ -29,6 +29,7 @@ import {
   message,
 } from 'antd';
 import React, { useEffect, useMemo, useState } from 'react';
+import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
 import PageHeader from '../components/shared/PageHeader';
 import { apiClient } from '../services/api';
 import type { RecordedAction } from '../types';
@@ -280,7 +281,7 @@ export const ActionRecorder: React.FC = () => {
   };
 
   return (
-    <div className="action-recorder-page" style={{ padding: 24 }}>
+    <MotionList className="action-recorder-page" style={{ padding: 24 }}>
       <PageHeader
         title="Action Recorder"
         icon={<ClockCircleOutlined />}
@@ -289,135 +290,149 @@ export const ActionRecorder: React.FC = () => {
         style={{ marginBottom: 'var(--space-4)' }}
       />
 
-      <Alert
-        message="Experimental recording guide"
-        description="This recorder is still experimental. Use it in a controlled environment and verify saved or replayed actions before relying on them."
-        type="info"
-        showIcon
-        style={{ marginBottom: 24 }}
-      />
-
-      {capabilityMessage && (
+      <MotionItem>
         <Alert
-          message="Recorder capability status"
-          description={capabilityMessage}
-          type="warning"
+          message="Experimental recording guide"
+          description="This recorder is still experimental. Use it in a controlled environment and verify saved or replayed actions before relying on them."
+          type="info"
           showIcon
           style={{ marginBottom: 24 }}
         />
+      </MotionItem>
+
+      {capabilityMessage && (
+        <MotionItem>
+          <Alert
+            message="Recorder capability status"
+            description={capabilityMessage}
+            type="warning"
+            showIcon
+            style={{ marginBottom: 24 }}
+          />
+        </MotionItem>
       )}
 
-      <Row gutter={16} style={{ marginBottom: 24 }}>
-        <Col span={4}>
-          <Card>
-            <Statistic
-              title="Status"
-              value={isRecording ? (isPaused ? 'Paused' : 'Recording') : 'Stopped'}
-              valueStyle={{
-                color: isRecording ? (isPaused ? '#faad14' : '#52c41a') : '#8c8c8c',
-              }}
-            />
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic title="Action Count" value={actions.length} />
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic title="Selected" value={selectedActionKeys.length} />
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic title="Playback Speed" value={playbackSpeed} suffix="x" />
-          </Card>
-        </Col>
-      </Row>
+      <MotionItem>
+        <Row gutter={16} style={{ marginBottom: 24 }}>
+          <Col span={4}>
+            <Card>
+              <Statistic
+                title="Status"
+                value={isRecording ? (isPaused ? 'Paused' : 'Recording') : 'Stopped'}
+                valueStyle={{
+                  color: isRecording
+                    ? isPaused
+                      ? 'var(--warning)'
+                      : 'var(--success)'
+                    : 'var(--text-tertiary)',
+                }}
+              />
+            </Card>
+          </Col>
+          <Col span={4}>
+            <Card>
+              <Statistic title="Action Count" value={actions.length} />
+            </Card>
+          </Col>
+          <Col span={4}>
+            <Card>
+              <Statistic title="Selected" value={selectedActionKeys.length} />
+            </Card>
+          </Col>
+          <Col span={4}>
+            <Card>
+              <Statistic title="Playback Speed" value={playbackSpeed} suffix="x" />
+            </Card>
+          </Col>
+        </Row>
+      </MotionItem>
 
-      <Card style={{ marginBottom: 24 }}>
-        <Space size="middle">
-          {!isRecording ? (
-            <Button
-              type="primary"
-              icon={<PlayCircleOutlined />}
-              onClick={handleStartRecording}
-              size="large"
-            >
-              Start Recording
-            </Button>
-          ) : (
-            <>
+      <MotionItem>
+        <Card style={{ marginBottom: 24 }}>
+          <Space size="middle">
+            {!isRecording ? (
               <Button
-                icon={isPaused ? <PlayCircleOutlined /> : <PauseCircleOutlined />}
-                onClick={handlePauseRecording}
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                onClick={handleStartRecording}
                 size="large"
               >
-                {isPaused ? 'Resume' : 'Pause'}
+                Start Recording
               </Button>
-              <Button danger icon={<StopOutlined />} onClick={handleStopRecording} size="large">
-                Stop Recording
-              </Button>
-            </>
-          )}
+            ) : (
+              <>
+                <Button
+                  icon={isPaused ? <PlayCircleOutlined /> : <PauseCircleOutlined />}
+                  onClick={handlePauseRecording}
+                  size="large"
+                >
+                  {isPaused ? 'Resume' : 'Pause'}
+                </Button>
+                <Button danger icon={<StopOutlined />} onClick={handleStopRecording} size="large">
+                  Stop Recording
+                </Button>
+              </>
+            )}
 
-          <Divider type="vertical" style={{ height: 40 }} />
+            <Divider type="vertical" style={{ height: 40 }} />
 
-          <Button
-            icon={<PlayCircleOutlined />}
-            onClick={handlePlayback}
-            disabled={actions.length === 0 || isRecording}
-            loading={loading}
-            size="large"
-          >
-            Playback
-          </Button>
+            <Button
+              icon={<PlayCircleOutlined />}
+              onClick={handlePlayback}
+              disabled={actions.length === 0 || isRecording}
+              loading={loading}
+              size="large"
+            >
+              Playback
+            </Button>
 
-          <Select
-            value={playbackMode}
-            onChange={setPlaybackMode}
-            style={{ width: 120 }}
-            options={[
-              { label: 'Realtime', value: 'realtime' },
-              { label: 'Fast', value: 'fast' },
-            ]}
+            <Select
+              value={playbackMode}
+              onChange={setPlaybackMode}
+              style={{ width: 120 }}
+              options={[
+                { label: 'Realtime', value: 'realtime' },
+                { label: 'Fast', value: 'fast' },
+              ]}
+            />
+
+            <Slider
+              min={0.1}
+              max={5}
+              step={0.1}
+              value={playbackSpeed}
+              onChange={setPlaybackSpeed}
+              style={{ width: 150 }}
+              tooltip={{ formatter: (v) => `${v}x` }}
+            />
+
+            <Divider type="vertical" style={{ height: 40 }} />
+
+            <Button icon={<SaveOutlined />} onClick={() => setSaveModalVisible(true)}>
+              Save
+            </Button>
+            <Button icon={<FolderOpenOutlined />} onClick={() => setLoadModalVisible(true)}>
+              Load
+            </Button>
+            <Button icon={<DeleteOutlined />} danger onClick={handleClear}>
+              Clear
+            </Button>
+          </Space>
+        </Card>
+      </MotionItem>
+
+      <MotionItem>
+        <Card title="Recorded Actions">
+          <Table
+            columns={columns}
+            dataSource={tableData}
+            rowKey="_rowKey"
+            rowSelection={rowSelection}
+            pagination={{ pageSize: 20 }}
+            size="small"
           />
-
-          <Slider
-            min={0.1}
-            max={5}
-            step={0.1}
-            value={playbackSpeed}
-            onChange={setPlaybackSpeed}
-            style={{ width: 150 }}
-            tooltip={{ formatter: (v) => `${v}x` }}
-          />
-
-          <Divider type="vertical" style={{ height: 40 }} />
-
-          <Button icon={<SaveOutlined />} onClick={() => setSaveModalVisible(true)}>
-            Save
-          </Button>
-          <Button icon={<FolderOpenOutlined />} onClick={() => setLoadModalVisible(true)}>
-            Load
-          </Button>
-          <Button icon={<DeleteOutlined />} danger onClick={handleClear}>
-            Clear
-          </Button>
-        </Space>
-      </Card>
-
-      <Card title="Recorded Actions">
-        <Table
-          columns={columns}
-          dataSource={tableData}
-          rowKey="_rowKey"
-          rowSelection={rowSelection}
-          pagination={{ pageSize: 20 }}
-          size="small"
-        />
-      </Card>
+        </Card>
+      </MotionItem>
 
       <Modal
         title="Save Recording"
@@ -454,7 +469,7 @@ export const ActionRecorder: React.FC = () => {
           )}
         />
       </Modal>
-    </div>
+    </MotionList>
   );
 };
 

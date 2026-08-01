@@ -234,7 +234,7 @@ const VoiceInput: React.FC<VoiceInputProps> = ({
                   ? 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)'
                   : 'transparent',
               border: status === 'listening' ? 'none' : '1px solid var(--border-color)',
-              color: status === 'listening' ? '#fff' : getButtonColor(),
+              color: status === 'listening' ? 'var(--text-inverse)' : getButtonColor(),
               boxShadow: status === 'listening' ? '0 4px 12px rgba(239, 68, 68, 0.4)' : 'none',
             }}
           />

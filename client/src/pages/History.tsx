@@ -13,7 +13,6 @@ import {
   Button,
   Descriptions,
   Drawer,
-  Empty,
   Form,
   Input,
   Modal,
@@ -27,6 +26,7 @@ import {
 } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import EmptyState from '../components/shared/EmptyState';
 import GlassCard from '../components/shared/GlassCard';
 import { useOperation } from '../hooks/useOperation';
 import {
@@ -916,7 +916,6 @@ export default function History({ mode = 'history' }: HistoryProps) {
                 icon={<LineChartOutlined />}
                 onClick={() => void openCompareDrawer()}
                 disabled={compareIds.length < 2}
-                style={{ borderRadius: 8 }}
               >
                 对比训练
               </Button>
@@ -924,7 +923,6 @@ export default function History({ mode = 'history' }: HistoryProps) {
                 icon={<ReloadOutlined />}
                 onClick={() => void loadRecords()}
                 loading={loading}
-                style={{ borderRadius: 8 }}
               >
                 刷新
               </Button>
@@ -936,8 +934,12 @@ export default function History({ mode = 'history' }: HistoryProps) {
 
       <MotionItem className={styles.tableCard}>
         {sortRecentFirst(trainingRecords).length === 0 ? (
-          <div className={glassStyles.glassCard} style={{ padding: 40, textAlign: 'center' }}>
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无训练记录" />
+          <div className={glassStyles.glassCard}>
+            <EmptyState
+              type="data"
+              title="暂无训练记录"
+              description="完成一次训练后，记录会出现在这里"
+            />
           </div>
         ) : (
           <div className={styles.historyGrid}>
@@ -1061,7 +1063,6 @@ export default function History({ mode = 'history' }: HistoryProps) {
               icon={<DownloadOutlined />}
               size="small"
               onClick={openMergeModal}
-              style={{ borderRadius: 8 }}
             >
               合并导出
             </Button>
@@ -1072,7 +1073,6 @@ export default function History({ mode = 'history' }: HistoryProps) {
               icon={<FileSearchOutlined />}
               size="small"
               onClick={() => openEvaluation(selectedRecord)}
-              style={{ borderRadius: 8 }}
             >
               进入评估
             </Button>
@@ -1183,7 +1183,7 @@ export default function History({ mode = 'history' }: HistoryProps) {
                         className={styles.checkpointItem}
                         style={{
                           opacity: isValid ? 1 : 0.6,
-                          borderColor: isValid ? undefined : '#ff4d4f',
+                          borderColor: isValid ? undefined : 'var(--error)',
                         }}
                       >
                         <div style={{ flex: 1, minWidth: 0 }}>
@@ -1242,7 +1242,12 @@ export default function History({ mode = 'history' }: HistoryProps) {
                     );
                   })
                 ) : (
-                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前没有可用检查点" />
+                  <EmptyState
+                    compact
+                    type="data"
+                    title="当前没有可用检查点"
+                    description="训练过程中保存的检查点会显示在这里"
+                  />
                 )}
               </Spin>
             </div>
@@ -1381,7 +1386,12 @@ export default function History({ mode = 'history' }: HistoryProps) {
                     </ResponsiveContainer>
                   </div>
                 ) : (
-                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无可对比指标曲线" />
+                  <EmptyState
+                    compact
+                    type="data"
+                    title="暂无可对比指标曲线"
+                    description="所选记录缺少可绘制的指标数据"
+                  />
                 )}
               </div>
 
@@ -1397,7 +1407,12 @@ export default function History({ mode = 'history' }: HistoryProps) {
               </div>
             </>
           ) : (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请选择至少 2 条训练记录" />
+            <EmptyState
+              compact
+              type="search"
+              title="请选择至少 2 条训练记录"
+              description="在列表中勾选记录后即可开始对比"
+            />
           )}
         </Spin>
       </Drawer>

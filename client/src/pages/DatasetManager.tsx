@@ -10,14 +10,14 @@ import {
 import { Drawer, Popconfirm, Progress, Space, Tag } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import GlassCard from '../components/shared/GlassCard';
+import { useShallow } from 'zustand/react/shallow';
 import EmptyState from '../components/shared/EmptyState';
-import { SkeletonCard } from '../components/shared/LoadingState';
-import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
-import PageHeader from '../components/shared/PageHeader';
+import GlassCard from '../components/shared/GlassCard';
 import JSONDataEditor from '../components/shared/JSONDataEditor';
+import { SkeletonCard } from '../components/shared/LoadingState';
+import { FadeInSection, MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import PageHeader from '../components/shared/PageHeader';
 import { useOperation } from '../hooks/useOperation';
-import { notify } from '../utils/notify';
 import {
   analyzeDataset,
   deleteDataset,
@@ -29,20 +29,21 @@ import {
   uploadDataset,
 } from '../services/api';
 import { useAppStore } from '../store/appStore';
-import { useShallow } from 'zustand/react/shallow';
 import type { DatasetAnalysisResult, DatasetInfo } from '../types';
+import { notify } from '../utils/notify';
 import styles from './DatasetManager.module.css';
 
 export default function DatasetManager() {
   const navigate = useNavigate();
-  const { datasets, setDatasets, removeDataset, addDataset, backendStatus } =
-    useAppStore(useShallow((state) => ({
+  const { datasets, setDatasets, removeDataset, addDataset, backendStatus } = useAppStore(
+    useShallow((state) => ({
       datasets: state.datasets,
       setDatasets: state.setDatasets,
       removeDataset: state.removeDataset,
       addDataset: state.addDataset,
       backendStatus: state.backendStatus,
-    })));
+    })),
+  );
   const operation = useOperation();
   const [loading, setLoading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -88,7 +89,7 @@ export default function DatasetManager() {
           if (!fileData) {
             throw new Error('无法读取文件');
           }
-          const byteArray = Uint8Array.from(atob(fileData.data), c => c.charCodeAt(0));
+          const byteArray = Uint8Array.from(atob(fileData.data), (c) => c.charCodeAt(0));
           const blob = new Blob([byteArray]);
           const file = new File([blob], fileData.name, { type: 'application/json' });
           const result = await uploadDataset(file, undefined, undefined, setUploadProgress);
@@ -249,28 +250,32 @@ export default function DatasetManager() {
 
   const renderDatasetCard = (record: DatasetInfo) => {
     // 规模等级：< 500 微型, < 2000 小型, < 10000 中型, >= 10000 大型
-    const sizePercent = record.samples < 500
-      ? Math.max(8, (record.samples / 500) * 25)
-      : record.samples < 2000
-        ? 25 + ((record.samples - 500) / 1500) * 25
-        : record.samples < 10000
-          ? 50 + ((record.samples - 2000) / 8000) * 35
-          : Math.min(100, 85 + ((record.samples - 10000) / 90000) * 15);
+    const sizePercent =
+      record.samples < 500
+        ? Math.max(8, (record.samples / 500) * 25)
+        : record.samples < 2000
+          ? 25 + ((record.samples - 500) / 1500) * 25
+          : record.samples < 10000
+            ? 50 + ((record.samples - 2000) / 8000) * 35
+            : Math.min(100, 85 + ((record.samples - 10000) / 90000) * 15);
 
-    const sizeLabel = record.samples < 500
-      ? '微型'
-      : record.samples < 2000
-        ? '小型'
-        : record.samples < 10000
-          ? '中型'
-          : '大型';
+    const sizeLabel =
+      record.samples < 500
+        ? '微型'
+        : record.samples < 2000
+          ? '小型'
+          : record.samples < 10000
+            ? '中型'
+            : '大型';
 
     return (
       <MotionItem layout key={record.id}>
         <GlassCard className={styles.datasetCard}>
           <div
             className={styles.neonStripe}
-            style={{ '--stripe-color': getDatasetStripeColor(record.format) } as React.CSSProperties}
+            style={
+              { '--stripe-color': getDatasetStripeColor(record.format) } as React.CSSProperties
+            }
           />
           <div className={styles.cardHeader}>
             <h3 className={styles.cardTitle}>{record.name}</h3>
@@ -278,7 +283,7 @@ export default function DatasetManager() {
               {record.format}
             </span>
           </div>
-          
+
           <div className={styles.metricsRow}>
             <div className={styles.metric}>
               <div className={styles.metricLabel}>样本数</div>
@@ -320,7 +325,10 @@ export default function DatasetManager() {
               onConfirm={() => handleDelete(record.id)}
               okText="删除"
               cancelText="取消"
-              okButtonProps={{ danger: true, loading: operation.isRunning(`delete-dataset:${record.id}`) }}
+              okButtonProps={{
+                danger: true,
+                loading: operation.isRunning(`delete-dataset:${record.id}`),
+              }}
             >
               <button className={`${styles.actionBtn} ${styles.danger}`}>
                 <DeleteOutlined />
@@ -348,23 +356,25 @@ export default function DatasetManager() {
         style={{ marginBottom: 0 }}
       />
 
-      <div
-        className={styles.dropzone}
-        role="button"
-        tabIndex={0}
-        aria-label="上传数据集（点击或拖拽 JSON / JSONL 文件）"
-        onClick={handleSelectFile}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            handleSelectFile();
-          }
-        }}
-      >
-        <InboxOutlined className={styles.dropIcon} />
-        <div className={styles.dropText}>点击或拖拽上传 JSON / JSONL 数据集</div>
-        <div className={styles.dropSubtext}>上传后会自动校验结构、统计样本并计算文件哈希。</div>
-      </div>
+      <FadeInSection>
+        <div
+          className={styles.dropzone}
+          role="button"
+          tabIndex={0}
+          aria-label="上传数据集（点击或拖拽 JSON / JSONL 文件）"
+          onClick={handleSelectFile}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              handleSelectFile();
+            }
+          }}
+        >
+          <InboxOutlined className={styles.dropIcon} />
+          <div className={styles.dropText}>点击或拖拽上传 JSON / JSONL 数据集</div>
+          <div className={styles.dropSubtext}>上传后会自动校验结构、统计样本并计算文件哈希。</div>
+        </div>
+      </FadeInSection>
 
       {uploadProgress !== null && (
         <div style={{ padding: '8px 0' }}>
@@ -372,7 +382,7 @@ export default function DatasetManager() {
             percent={uploadProgress}
             status={uploadProgress < 100 ? 'active' : 'success'}
             size="small"
-            format={(percent) => (percent ?? 0) < 100 ? `上传中 ${percent}%` : '处理中...'}
+            format={(percent) => ((percent ?? 0) < 100 ? `上传中 ${percent}%` : '处理中...')}
           />
         </div>
       )}
@@ -381,23 +391,21 @@ export default function DatasetManager() {
         <div style={{ textAlign: 'center', padding: 40, color: 'var(--text-secondary)' }}>
           后端服务未连接，请先启动服务。
         </div>
+      ) : loading ? (
+        <div className={styles.bentoGrid} aria-label="正在加载数据集">
+          <SkeletonCard count={3} />
+        </div>
+      ) : datasets.length ? (
+        <MotionList layout className={styles.bentoGrid}>
+          {datasets.map(renderDatasetCard)}
+        </MotionList>
       ) : (
-        loading ? (
-          <div className={styles.bentoGrid} aria-label="正在加载数据集">
-            <SkeletonCard count={3} />
-          </div>
-        ) : datasets.length ? (
-          <MotionList layout className={styles.bentoGrid}>
-            {datasets.map(renderDatasetCard)}
-          </MotionList>
-        ) : (
-          <EmptyState
-            type="data"
-            title="还没有数据集"
-            description="上传 JSON 或 JSONL 文件后，可在这里预览、分析并进入训练。"
-            style={{ margin: '36px 0' }}
-          />
-        )
+        <EmptyState
+          type="data"
+          title="还没有数据集"
+          description="上传 JSON 或 JSONL 文件后，可在这里预览、分析并进入训练。"
+          style={{ margin: '36px 0' }}
+        />
       )}
 
       <Drawer
@@ -423,8 +431,17 @@ export default function DatasetManager() {
                 gap: 8,
               }}
             >
-              <strong style={{ color: 'var(--text-primary)', fontFamily: 'var(--font-mono)' }}>样本总数：</strong>
-              <span style={{ color: 'var(--accent-primary)', fontSize: 16, fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
+              <strong style={{ color: 'var(--text-primary)', fontFamily: 'var(--font-mono)' }}>
+                样本总数：
+              </strong>
+              <span
+                style={{
+                  color: 'var(--accent-primary)',
+                  fontSize: 16,
+                  fontWeight: 700,
+                  fontFamily: 'var(--font-mono)',
+                }}
+              >
                 {previewData.total_samples}
               </span>
             </div>
@@ -468,7 +485,10 @@ export default function DatasetManager() {
               <strong>字段完整率</strong>
               <Progress percent={Math.round(analysisData.health.field_completeness * 100)} />
               <strong>过长样本比例</strong>
-              <Progress percent={Math.round(analysisData.health.overlong_sample_ratio * 100)} status="exception" />
+              <Progress
+                percent={Math.round(analysisData.health.overlong_sample_ratio * 100)}
+                status="exception"
+              />
             </div>
 
             <div>
@@ -491,12 +511,21 @@ export default function DatasetManager() {
 
             <div>
               <h3>问题列表</h3>
-              {[...analysisData.errors, ...analysisData.warnings].slice(0, 12).map((issue, index) => (
-                <p key={`${issue.line}-${index}`} style={{ color: issue.severity === 'error' ? 'var(--error)' : 'var(--warning)' }}>
-                  第 {issue.line} 行：{issue.message}
-                </p>
-              ))}
-              {!analysisData.errors.length && !analysisData.warnings.length && <p>未发现阻塞问题。</p>}
+              {[...analysisData.errors, ...analysisData.warnings]
+                .slice(0, 12)
+                .map((issue, index) => (
+                  <p
+                    key={`${issue.line}-${index}`}
+                    style={{
+                      color: issue.severity === 'error' ? 'var(--error)' : 'var(--warning)',
+                    }}
+                  >
+                    第 {issue.line} 行：{issue.message}
+                  </p>
+                ))}
+              {!analysisData.errors.length && !analysisData.warnings.length && (
+                <p>未发现阻塞问题。</p>
+              )}
             </div>
           </Space>
         )}

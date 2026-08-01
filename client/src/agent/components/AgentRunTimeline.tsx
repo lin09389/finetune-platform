@@ -16,6 +16,7 @@ import {
   UserOutlined,
 } from '@ant-design/icons';
 import { Alert, Button, Empty, Input, Segmented, Switch } from 'antd';
+// eslint-disable-next-line no-restricted-imports -- height:auto 折叠展开动画无封装出口；已用 shouldReduceMotion 降级
 import { motion } from 'framer-motion';
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
