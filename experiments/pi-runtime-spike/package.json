@@ -10,6 +10,7 @@
     "@earendil-works/pi-ai": "0.83.0"
   },
   "devDependencies": {
+    "electron": "39.1.0",
     "tsx": "4.22.1",
     "typescript": "5.9.3",
     "vitest": "4.1.9"

@@ -110,6 +110,7 @@ export class FakePythonBroker {
 	readonly toolInvocations: ToolInvocation[] = [];
 	readonly duplicateResultFrames: string[] = [];
 	readonly executedInvocationIds: string[] = [];
+	persistedAssistantMessage?: Record<string, unknown>;
 
 	private sendFrame?: (frame: WorkerFrame) => void;
 	private readonly pendingApprovals = new Map<string, ToolInvocation>();
@@ -168,6 +169,10 @@ export class FakePythonBroker {
 			events = textEvents(
 				this.scenario === "sequential-tools" ? "both-tools-complete" : "tool-result-accepted",
 			);
+		}
+		if (this.scenario === "approval-restart" && requestNumber === 1) {
+			const completedEvent = events.find((event) => event.type === "done");
+			this.persistedAssistantMessage = completedEvent?.message as Record<string, unknown> | undefined;
 		}
 
 		this.send({ type: "model.response", requestId: frame.requestId, events });

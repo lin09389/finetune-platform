@@ -18,6 +18,12 @@ type PendingTool = {
 	resolve: (result: Record<string, unknown>) => void;
 	};
 
+type RestoredInvocation = {
+	canonicalInvocationId: string;
+	toolCallId: string;
+	toolName: string;
+};
+
 const require = createRequire(import.meta.url);
 const piPackageJsonPath = require.resolve("@earendil-works/pi-agent-core/package.json");
 const piPackageVersion = JSON.parse(readFileSync(piPackageJsonPath, "utf8")).version as string;
@@ -76,6 +82,7 @@ class PiWorkerRuntime {
 	private readonly agent: InstanceType<typeof Agent>;
 	private requestCounter = 0;
 	private runningPrompt?: Promise<void>;
+	private restoredInvocation?: RestoredInvocation;
 
 	constructor(private readonly send: (frame: WorkerFrame) => void) {
 		const tools = ["echo_tool", "approval_tool", "first_tool", "second_tool"].map((name) => ({
@@ -113,10 +120,31 @@ class PiWorkerRuntime {
 		});
 	}
 
-	restoreInvocation(invocation: Record<string, unknown>): void {
+	restoreInvocation(invocation: Record<string, unknown>, context: Record<string, unknown>): void {
+		const messages = context.messages;
+		if (!Array.isArray(messages) || messages.length < 2) {
+			throw new Error("restored Pi context must contain the user and assistant tool-call messages");
+		}
+		const assistantMessage = messages[messages.length - 1] as Record<string, unknown>;
+		if (assistantMessage.role !== "assistant") {
+			throw new Error("restored Pi context must end with the original assistant tool-call message");
+		}
+		const toolCall = (assistantMessage.content as Array<Record<string, unknown>> | undefined)?.find(
+			(block) => block.type === "toolCall" && block.id === invocation.toolCallId,
+		);
+		if (!toolCall || typeof toolCall.name !== "string") {
+			throw new Error("restored Pi context is missing the canonical tool call");
+		}
+		this.agent.state.messages = messages as any;
+		this.restoredInvocation = {
+			canonicalInvocationId: String(invocation.canonicalInvocationId),
+			toolCallId: String(invocation.toolCallId),
+			toolName: toolCall.name,
+		};
 		this.send({
 			type: "canonical_invocation.restored",
 			canonicalInvocationId: invocation.canonicalInvocationId,
+			contextMessageRoles: messages.map((message: any) => message.role),
 			modelRegenerationRequested: false,
 		});
 	}
@@ -139,13 +167,41 @@ class PiWorkerRuntime {
 			return;
 		}
 		const pending = this.pendingTools.get(invocationId);
-		if (!pending) {
+		if (!pending && this.restoredInvocation?.canonicalInvocationId !== invocationId) {
 			this.send({ type: "duplicate_frame_ignored", frameType: "tool.result", invocationId });
 			return;
 		}
 		this.settledToolFrames.add(invocationId);
-		this.pendingTools.delete(invocationId);
-		pending.resolve(result);
+		if (pending) {
+			this.pendingTools.delete(invocationId);
+			pending.resolve(result);
+			return;
+		}
+
+		const restoredInvocation = this.restoredInvocation;
+		if (!restoredInvocation) throw new Error(`Missing restored invocation ${invocationId}`);
+		const toolResultMessage = {
+			role: "toolResult",
+			toolCallId: restoredInvocation.toolCallId,
+			toolName: restoredInvocation.toolName,
+			content: [{ type: "text", text: String(result.content ?? "") }],
+			details: result.details,
+			isError: Boolean(result.isError),
+			timestamp: Date.now(),
+		};
+		this.agent.state.messages = [...this.agent.state.messages, toolResultMessage] as any;
+		this.restoredInvocation = undefined;
+		this.send({
+			type: "canonical_invocation.applied",
+			canonicalInvocationId: invocationId,
+			toolCallId: restoredInvocation.toolCallId,
+			continuation: "Agent.continue",
+		});
+		this.runningPrompt = this.agent.continue().catch((error: unknown) => {
+			this.send({ type: "worker.error", message: error instanceof Error ? error.message : String(error) });
+		}).finally(() => {
+			this.runningPrompt = undefined;
+		});
 	}
 
 	async shutdown(): Promise<void> {
@@ -246,7 +302,10 @@ async function main(): Promise<void> {
 					runtime.resolveTool(String(frame.invocationId), frame.result as Record<string, unknown>);
 					break;
 				case "restore_invocation":
-					runtime.restoreInvocation(frame.invocation as Record<string, unknown>);
+					runtime.restoreInvocation(
+						frame.invocation as Record<string, unknown>,
+						frame.context as Record<string, unknown>,
+					);
 					break;
 				case "shutdown":
 					await runtime.shutdown();
