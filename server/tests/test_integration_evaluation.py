@@ -68,6 +68,70 @@ async def test_sse_stream_receives_updates_incrementally(test_app, tmp_path: Pat
         assert len(events[-1]["cases"]) == 3
         assert events[-1]["status"] == "completed"
 
+
+@pytest.mark.asyncio
+async def test_sse_serializes_only_changed_versions_and_emits_one_terminal_event(monkeypatch):
+    run_id = "versioned-sse-regression"
+    cases = [{"case_index": 0, "base_output": "stable"}]
+    terminal_cases = [*cases, {"case_index": 1, "base_output": "done"}]
+    records = [
+        ({"run_id": run_id, "status": "running", "cases": cases}, 1),
+        ({"run_id": run_id, "status": "running", "cases": cases}, 1),
+        ({"run_id": run_id, "status": "completed", "cases": terminal_cases}, 2),
+    ]
+    record_index = 0
+    payload_index = 0
+    payload_records = [records[0], records[0], records[1], records[2]]
+
+    async def fake_read_payload(_run_id):
+        nonlocal payload_index
+        record = payload_records[min(payload_index, len(payload_records) - 1)]
+        payload_index += 1
+        return record[0]
+
+    async def fake_read_record(_run_id):
+        nonlocal record_index
+        record = records[min(record_index, len(records) - 1)]
+        record_index += 1
+        return record
+
+    monkeypatch.setattr(evaluation, "_read_run_payload", fake_read_payload)
+    monkeypatch.setattr(evaluation, "_read_run_record", fake_read_record, raising=False)
+
+    original_dumps = evaluation.json.dumps
+    direct_case_serializations = 0
+
+    def spy_dumps(value, *args, **kwargs):
+        nonlocal direct_case_serializations
+        if value is cases:
+            direct_case_serializations += 1
+        return original_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(evaluation.json, "dumps", spy_dumps)
+
+    response = await evaluation.stream_evaluation_run(run_id)
+
+    async def notify_updates():
+        while run_id not in evaluation._run_events:
+            await asyncio.sleep(0)
+        stream_event = evaluation._run_events[run_id]
+        await asyncio.sleep(0.05)
+        stream_event.set()
+        await asyncio.sleep(0.05)
+        stream_event.set()
+
+    notifier = asyncio.create_task(notify_updates())
+    events = []
+    async for chunk in response.body_iterator:
+        for line in chunk.splitlines():
+            if line.startswith("data: "):
+                events.append(json.loads(line[6:]))
+    await notifier
+
+    assert [event["status"] for event in events] == ["running", "completed"]
+    assert sum(event["status"] == "completed" for event in events) == 1
+    assert direct_case_serializations == 0
+
 @pytest.mark.asyncio
 async def test_standalone_judge_workflow(test_app, tmp_path: Path, monkeypatch):
     run_id = "test_run_456"

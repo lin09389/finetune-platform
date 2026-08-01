@@ -14,7 +14,6 @@ import json
 import os
 import tempfile
 import threading
-import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -110,6 +109,7 @@ class TrainingQueue:
 
         self._lock = threading.RLock()
         self._history_lock = threading.Lock()
+        self._slot_condition = threading.Condition(self._lock)
 
         self._worker_running = False
         self._worker_thread: threading.Thread | None = None
@@ -118,7 +118,6 @@ class TrainingQueue:
         self._cancelled_tasks: set[str] = set()
 
         self._active_count = 0
-        self._active_count_lock = threading.Lock()
 
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -128,18 +127,22 @@ class TrainingQueue:
 
     def start(self):
         """启动队列工作线程"""
-        if self._worker_running:
-            logger.warning("队列工作线程已在运行")
-            return
+        with self._slot_condition:
+            if self._worker_running:
+                logger.warning("队列工作线程已在运行")
+                return
 
-        self._worker_running = True
-        self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
-        self._worker_thread.start()
+            self._worker_running = True
+            self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+            self._worker_thread.start()
+            self._slot_condition.notify_all()
         logger.info("队列工作线程已启动")
 
     def stop(self):
         """停止队列工作线程"""
-        self._worker_running = False
+        with self._slot_condition:
+            self._worker_running = False
+            self._slot_condition.notify_all()
         if self._worker_thread:
             self._worker_thread.join(timeout=5.0)
         with self._lock:
@@ -155,34 +158,27 @@ class TrainingQueue:
             try:
                 task: TrainingTask = self._queue.get(timeout=1.0)
 
-                acquired_slot = False
-                while self._worker_running:
+                with self._slot_condition:
+                    while (
+                        self._worker_running
+                        and task.task_id not in self._cancelled_tasks
+                        and self._active_count >= self.max_concurrent
+                    ):
+                        self._slot_condition.wait()
+
                     if task.task_id in self._cancelled_tasks:
                         logger.debug(f"任务 {task.task_id} 已取消")
-                        with self._lock:
-                            self._cancelled_tasks.discard(task.task_id)
-                            self._all_tasks.pop(task.task_id, None)
+                        self._cancelled_tasks.discard(task.task_id)
+                        self._all_tasks.pop(task.task_id, None)
                         task.status = TaskStatus.CANCELLED
                         self._add_to_history(task)
-                        if acquired_slot:
-                            with self._active_count_lock:
-                                self._active_count -= 1
-                        break
+                        continue
 
-                    if not acquired_slot:
-                        with self._active_count_lock:
-                            if self._active_count < self.max_concurrent:
-                                self._active_count += 1
-                                acquired_slot = True
-
-                    if acquired_slot:
-                        break
-
-                    time.sleep(0.1)
-                else:
                     if not self._worker_running:
                         self._requeue_task(task)
-                    continue
+                        continue
+
+                    self._active_count += 1
 
                 if task.status == TaskStatus.CANCELLED:
                     continue
@@ -216,8 +212,9 @@ class TrainingQueue:
         try:
             self._execute_task(task)
         finally:
-            with self._active_count_lock:
+            with self._slot_condition:
                 self._active_count -= 1
+                self._slot_condition.notify_all()
 
     def _execute_task(self, task: TrainingTask):
         """执行任务"""
@@ -433,6 +430,7 @@ class TrainingQueue:
 
             try:
                 self._queue.put(task)
+                self._slot_condition.notify_all()
                 logger.info(f"任务已提交：{task_id} (优先级：{priority.name})")
                 return True
             except Exception as e:
@@ -465,6 +463,7 @@ class TrainingQueue:
                 # P0-4: propagate stop signal to the training thread immediately.
                 # ``state.request_stop()`` is a non-blocking event set, safe under lock.
                 self._request_training_stop(task_id)
+                self._slot_condition.notify_all()
                 return True
 
             if task_id in self._all_tasks:
@@ -475,6 +474,7 @@ class TrainingQueue:
                 self._cancelled_tasks.add(task_id)
                 task.status = TaskStatus.CANCELLED
                 logger.info(f"队列中任务已标记取消：{task_id}")
+                self._slot_condition.notify_all()
                 return True
 
             logger.warning(f"无法取消任务 {task_id}：任务不存在")

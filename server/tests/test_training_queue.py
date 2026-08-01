@@ -449,5 +449,39 @@ class TestGlobalFunctions:
         assert new_queue is not queue
 
 
+def test_slot_wait_is_not_a_fixed_interval_poll(tmp_path, monkeypatch):
+    queue = TrainingQueue(max_concurrent=1, state_file=tmp_path / "queue_state.json")
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_finished = threading.Event()
+
+    def first_callback():
+        first_started.set()
+        release_first.wait(timeout=5)
+
+    def second_callback():
+        second_finished.set()
+
+    original_sleep = time.sleep
+
+    def reject_slot_poll(seconds):
+        if seconds == 0.1:
+            raise AssertionError("TrainingQueue must wait for a condition notification")
+        return original_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", reject_slot_poll)
+    queue.start()
+    try:
+        assert queue.submit("first", {}, first_callback)
+        assert first_started.wait(timeout=2)
+        assert queue.submit("second", {}, second_callback)
+        original_sleep(0.02)
+        release_first.set()
+        assert second_finished.wait(timeout=2)
+    finally:
+        release_first.set()
+        queue.stop()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

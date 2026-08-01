@@ -123,20 +123,25 @@ def _export_run_payload(run_id: str, payload: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
-async def _read_run_payload(run_id: str) -> dict[str, Any] | None:
+async def _read_run_record(run_id: str) -> tuple[dict[str, Any], int] | None:
     registry = _release_registry()
     stored = await run_sync(registry.get, "evaluation", run_id)
     if stored is not None:
-        return stored[0]
+        return stored
     path = _run_path(run_id)
     if not path.exists():
         return None
     try:
         payload = json.loads(await run_sync(path.read_text, encoding="utf-8"))
-        await run_sync(registry.upsert, "evaluation", run_id, payload, expected_version=0)
-        return payload
+        version = await run_sync(registry.upsert, "evaluation", run_id, payload, expected_version=0)
+        return payload, version
     except (OSError, json.JSONDecodeError):
         return None
+
+
+async def _read_run_payload(run_id: str) -> dict[str, Any] | None:
+    record = await _read_run_record(run_id)
+    return record[0] if record is not None else None
 
 
 async def _write_run_payload(run_id: str, payload: dict[str, Any]) -> None:
@@ -1253,30 +1258,29 @@ async def stream_evaluation_run(run_id: str):
         raise HTTPException(status_code=404, detail="评估任务不存在")
 
     async def event_generator():
-        last_cases_str = ""
+        last_version: int | None = None
         event = _run_events.setdefault(run_id, asyncio.Event())
 
         try:
             while True:
                 try:
                     async with _get_run_lock(run_id):
-                        payload = await _read_run_payload(run_id)
-                        if payload is None:
+                        record = await _read_run_record(run_id)
+                        if record is None:
                             break
+                        payload, version = record
                 except Exception:
                     await asyncio.sleep(1.0)
                     continue
 
                 status = payload.get("status")
-                cases = payload.get("cases", [])
-                cases_str = json.dumps(cases, ensure_ascii=False)
-
-                if cases_str != last_cases_str:
+                version_changed = version != last_version
+                if version_changed:
                     yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                    last_cases_str = cases_str
+                    last_version = version
 
                 if status in ("completed", "completed_with_warnings", "failed"):
-                    if cases_str == last_cases_str:
+                    if not version_changed:
                         yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     break
 
