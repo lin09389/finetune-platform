@@ -21,6 +21,7 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import ThinkingProcess from '../components/ThinkingProcess';
+import CodeBlockHeader from './shared/CodeBlockHeader';
 import { formatClockTime } from '../utils/formatters';
 
 const CodePreview = lazy(() => import('../components/CodePreview'));
@@ -200,23 +201,7 @@ const ChatMessage: React.FC<ChatMessageProps> = memo(
                 overflow: 'hidden',
                 border: '1px solid var(--border-color)'
               }}>
-                <div style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  padding: '6px 12px',
-                  color: 'var(--text-secondary)',
-                  fontSize: 11,
-                  fontFamily: 'var(--font-mono)',
-                  borderBottom: '1px solid var(--border-color)'
-                }}>
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    <div style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--border-color)' }} />
-                    <div style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--border-color)' }} />
-                    <div style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--border-color)' }} />
-                  </div>
-                  <span style={{ fontSize: 9, opacity: 0.6, textTransform: 'uppercase' }}>{language}</span>
-                </div>
+                <CodeBlockHeader language={language} />
                 <pre style={{
                   margin: 0,
                   padding: '10px 12px',
@@ -241,23 +226,7 @@ const ChatMessage: React.FC<ChatMessageProps> = memo(
               overflow: 'hidden',
               border: '1px solid var(--border-color)'
             }}>
-              <div style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: '6px 12px',
-                color: 'var(--text-secondary)',
-                fontSize: 11,
-                fontFamily: 'var(--font-mono)',
-                borderBottom: '1px solid var(--border-color)'
-              }}>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <div style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--border-color)' }} />
-                  <div style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--border-color)' }} />
-                  <div style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--border-color)' }} />
-                </div>
-                <span style={{ fontSize: 9, opacity: 0.6, textTransform: 'uppercase' }}>{language}</span>
-              </div>
+              <CodeBlockHeader language={language} />
               <pre style={{
                 margin: 0,
                 padding: '10px 12px',
@@ -480,7 +449,6 @@ const ChatMessage: React.FC<ChatMessageProps> = memo(
                               <Tag
                                 key={i}
                                 color="blue"
-                                style={{ borderRadius: 'var(--radius-sm)' }}
                               >
                                 [{i + 1}] {s.source}
                               </Tag>
