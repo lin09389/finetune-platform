@@ -144,6 +144,7 @@ Review-fix commits after the initial Wave 5 record:
 | Review fix | Commit | Measured result |
 |---|---|---|
 | GPU owner/admission | `f131f6c` | Phase 0 suite: 28 passed; same-holder/different-owner contention is covered in the independent-process contention case, and owner/path redaction is covered in the holder-blocking case |
+| GPU lease initialization | `f2b97ff` | Legacy-file first-use migration now retries transient Windows activation locks; the same independent-process contention case runs from a fresh legacy lease file |
 | Inference acquisition | `3fda096` | OpenAI/service-boundary/routes suite: 48 passed; real HF sync-loader heartbeat and late acquisition cleanup are covered |
 
 Final focused verification:
