@@ -1,0 +1,34 @@
+/* APIKeyManager 面板卡：复用 GlassCard 纸质卡基底，替代页面内三处重复的内联容器样式 */
+
+.headerCard {
+  composes: glassCard from '../components/shared/GlassCard.module.css';
+  padding: var(--space-5) var(--space-6);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.panelCard {
+  composes: glassCard from '../components/shared/GlassCard.module.css';
+  padding: var(--space-4);
+}
+
+.formCard {
+  composes: glassCard from '../components/shared/GlassCard.module.css';
+  padding: var(--space-6);
+}
+
+/* 已保存供应商列表项 */
+.savedItem {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: var(--space-3);
+  cursor: pointer;
+  background: var(--bg-primary);
+  transition: border-color var(--duration-base) var(--ease-out);
+}
+
+.savedItemActive {
+  border-color: var(--accent-primary);
+}

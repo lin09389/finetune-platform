@@ -2,6 +2,7 @@ import { DeleteOutlined, SearchOutlined } from '@ant-design/icons';
 import { Button, Drawer, Empty, Input, List, Space, Tag, Typography } from 'antd';
 import { useState } from 'react';
 import { useOperation } from '../hooks/useOperation';
+import styles from './ChatHistoryDrawer.module.css';
 
 interface Session {
   id: string;
@@ -84,7 +85,7 @@ const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
         body: { padding: 0 },
       }}
     >
-      <div style={{ padding: 16, borderBottom: '1px solid #f0f0f0' }}>
+      <div className={styles.searchBar}>
         <Input
           placeholder="搜索对话..."
           prefix={<SearchOutlined style={{ color: 'var(--text-secondary)' }} />}
@@ -94,7 +95,7 @@ const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
         />
       </div>
 
-      <div style={{ padding: 8 }}>
+      <div className={styles.listWrap}>
         {prioritizedSessions.length === 0 ? (
           searchTerm ? (
             <Empty description="没有找到匹配的对话" image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -121,15 +122,7 @@ const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
               return (
                 <List.Item
                   onClick={() => onLoadSession(session.id)}
-                  style={{
-                    padding: '12px 16px',
-                    marginBottom: 8,
-                    borderRadius: 8,
-                    cursor: 'pointer',
-                    transition: 'all 0.2s',
-                    background: 'var(--text-inverse)',
-                    border: '1px solid #f0f0f0',
-                  }}
+                  className={styles.sessionItem}
                   actions={[
                     <Button
                       key="delete"
@@ -159,14 +152,6 @@ const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
                       }}
                     />,
                   ]}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = '#f5f5f5';
-                    e.currentTarget.style.borderColor = '#d9d9d9';
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = '#fff';
-                    e.currentTarget.style.borderColor = '#f0f0f0';
-                  }}
                 >
                   <List.Item.Meta
                     title={
@@ -231,15 +216,7 @@ const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
                                 : 'Preview outcome'}
                             </Button>
                             {expandedSessionId === session.id ? (
-                              <div
-                                style={{
-                                  marginTop: 6,
-                                  padding: 10,
-                                  borderRadius: 10,
-                                  background: 'rgba(82, 196, 26, 0.08)',
-                                  border: '1px solid rgba(82, 196, 26, 0.18)',
-                                }}
-                              >
+                              <div className={styles.outcomePanel}>
                                 {taskOutcomes.length > 1 ? (
                                   <Space size={6} wrap style={{ marginBottom: 8 }}>
                                     {taskOutcomes.map((outcome, index) => {

@@ -29,6 +29,7 @@ import {
   testCloudProviderStream,
 } from '../services/api';
 import { deleteCloudApiKey, saveCloudApiKey, testCloudProvider } from '../services/cloudApi';
+import styles from './APIKeyManager.module.css';
 
 const { Text } = Typography;
 
@@ -373,18 +374,7 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ onConfigChange, in
   return (
     <MotionList style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <MotionItem>
-        <div
-          style={{
-            background: 'var(--bg-secondary)',
-            border: '1px solid var(--border-color)',
-            borderRadius: 8,
-            padding: '20px 24px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 16,
-          }}
-        >
+        <div className={styles.headerCard}>
           <Space>
             <CloudOutlined style={{ fontSize: 20, color: 'var(--text-secondary)' }} />
             <div>
@@ -419,14 +409,7 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ onConfigChange, in
       <MotionItem>
         <Row gutter={[20, 20]} align="top">
           <Col xs={24} xl={7}>
-            <div
-              style={{
-                background: 'var(--bg-secondary)',
-                border: '1px solid var(--border-color)',
-                borderRadius: 8,
-                padding: 16,
-              }}
-            >
+            <div className={styles.panelCard}>
               <div style={{ fontWeight: 700, marginBottom: 12, color: 'var(--text-primary)' }}>
                 已保存供应商
               </div>
@@ -440,13 +423,11 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ onConfigChange, in
                         tabIndex={0}
                     aria-current={selectedProvider === key.provider ? 'true' : undefined}
                     aria-label={`选择 API 配置 ${key.name || key.provider}`}
-                    style={{
-                      border: selectedProvider === key.provider ? '1px solid var(--accent-primary)' : '1px solid var(--border-color)',
-                      borderRadius: 8,
-                      padding: 12,
-                      cursor: 'pointer',
-                      background: 'var(--bg-primary)',
-                    }}
+                    className={
+                      selectedProvider === key.provider
+                        ? `${styles.savedItem} ${styles.savedItemActive}`
+                        : styles.savedItem
+                    }
                     onClick={() => void handleSelectSaved(key)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -508,14 +489,7 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ onConfigChange, in
           </Col>
 
           <Col xs={24} xl={17}>
-            <div
-              style={{
-                background: 'var(--bg-secondary)',
-                border: '1px solid var(--border-color)',
-                borderRadius: 8,
-                padding: 24,
-              }}
-            >
+            <div className={styles.formCard}>
               <Alert
                 message="自定义供应商"
                 description="供应商标识会作为配置中的唯一 ID。OpenAI Chat Completions 会调用 Base URL + /chat/completions；Anthropic Messages 会调用 Base URL + /messages。"

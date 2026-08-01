@@ -1,0 +1,38 @@
+/* ChatHistoryDrawer 样式：颜色全部走主题令牌，浅/深色自动适配 */
+
+.searchBar {
+  padding: var(--space-4);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.listWrap {
+  padding: var(--space-2);
+}
+
+/* 双类提升特异性，压过 antd .ant-list-item 默认样式；
+   :hover 替代原 e.currentTarget.style 内联 hover hack（硬编码白灰在暗色主题必坏） */
+.sessionItem.sessionItem {
+  padding: 12px 16px;
+  margin-bottom: var(--space-2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  transition:
+    background var(--duration-base) var(--ease-out),
+    border-color var(--duration-base) var(--ease-out);
+}
+
+.sessionItem.sessionItem:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-hover);
+}
+
+/* Outcome 预览面板：替代旧 antd 绿 rgba(82,196,26) 硬编码 */
+.outcomePanel {
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--success) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--success) 18%, transparent);
+}
