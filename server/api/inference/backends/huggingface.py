@@ -18,6 +18,7 @@ class HuggingFaceBackend(InferenceBackend):
     """HuggingFace 推理后端"""
 
     backend_type = BackendType.HUGGINGFACE
+    supports_native_batch = True
 
     def __init__(self, config: dict[str, Any] = None):
         super().__init__(config or {})

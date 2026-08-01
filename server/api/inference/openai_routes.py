@@ -29,6 +29,7 @@ from api.inference.openai_schemas import (
     Usage,
 )
 from api.inference.scheduler import BackendType, ModelScheduler, get_scheduler
+from core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +339,9 @@ async def _prepare_runtime(
 
     try:
         backend = await scheduler.get_backend(backend_name)
+    except asyncio.CancelledError:
+        await _release_model(scheduler, model_name)
+        raise
     except Exception as exc:
         await _release_model(scheduler, model_name)
         raise _openai_http_error(
@@ -636,26 +640,30 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
     if explicit_backend and _request_requires_tools(request):
         _validate_supported_features(request, backend_name=explicit_backend)
 
-    runtime = await _prepare_runtime(
-        request.model,
-        explicit_backend,
-        request.resolved_max_tokens,
-        model_path_override=raw_request.headers.get("x-model-path"),
-        lora_adapter_override=raw_request.headers.get("x-lora-adapter"),
-    )
-    try:
-        _validate_supported_features(request, backend_name=runtime.backend_name)
-    except HTTPException:
-        await _release_model(runtime.scheduler, runtime.lease_name)
-        raise
+    prepare_kwargs = {
+        "model_path_override": raw_request.headers.get("x-model-path"),
+        "lora_adapter_override": raw_request.headers.get("x-lora-adapter"),
+    }
 
-    requires_tools = _request_requires_tools(request)
-    messages = _messages_for_backend(request.messages, include_tools=requires_tools)
-    completion_id = f"chatcmpl-{uuid.uuid4().hex}"
-    created = int(time.time())
-
-    # Stream path owns lease release inside _stream_generator.
+    # Stream path keeps its existing idle/read timeout semantics and owns lease
+    # release inside _stream_generator. It intentionally has no total deadline.
     if request.stream:
+        runtime = await _prepare_runtime(
+            request.model,
+            explicit_backend,
+            request.resolved_max_tokens,
+            **prepare_kwargs,
+        )
+        try:
+            _validate_supported_features(request, backend_name=runtime.backend_name)
+        except HTTPException:
+            await _release_model(runtime.scheduler, runtime.lease_name)
+            raise
+
+        requires_tools = _request_requires_tools(request)
+        messages = _messages_for_backend(request.messages, include_tools=requires_tools)
+        completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
         return StreamingResponse(
             _stream_generator(runtime, request, messages, completion_id, created),
             media_type="text/event-stream",
@@ -666,47 +674,69 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
             },
         )
 
+    runtime: RuntimeTarget | None = None
     try:
-        config = _generation_config(request, stream=False)
-        if requires_tools and runtime.backend_name == BackendType.OLLAMA.value:
-            result = await runtime.backend.chat(
-                messages,
-                config,
-                tools=request.tools,
-                tool_choice=request.tool_choice,
+        timeout_seconds = float(get_settings().inference_service_read_timeout_seconds)
+        async with asyncio.timeout(timeout_seconds):
+            runtime = await _prepare_runtime(
+                request.model,
+                explicit_backend,
+                request.resolved_max_tokens,
+                **prepare_kwargs,
             )
-        else:
-            result = await runtime.backend.chat(messages, config)
-        _raise_for_failed_result(result)
-        usage = Usage(
-            completion_tokens=result.tokens_generated,
-            prompt_tokens=result.prompt_tokens,
-            total_tokens=result.total_tokens or result.prompt_tokens + result.tokens_generated,
-        )
-        tool_calls = None
-        if isinstance(result.metadata, dict):
-            tool_calls = result.metadata.get("tool_calls")
-        assistant_message = ChatCompletionMessage(
-            role="assistant",
-            content=result.text if result.text is not None else "",
-            tool_calls=tool_calls or None,
-        )
-        finish_reason = result.finish_reason
-        if tool_calls and finish_reason == "stop":
-            finish_reason = "tool_calls"
-        return ChatCompletionResponse(
-            id=completion_id,
-            created=created,
-            model=request.model,
-            choices=[
-                Choice(
-                    index=0,
-                    message=assistant_message,
-                    finish_reason=finish_reason,
+            _validate_supported_features(request, backend_name=runtime.backend_name)
+
+            requires_tools = _request_requires_tools(request)
+            messages = _messages_for_backend(request.messages, include_tools=requires_tools)
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            config = _generation_config(request, stream=False)
+            if requires_tools and runtime.backend_name == BackendType.OLLAMA.value:
+                result = await runtime.backend.chat(
+                    messages,
+                    config,
+                    tools=request.tools,
+                    tool_choice=request.tool_choice,
                 )
-            ],
-            usage=usage,
-        )
+            else:
+                result = await runtime.backend.chat(messages, config)
+            _raise_for_failed_result(result)
+            usage = Usage(
+                completion_tokens=result.tokens_generated,
+                prompt_tokens=result.prompt_tokens,
+                total_tokens=result.total_tokens or result.prompt_tokens + result.tokens_generated,
+            )
+            tool_calls = None
+            if isinstance(result.metadata, dict):
+                tool_calls = result.metadata.get("tool_calls")
+            assistant_message = ChatCompletionMessage(
+                role="assistant",
+                content=result.text if result.text is not None else "",
+                tool_calls=tool_calls or None,
+            )
+            finish_reason = result.finish_reason
+            if tool_calls and finish_reason == "stop":
+                finish_reason = "tool_calls"
+            return ChatCompletionResponse(
+                id=completion_id,
+                created=created,
+                model=request.model,
+                choices=[
+                    Choice(
+                        index=0,
+                        message=assistant_message,
+                        finish_reason=finish_reason,
+                    )
+                ],
+                usage=usage,
+            )
+    except TimeoutError as exc:
+        raise _openai_http_error(
+            504,
+            "Local inference request exceeded its configured deadline.",
+            error_type="server_error",
+            code="inference_timeout",
+        ) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -718,4 +748,5 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
             code="inference_error",
         ) from exc
     finally:
-        await _release_model(runtime.scheduler, runtime.lease_name)
+        if runtime is not None:
+            await _release_model(runtime.scheduler, runtime.lease_name)

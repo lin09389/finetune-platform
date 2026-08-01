@@ -58,6 +58,8 @@ class InferenceBackend(ABC):
     """
 
     backend_type: BackendType = None
+    # Backends must opt in only when their native batch methods are real.
+    supports_native_batch: bool = False
 
     def __init__(self, config: dict[str, Any] = None):
         self.config = config or {}

@@ -126,6 +126,46 @@ def test_scheduler_never_unloads_an_active_lease(monkeypatch):
     asyncio.run(exercise())
 
 
+def test_scheduler_release_decrements_reference_without_unloading_cached_model(monkeypatch):
+    class DummyBackend:
+        def __init__(self):
+            self.unloads = 0
+
+        async def load_model(self, path, runtime_policy=None, **kwargs):
+            return True
+
+        async def unload_model(self):
+            self.unloads += 1
+            return True
+
+    async def exercise():
+        scheduler = ModelScheduler()
+        backend = DummyBackend()
+
+        async def get_backend(_backend_name):
+            return backend
+
+        monkeypatch.setattr(scheduler, "get_backend", get_backend)
+        first = await scheduler.acquire_model("cached", "cached", "huggingface")
+        second = await scheduler.acquire_model("cached", "cached", "huggingface")
+        assert first is not None and second is not None
+        assert scheduler.get_model_info("cached").ref_count == 2
+
+        await scheduler.release_model("cached")
+        assert scheduler.get_model_info("cached").ref_count == 1
+        assert "cached" in scheduler.get_loaded_models()
+        assert backend.unloads == 0
+
+        await scheduler.release_model("cached")
+        assert scheduler.get_model_info("cached").ref_count == 0
+        assert "cached" in scheduler.get_loaded_models()
+        assert backend.unloads == 0
+
+    import asyncio
+
+    asyncio.run(exercise())
+
+
 def test_generate_cache_key_separates_lora_variants():
     base = routes.GenerateRequest(
         model="base",

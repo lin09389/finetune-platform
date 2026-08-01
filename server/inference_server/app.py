@@ -128,6 +128,16 @@ async def capabilities():
     from api.inference.routes import list_backends
 
     backend_payload = await list_backends()
+    if hasattr(backend_payload, "model_dump"):
+        backend_data = backend_payload.model_dump()
+    else:
+        backend_data = backend_payload
+    backend_items = backend_data.get("backends", []) if isinstance(backend_data, dict) else []
+    native_batch_by_backend = {
+        str(item.get("id") or item.get("name")): bool(item.get("supports_native_batch", False))
+        for item in backend_items
+        if isinstance(item, dict) and (item.get("id") or item.get("name"))
+    }
     try:
         model_payload = (await list_models()).model_dump()
     except Exception as exc:
@@ -140,11 +150,13 @@ async def capabilities():
             "chat_completions": "/v1/chat/completions",
             "models": "/v1/models",
             "streaming": True,
-            "batch": True,
+            "batch": False,
         },
         "features": {
             "chat": True,
             "streaming": True,
+            "native_batch": any(native_batch_by_backend.values()),
+            "native_batch_by_backend": native_batch_by_backend,
             "tool_calling": tool_features["tool_calling"],
             "tool_calling_by_backend": tool_features["tool_calling_by_backend"],
             "tool_calling_details": tool_features["tool_calling_details"],
@@ -155,7 +167,7 @@ async def capabilities():
             "max_read_timeout_seconds": settings.inference_service_read_timeout_seconds,
             "network_scope": "loopback_or_private_container_network",
         },
-        "backends": backend_payload,
+        "backends": backend_data,
         "models": model_payload.get("data", []),
     }
 

@@ -154,6 +154,14 @@ def _should_use_batching(backend_name: str) -> bool:
     return settings.enable_batching and backend_name != BackendType.CLOUD.value
 
 
+async def _supports_native_batch(scheduler, backend_name: str) -> bool:
+    try:
+        backend = await scheduler.get_backend(backend_name)
+    except Exception:
+        return False
+    return bool(getattr(backend, "supports_native_batch", False))
+
+
 def _should_use_offline_cache(backend_name: str, temperature: float, stream: bool = False) -> bool:
     return backend_name != BackendType.CLOUD.value and not stream and temperature <= 0.3
 
@@ -1508,25 +1516,31 @@ async def list_models(backend: str | None = Query(None, description="后端类�
 async def list_backends():
     """列出可用后端"""
     scheduler = get_scheduler()
+    huggingface_batch = await _supports_native_batch(scheduler, BackendType.HUGGINGFACE.value)
+    ollama_batch = await _supports_native_batch(scheduler, BackendType.OLLAMA.value)
+    llamacpp_batch = await _supports_native_batch(scheduler, BackendType.LLAMACPP.value)
 
     backends = [
         BackendInfo(
             id=BackendType.HUGGINGFACE.value,
             name="HuggingFace (本地模型)",
             available=await scheduler.is_backend_available(BackendType.HUGGINGFACE.value),
-            description="使用下载的 HuggingFace 模型"
+            description="使用下载的 HuggingFace 模型",
+            supports_native_batch=huggingface_batch,
         ),
         BackendInfo(
             id=BackendType.OLLAMA.value,
             name="Ollama",
             available=await scheduler.is_backend_available(BackendType.OLLAMA.value),
-            description="Ollama 本地部署"
+            description="Ollama 本地部署",
+            supports_native_batch=ollama_batch,
         ),
         BackendInfo(
             id=BackendType.LLAMACPP.value,
             name="Llama.cpp (GGUF)",
             available=await scheduler.is_backend_available(BackendType.LLAMACPP.value),
-            description="适合低显存设备的 GGUF 本地推理"
+            description="适合低显存设备的 GGUF 本地推理",
+            supports_native_batch=llamacpp_batch,
         ),
     ]
 

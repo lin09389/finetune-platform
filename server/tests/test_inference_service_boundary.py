@@ -43,7 +43,18 @@ def test_native_inference_capability_contract(monkeypatch):
     monkeypatch.setattr(module.settings, "inference_internal_api_key", "test-internal-key")
 
     async def fake_backends():
-        return {"current": "ollama", "backends": [{"name": "ollama", "available": True}]}
+        return {
+            "current": "ollama",
+            "backends": [
+                {"id": "ollama", "name": "ollama", "available": True, "supports_native_batch": False},
+                {
+                    "id": "huggingface",
+                    "name": "huggingface",
+                    "available": True,
+                    "supports_native_batch": True,
+                },
+            ],
+        }
 
     async def fake_models():
         return SimpleNamespace(model_dump=lambda: {"data": [{"id": "qwen"}]})
@@ -56,12 +67,45 @@ def test_native_inference_capability_contract(monkeypatch):
     payload = response.json()
     assert payload["schema_version"] == "inference.capabilities.v1"
     assert payload["api"]["streaming"] is True
+    assert payload["api"]["batch"] is False
+    assert payload["features"]["native_batch"] is True
+    assert payload["features"]["native_batch_by_backend"] == {
+        "ollama": False,
+        "huggingface": True,
+    }
     assert payload["features"]["tool_calling"] is True
     assert payload["features"]["tool_calling_by_backend"]["ollama"] is True
     assert payload["features"]["tool_calling_by_backend"]["huggingface"] is False
     assert payload["features"]["tool_calling_by_backend"]["llama-cpp"] is False
     assert "llamacpp" not in payload["features"]["tool_calling_by_backend"]
     assert payload["models"] == [{"id": "qwen"}]
+
+
+def test_backend_batch_capability_is_explicit():
+    from api.inference.backends.base import InferenceBackend
+    from api.inference.backends.huggingface import HuggingFaceBackend
+    from api.inference.backends.llama_cpp import LlamaCppBackend
+    from api.inference.backends.ollama_resilient import OllamaResilientBackend
+
+    assert InferenceBackend.supports_native_batch is False
+    assert HuggingFaceBackend.supports_native_batch is True
+    assert OllamaResilientBackend.supports_native_batch is False
+    assert LlamaCppBackend.supports_native_batch is False
+
+
+@pytest.mark.asyncio
+async def test_backend_listing_exposes_real_native_batch_facts(monkeypatch):
+    from api.inference import routes
+    from api.inference.scheduler import ModelScheduler
+
+    scheduler = ModelScheduler()
+    monkeypatch.setattr(scheduler, "is_backend_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(routes, "get_scheduler", lambda: scheduler)
+
+    payload = await routes.list_backends()
+    facts = {backend.id: backend.supports_native_batch for backend in payload.backends}
+
+    assert facts == {"huggingface": True, "ollama": False, "llama-cpp": False}
 
 
 @pytest.mark.asyncio

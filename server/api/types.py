@@ -270,6 +270,7 @@ class BackendInfo(BaseModel):
     name: str = Field(..., description="后端名称")
     available: bool = Field(default=False, description="是否可用")
     description: str = Field(default="", description="描述")
+    supports_native_batch: bool = Field(default=False, description="是否支持原生批量生成")
 
 
 class BackendListResponse(BaseModel):

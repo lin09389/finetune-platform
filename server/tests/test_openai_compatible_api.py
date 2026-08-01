@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -368,6 +369,50 @@ def test_model_load_exception_fails_before_stream_headers(runtime):
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "model_load_failed"
+
+
+def test_non_stream_deadline_covers_generation_and_releases_reference(runtime):
+    backend, scheduler, _ = runtime
+
+    async def slow_chat(messages, config):
+        await asyncio.sleep(0.05)
+        return backend.result
+
+    backend.chat = slow_chat
+    with patch(
+        "api.inference.openai_routes.get_settings",
+        return_value=SimpleNamespace(inference_service_read_timeout_seconds=0.01),
+    ):
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "mock-model", "messages": [{"role": "user", "content": "Hello"}]},
+        )
+
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "inference_timeout"
+    assert scheduler.released == ["mock-model"]
+
+
+def test_non_stream_deadline_covers_model_acquisition(runtime):
+    _, scheduler, _ = runtime
+
+    async def slow_acquire(model_name, model_path, backend_name, **kwargs):
+        await asyncio.sleep(0.05)
+        return SimpleNamespace(name=model_name)
+
+    scheduler.acquire_model = slow_acquire
+    with patch(
+        "api.inference.openai_routes.get_settings",
+        return_value=SimpleNamespace(inference_service_read_timeout_seconds=0.01),
+    ):
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "mock-model", "messages": [{"role": "user", "content": "Hello"}]},
+        )
+
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "inference_timeout"
+    assert scheduler.released == []
 
 
 def test_active_runtime_selection_resolves_duplicate_raw_model(runtime):

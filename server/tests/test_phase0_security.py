@@ -529,6 +529,7 @@ def test_vram_precheck_passes_requested_admission_bytes(monkeypatch):
 
     monkeypatch.setattr(model_loader, "get_available_memory", lambda: 8.0)
     monkeypatch.setattr(model_loader, "_estimate_vram_required", lambda _config: 1.5)
+    monkeypatch.setattr(gpu_coordination, "assert_training_gpu_available", lambda: None)
 
     def capture_claim(**kwargs):
         captured.update(kwargs)
