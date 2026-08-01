@@ -126,6 +126,28 @@ Run broader non-integration backend tests if the focused suites pass and the ins
 4. `fix(inference): enforce truthful capabilities and deadlines`
 5. `docs(backend): record resilience acceptance`
 
+## Wave 5 acceptance record
+
+Baseline and wave commits (the worktree remains detached from `master`):
+
+| Boundary | Commit | Measured result |
+|---|---|---|
+| Baseline | `b9356bee1a5cff9e267c068bfde2bdb90f4584ce` | 118 collected; 117 passed, 1 known failure at `test_training_pipeline_cleanup_releases_gpu_lease` because its fake context lacks `settings` |
+| Wave 1 | `9c8b69cfd73d3035292e2602911a65a7523623b4` | Focused inference/training/dataset suite: 78 passed |
+| Wave 2 | `daaabef4b2705df9b33ec8988eb5b726e9a0a4e6` | Focused queue/evaluation suite: 24 passed |
+| Wave 3 | `95d4aeaa3b3d6b790063a281d4aa2e5db7046dd4` | GPU contention, legacy migration, owner guard, and requested-bytes tests: 4 passed |
+| Wave 4 | `1ff76f8723d013de954cd8c4bf3be61c4ca7c561` | OpenAI/service-boundary/routes suite: 46 passed |
+| Wave 5 | this documentation commit | See the final commit hash reported with this commit; no runtime files are changed in this wave |
+
+Final focused verification:
+
+- `test_inference_engine.py test_training.py test_training_queue.py test_datasets.py test_integration_evaluation.py test_phase0_security.py`: 130 collected; 129 passed, 1 known baseline failure at `test_training_pipeline_cleanup_releases_gpu_lease` (`SimpleNamespace.settings` missing)
+- `test_openai_compatible_api.py test_inference_service_boundary.py test_inference_routes.py`: 46 passed
+- `git diff --check`: passed
+- `py_compile` over changed Python production modules: passed
+- The plan's ruff command did not pass: 49 findings remain in the requested scope, including pre-existing backend/schema/import/style findings; no new finding was reported on the changed lines
+- Broader non-integration backend validation was not run; heavy GPU/native inference and e2e coverage remain environment-dependent
+
 ## Explicit non-goals
 
 - No repository-wide JSON-to-SQLite migration.
