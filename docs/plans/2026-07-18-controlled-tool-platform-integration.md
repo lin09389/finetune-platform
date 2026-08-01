@@ -557,3 +557,54 @@ Task 9A-9D-1 landed (commits `4e6faea`..`29d80b1`):
 - Refresh/restart preserves plan, phase, work units, catalog binding, and evidence.
 - A rollback switch affects only new sessions and does not reinterpret running sessions.
 - Train/Hybrid continue to operate as before until separately migrated.
+
+## Status (2026-08-01) — Task 12I-B final joint acceptance
+
+Task 12 typed WorkUnit orchestration is accepted at the focused-scope level on
+the worktree snapshot `741663162df3bfa5f34b07db8ac7c874091256f2`. The complete
+Task 12 implementation chain is:
+
+`d4353f3ec9a645460a332aae3cf753602dae0bcb`,
+`23bde96fddcae56ede58814ed19fb9c8f78c6e5b`,
+`f78a826eaa2508192773b7b8ea017fe02a719023`,
+`af4fd992ef12cb433d91c935c03c88267d5a3eea`,
+`b89e20ec493b1d74e2f181b1f5f9962350d4c51e`,
+`51bc751d572dcbb5e719b6f79cecea2fce3d64a0`,
+`304931f63b3e9d5e98e634aa07cdb570d19707ae`,
+`46307e97a108aa4f50259d309c52b2be832ce56b`,
+`86f787c8895d8acf6035467e5530327d55bfc90f`,
+`7c97315d27a8a4b599a4a4629913570bf2def6dd`, and
+`2903dd90bf703f37d331cf9b585aec3de62a5d52`.
+
+Acceptance evidence:
+
+- The required focused backend command passed 265 tests.
+- Adjacent regression passed 80 tests using the current checkout's
+  `test_agent_session_tool_trust.py`, `test_agent_controlled_build_cutover.py`,
+  and `test_agent_session_background_task_manager.py` names. The shorter
+  `test_agent_tool_trust.py` and `test_agent_controlled_cutover.py` paths do
+  not exist in this checkout.
+- The complete WorkUnit event-contract file passed 4 tests; the targeted mode,
+  architecture, and compatibility checks passed 9 tests.
+- `AgentWorkbenchRuntime.test.tsx` and `CodingAgentGoldenPath.test.tsx`
+  passed 70 tests. `npm run typecheck` and `npm run build` passed, including
+  bundle budget (`vendor-ui` 363.4/430 KiB gzip; `vendor-react` 49.6/60;
+  `vendor-charts` 102.8/120; `AgentWorkbenchRoute` 41.8/45; `ChatNew`
+  69.1/100).
+- Precise Task 12 production/test files passed Ruff, and the Task 12
+  production Python files passed `py_compile`; `git diff --check` passed.
+  The package-wide `server/agent_session` Ruff invocation reported 11
+  pre-existing diagnostics in `agent_registry.py`, `multi_file.py`,
+  `permission.py`, `session_progress.py`, and `task_scope.py`; they were not
+  expanded into this acceptance.
+
+No production code was changed during this final acceptance; only this record,
+the Task 12 plan record, and the engineering-loop record are being updated.
+Task 13 was not started. Dedicated WorkUnit DAG UI, task-level Git worktrees,
+sandbox execution, and Tool Runtime Worker remain out of scope.
+
+Rollback remains limited to new Controlled Build sessions: disable typed
+WorkUnit orchestration and omit `phase_boundary_driver=typed_work_unit.v1`,
+retain the Controlled Gateway parent-only path, leave running sessions and
+durable WorkUnit history unchanged, and never silently restore model-visible
+delegation tools inside an already active typed WorkUnit session.

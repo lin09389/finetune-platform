@@ -38,3 +38,29 @@ Run the focused checks from the repository root:
 Set-Location client
 npx vitest run src/test/CodingDiffReviewGoldenPath.test.tsx --reporter=basic
 ```
+
+## Task 12I-B acceptance record (2026-08-01)
+
+The typed WorkUnit orchestration acceptance was run from the dedicated
+worktree at commit `741663162df3bfa5f34b07db8ac7c874091256f2`. The required
+Task 12A through 12I-A commits were present in its history. The focused
+backend suite passed 265 tests, the adjacent permission/autonomy/tool-trust/
+cutover/background-manager suite passed 80 tests, and the complete WorkUnit
+event-contract file passed 4 tests. The targeted compatibility and architecture
+checks for Legacy, Shadow, Train, Hybrid, active typed delegation filtering,
+single-loop enforcement, and legacy `async_subtask_*` compatibility passed 9
+tests.
+
+The Workbench and Coding Golden Path Vitest run passed 70 tests. TypeScript
+typecheck and the production build passed; the build also ran the existing
+bundle budget gate. The event contract remains versioned and display-safe,
+with stable IDs, recursively safe payloads, bounded evidence/artifact refs,
+and unknown events retained by the Workbench's generic projection path. No
+dedicated WorkUnit DAG UI was added.
+
+The acceptance used the repository's existing offline/fake-model boundaries;
+it does not claim hosted-model quality or replace a full repository-wide test
+run. The package-wide `server/agent_session` Ruff command still reports 11
+pre-existing diagnostics outside the Task 12 file set; the precise Task 12
+production/test file set is clean. Task-level worktrees, sandbox execution,
+Tool Runtime Worker, Train/Hybrid migration, and Task 13 remain deferred.

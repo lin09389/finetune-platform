@@ -559,6 +559,77 @@ git add server client/src/test docs/coding-agent-engineering-loop.md docs/plans/
 git commit -m "docs(agent): complete typed work unit orchestration"
 ```
 
+## Task 12I-B actual acceptance record (2026-08-01)
+
+### Snapshot and implementation history
+
+Acceptance started from a clean detached worktree at
+`741663162df3bfa5f34b07db8ac7c874091256f2`. The required baseline commits
+`304931f63b3e9d5e98e634aa07cdb570d19707ae`,
+`46307e97a108aa4f50259d309c52b2be832ce56b`,
+`86f787c8895d8acf6035467e5530327d55bfc90f`,
+`7c97315d27a8a4b599a4a4629913570bf2def6dd`, and
+`2903dd90bf703f37d331cf9b585aec3de62a5d52` were present. The full Task 12
+implementation chain is recorded in the controlled-tool integration plan.
+
+### Verification results
+
+All commands below used the main project Python environment at
+`C:\Users\JHJ\Desktop\finetune-platform\.venv\Scripts\python.exe`. The
+focused backend command in Step 2 passed **265 tests**. The adjacent command
+passed **80 tests**:
+
+```powershell
+C:\Users\JHJ\Desktop\finetune-platform\.venv\Scripts\python.exe -m pytest server/tests/test_agent_work_unit.py server/tests/test_agent_work_unit_repository.py server/tests/test_agent_subagent_orchestrator.py server/tests/test_agent_async_subagents.py server/tests/test_agent_session_deepagents_runtime.py server/tests/test_agent_session_deepagents_events.py server/tests/test_agent_phase_controller.py server/tests/test_agent_tool_runtime_binding.py server/tests/test_agent_execution_plan_recovery.py server/tests/test_agent_goal_plan.py server/tests/test_tool_platform_architecture.py -q
+
+C:\Users\JHJ\Desktop\finetune-platform\.venv\Scripts\python.exe -m pytest server/tests/test_agent_permission.py server/tests/test_agent_autonomy_mode.py server/tests/test_agent_session_tool_trust.py server/tests/test_agent_controlled_build_cutover.py server/tests/test_agent_session_background_task_manager.py -q
+```
+
+The current checkout uses `test_agent_session_tool_trust.py` and
+`test_agent_controlled_build_cutover.py`; the shorter names in the original
+outline are not tracked files. The full `test_agent_work_unit_events.py` file
+passed **4 tests**. The targeted Legacy/Shadow/Train/Hybrid, typed activation,
+single-loop, child-delegation, and legacy async-subtask compatibility command
+passed **9 tests**.
+
+In `client`, the requested Workbench/Golden Path run passed **70 tests**;
+`npm run typecheck` passed; and `npm run build` passed with the existing bundle
+budget check. The build reported all five budgeted chunks under threshold:
+`vendor-ui` 363.4/430 KiB gzip, `vendor-react` 49.6/60, `vendor-charts`
+102.8/120, `AgentWorkbenchRoute` 41.8/45, and `ChatNew` 69.1/100. The
+worktree temporarily junctioned `client/node_modules` to the main project's
+existing dependency directory for these checks, then removed the junction;
+no dependency was installed or copied.
+
+The precise Task 12 production/test file set passed Ruff, and all Task 12
+production Python files passed `py_compile`. `git diff --check` passed. The
+broader `ruff check server/agent_session server/tests/test_agent_work_unit.py
+server/tests/test_agent_subagent_orchestrator.py` command reported 11 known
+pre-existing diagnostics outside the precise Task 12 file set:
+`agent_registry.py`, `multi_file.py`, `permission.py`, `session_progress.py`,
+and `task_scope.py`. Those unrelated debts were not modified.
+
+### Acceptance boundary and limitations
+
+The tests confirm deterministic Goal Plan → WorkUnit persistence → scoped
+DeepAgents child/parent execution → Review/Deliver → recovery/cancellation/
+event projection behavior in the tested SQLite/runtime composition. Versioned
+WorkUnit events use stable IDs, recursive safe serialization, safe evidence and
+artifact references, and preserve `async_subtask_*` compatibility; the existing
+Workbench generic fallback handles unknown event kinds. Legacy, Shadow, Train,
+and Hybrid behavior remained covered and green. No production code was changed
+for this final acceptance; only fact-record documentation is in scope.
+
+This is not a repository-wide test run or hosted-model quality evaluation.
+The dedicated WorkUnit DAG UI, task-level worktrees, sandbox execution, Tool
+Runtime Worker, and Task 13 were **not delivered and Task 13 was not started**.
+
+Rollback is limited to new Controlled Build runs: disable typed orchestration,
+omit `phase_boundary_driver=typed_work_unit.v1`, retain Controlled Gateway
+parent-only execution, leave running sessions and durable WorkUnit history
+readable, and never silently restore model-visible delegation tools inside an
+already active typed WorkUnit session.
+
 ## Rollback
 
 Rollback affects only new Controlled Build runs:
