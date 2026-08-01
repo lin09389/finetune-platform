@@ -11,6 +11,7 @@ import {
 } from '@ant-design/icons';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Tag, Tooltip, message } from 'antd';
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import styles from './TrainingDashboard.module.css';
 import type { TrainingProgress as TrainingProgressType } from '../../../types';
 import { usePolling } from '../../../hooks/usePolling';
@@ -83,6 +84,7 @@ const AnimatedValue = ({ value, className }: { value: string; className?: string
 
 const TerminalStream = React.memo(({ logs = [] }: { logs: string[] }) => {
   const terminalRef = useRef<HTMLDivElement>(null);
+  const virtuosoRef = useRef<VirtuosoHandle>(null);
   const htmlCache = useRef<Map<string, string>>(new Map());
   const counterRef = useRef(0);
   const keysRef = useRef<number[]>([]);
@@ -127,7 +129,9 @@ const TerminalStream = React.memo(({ logs = [] }: { logs: string[] }) => {
     }, []);
   }, [logs, filter]);
 
-  // Auto-scroll unless paused
+  // Auto-scroll to bottom when new logs arrive (unless paused).
+  // Virtuoso's followOutput handles the streaming-follow behavior; the
+  // scrollTop fallback covers the empty/placeholder state.
   useEffect(() => {
     if (!paused && terminalRef.current) {
       terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
@@ -207,13 +211,20 @@ const TerminalStream = React.memo(({ logs = [] }: { logs: string[] }) => {
       </div>
       <div className={styles.terminalBody} ref={terminalRef} role="log" aria-live="polite" aria-label="训练日志">
         {filteredIndices.length > 0 ? (
-          filteredIndices.map(i => (
-            <div
-              key={keysRef.current[i]}
-              className={styles.logLine}
-              dangerouslySetInnerHTML={{ __html: htmls[i] ?? '' }}
-            />
-          ))
+          <Virtuoso
+            ref={virtuosoRef}
+            data={filteredIndices}
+            computeItemKey={(_, i) => keysRef.current[i] ?? i}
+            followOutput={!paused ? 'auto' : false}
+            increaseViewportBy={200}
+            style={{ height: '100%' }}
+            itemContent={(_, i) => (
+              <div
+                className={styles.logLine}
+                dangerouslySetInnerHTML={{ __html: htmls[i] ?? '' }}
+              />
+            )}
+          />
         ) : (
           <div className={styles.logLine}>
             {logs.length === 0 ? '$ 等待训练进程...' : `无 ${filter} 级别日志`}

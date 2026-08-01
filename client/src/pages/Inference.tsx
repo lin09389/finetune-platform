@@ -6,7 +6,7 @@ import {
   SwapOutlined,
 } from '@ant-design/icons';
 import { Alert, Badge, Button, Col, Divider, Input, Row, Select, Slider, Space, Tag, Switch } from 'antd';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import GlassCard from '../components/shared/GlassCard';
 import PageHeader from '../components/shared/PageHeader';
 import StatusState from '../components/shared/StatusState';
@@ -14,10 +14,10 @@ import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
 import VersionComparisonChat from '../components/shared/VersionComparisonChat';
 import { useRuntimeContext } from '../runtime/RuntimeContext';
 import {
-  getPerformanceRecommendations,
   streamInference,
   switchBackend,
 } from '../services/api';
+import { usePerformanceRecommendations } from '../services/queries';
 import { notify } from '../utils/notify';
 import styles from './Inference.module.css';
 
@@ -46,19 +46,15 @@ export default function Inference() {
   const [currentBackend, setCurrentBackend] = useState<string>(
     observed.inference.currentBackend || 'huggingface',
   );
-  const [performanceContext, setPerformanceContext] = useState<PerformanceRecommendations | null>(null);
+  // react-query 管理性能建议的拉取/缓存；失败时返回 null（与原 .catch 语义一致）。
+  const performanceQuery = usePerformanceRecommendations();
+  const performanceContext = (performanceQuery.data ?? null) as PerformanceRecommendations | null;
   const [comparisonMode, setComparisonMode] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  const loadPerformance = useCallback(async () => {
-    const recommendations = await getPerformanceRecommendations().catch(() => null);
-    setPerformanceContext(recommendations as PerformanceRecommendations | null);
-  }, []);
-
   useEffect(() => {
     void refreshInference();
-    void loadPerformance();
-  }, [backendStatus, refreshInference, loadPerformance]);
+  }, [backendStatus, refreshInference]);
 
   // 卸载时中止在途流式推理，避免向已卸载组件 setState
   useEffect(() => {

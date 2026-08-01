@@ -2,12 +2,15 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import History from '../pages/History';
+import { withQueryClient } from './queryTestUtils';
 
 const renderHistory = (props?: { mode?: 'history' | 'compare' }) =>
   render(
-    <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-      <History {...(props ?? {})} />
-    </MemoryRouter>,
+    withQueryClient(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <History {...(props ?? {})} />
+      </MemoryRouter>,
+    ),
   );
 
 const mockUseAppStore = vi.hoisted(() => vi.fn());
@@ -68,6 +71,25 @@ vi.mock('recharts', async () => {
         : children
     ),
   };
+});
+
+vi.mock('react-virtuoso', () => {
+  const React = require('react');
+  function MockVirtuoso({
+    data,
+    itemContent,
+    totalCount,
+  }: {
+    data?: unknown[];
+    itemContent?: (index: number, item: unknown) => React.ReactNode;
+    totalCount?: number;
+  }) {
+    const items = data || Array.from({ length: totalCount || 0 }, (_, index) => index);
+    return React.createElement('div', null, items.map((item, index) =>
+      React.createElement('div', { key: index }, itemContent?.(index, item)),
+    ));
+  }
+  return { Virtuoso: MockVirtuoso, VirtuosoGrid: MockVirtuoso };
 });
 
 describe('History page', () => {

@@ -10,24 +10,25 @@ import {
 import { Drawer, Popconfirm, Progress, Space, Tag } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { VirtuosoGrid } from 'react-virtuoso';
 import { useShallow } from 'zustand/react/shallow';
 import EmptyState from '../components/shared/EmptyState';
 import GlassCard from '../components/shared/GlassCard';
 import JSONDataEditor from '../components/shared/JSONDataEditor';
 import { SkeletonCard } from '../components/shared/LoadingState';
-import { FadeInSection, MotionItem, MotionList } from '../components/shared/MotionWrapper';
+import { FadeInSection } from '../components/shared/MotionWrapper';
 import PageHeader from '../components/shared/PageHeader';
 import { useOperation } from '../hooks/useOperation';
 import {
   analyzeDataset,
   deleteDataset,
   getApiErrorMessage,
-  getDatasetList,
   previewDataset,
   splitDataset,
   transformDataset,
   uploadDataset,
 } from '../services/api';
+import { useDatasets, useInvalidateDatasets } from '../services/queries';
 import { useAppStore } from '../store/appStore';
 import type { DatasetAnalysisResult, DatasetInfo } from '../types';
 import { notify } from '../utils/notify';
@@ -45,7 +46,16 @@ export default function DatasetManager() {
     })),
   );
   const operation = useOperation();
-  const [loading, setLoading] = useState(false);
+  // react-query 负责拉取/缓存/失效；成功后同步到 appStore 供其他页面共享。
+  const datasetsQuery = useDatasets();
+  const invalidateDatasets = useInvalidateDatasets();
+  useEffect(() => {
+    if (datasetsQuery.data) setDatasets(datasetsQuery.data);
+  }, [datasetsQuery.data, setDatasets]);
+  // 操作态（上传/删除等本地 loading，独立于列表查询的 loading）。
+  const [actionLoading, setActionLoading] = useState(false);
+  // 列表骨架屏：初次加载或后台 refetch 或操作中均显示。
+  const loading = datasetsQuery.isFetching || actionLoading;
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [previewVisible, setPreviewVisible] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -59,22 +69,10 @@ export default function DatasetManager() {
   const [analysisDatasetName, setAnalysisDatasetName] = useState('');
   const [analysisDatasetId, setAnalysisDatasetId] = useState('');
 
-  const fetchDatasets = useCallback(async () => {
-    if (backendStatus !== 'connected') return;
-    setLoading(true);
-    try {
-      const list = await getDatasetList();
-      setDatasets(list);
-    } catch (error) {
-      notify.error('获取数据集列表失败');
-    } finally {
-      setLoading(false);
-    }
-  }, [backendStatus, setDatasets]);
-
-  useEffect(() => {
-    void fetchDatasets();
-  }, [fetchDatasets]);
+  // 刷新数据集列表：失效后 react-query 自动重新拉取。
+  const refreshDatasets = useCallback(() => {
+    void invalidateDatasets();
+  }, [invalidateDatasets]);
 
   const handleSelectFile = async () => {
     if (window.electronAPI) {
@@ -83,7 +81,7 @@ export default function DatasetManager() {
       ]);
       if (filePath) {
         try {
-          setLoading(true);
+          setActionLoading(true);
           setUploadProgress(0);
           const fileData = await window.electronAPI.readFile(filePath);
           if (!fileData) {
@@ -95,11 +93,11 @@ export default function DatasetManager() {
           const result = await uploadDataset(file, undefined, undefined, setUploadProgress);
           notify.success('数据集上传成功');
           addDataset(result);
-          void fetchDatasets();
+          refreshDatasets();
         } catch (error: unknown) {
           notify.error(getApiErrorMessage(error, '数据集上传失败'));
         } finally {
-          setLoading(false);
+          setActionLoading(false);
           setUploadProgress(null);
         }
       }
@@ -112,16 +110,16 @@ export default function DatasetManager() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      setLoading(true);
+      setActionLoading(true);
       setUploadProgress(0);
       const result = await uploadDataset(file, undefined, undefined, setUploadProgress);
       notify.success('数据集上传成功');
       addDataset(result);
-      void fetchDatasets();
+      refreshDatasets();
     } catch (error: unknown) {
       notify.error(getApiErrorMessage(error, '数据集上传失败'));
     } finally {
-      setLoading(false);
+      setActionLoading(false);
       setUploadProgress(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
@@ -143,7 +141,7 @@ export default function DatasetManager() {
       },
     );
     if (!deleted) {
-      void fetchDatasets();
+      refreshDatasets();
     }
   };
 
@@ -211,7 +209,7 @@ export default function DatasetManager() {
         task_goal: taskGoal,
       });
       notify.success(`已导出 ${result.sample_count} 条标准训练样本`);
-      void fetchDatasets();
+      refreshDatasets();
     } catch (error: unknown) {
       notify.error(getApiErrorMessage(error, '转换失败'));
     }
@@ -269,74 +267,72 @@ export default function DatasetManager() {
             : '大型';
 
     return (
-      <MotionItem layout key={record.id}>
-        <GlassCard className={styles.datasetCard}>
-          <div
-            className={styles.neonStripe}
-            style={
-              { '--stripe-color': getDatasetStripeColor(record.format) } as React.CSSProperties
-            }
-          />
-          <div className={styles.cardHeader}>
-            <h3 className={styles.cardTitle}>{record.name}</h3>
-            <span className={`${styles.cardFormat} ${styles[record.format] || ''}`}>
-              {record.format}
-            </span>
-          </div>
+      <GlassCard className={styles.datasetCard}>
+        <div
+          className={styles.neonStripe}
+          style={
+            { '--stripe-color': getDatasetStripeColor(record.format) } as React.CSSProperties
+          }
+        />
+        <div className={styles.cardHeader}>
+          <h3 className={styles.cardTitle}>{record.name}</h3>
+          <span className={`${styles.cardFormat} ${styles[record.format] || ''}`}>
+            {record.format}
+          </span>
+        </div>
 
-          <div className={styles.metricsRow}>
-            <div className={styles.metric}>
-              <div className={styles.metricLabel}>样本数</div>
-              <div className={styles.metricValue}>{record.samples.toLocaleString()}</div>
-            </div>
-            <div className={styles.metric}>
-              <div className={styles.metricLabel}>大小</div>
-              <div className={styles.metricValue}>{formatSize(record.size)}</div>
-            </div>
+        <div className={styles.metricsRow}>
+          <div className={styles.metric}>
+            <div className={styles.metricLabel}>样本数</div>
+            <div className={styles.metricValue}>{record.samples.toLocaleString()}</div>
           </div>
+          <div className={styles.metric}>
+            <div className={styles.metricLabel}>大小</div>
+            <div className={styles.metricValue}>{formatSize(record.size)}</div>
+          </div>
+        </div>
 
-          <div className={styles.healthScore}>
-            <div className={styles.sizeScoreHeader}>
-              <span className={styles.metricLabel}>数据集规模参考</span>
-              <span className={styles.sizeBadge}>{sizeLabel}</span>
-            </div>
-            <div className={styles.healthBar}>
-              <div className={styles.sizeBarFill} style={{ width: `${sizePercent}%` }} />
-            </div>
+        <div className={styles.healthScore}>
+          <div className={styles.sizeScoreHeader}>
+            <span className={styles.metricLabel}>数据集规模参考</span>
+            <span className={styles.sizeBadge}>{sizeLabel}</span>
           </div>
+          <div className={styles.healthBar}>
+            <div className={styles.sizeBarFill} style={{ width: `${sizePercent}%` }} />
+          </div>
+        </div>
 
-          <div className={styles.cardActions}>
-            <button className={styles.actionBtn} onClick={() => handleAnalyze(record)}>
-              <BarChartOutlined /> 分析
+        <div className={styles.cardActions}>
+          <button className={styles.actionBtn} onClick={() => handleAnalyze(record)}>
+            <BarChartOutlined /> 分析
+          </button>
+          <button className={styles.actionBtn} onClick={() => handlePreview(record.id)}>
+            <EyeOutlined /> 预览
+          </button>
+          <button
+            className={`${styles.actionBtn} ${!isElectron ? styles.actionBtnDisabled : ''}`}
+            onClick={() => handleOpenFolder(record.path)}
+            disabled={!isElectron}
+            title={!isElectron ? '仅支持桌面端（Electron）' : '在文件管理器中打开目录'}
+          >
+            <FolderOpenOutlined /> 打开
+          </button>
+          <Popconfirm
+            title="确认删除？"
+            onConfirm={() => handleDelete(record.id)}
+            okText="删除"
+            cancelText="取消"
+            okButtonProps={{
+              danger: true,
+              loading: operation.isRunning(`delete-dataset:${record.id}`),
+            }}
+          >
+            <button className={`${styles.actionBtn} ${styles.danger}`}>
+              <DeleteOutlined />
             </button>
-            <button className={styles.actionBtn} onClick={() => handlePreview(record.id)}>
-              <EyeOutlined /> 预览
-            </button>
-            <button
-              className={`${styles.actionBtn} ${!isElectron ? styles.actionBtnDisabled : ''}`}
-              onClick={() => handleOpenFolder(record.path)}
-              disabled={!isElectron}
-              title={!isElectron ? '仅支持桌面端（Electron）' : '在文件管理器中打开目录'}
-            >
-              <FolderOpenOutlined /> 打开
-            </button>
-            <Popconfirm
-              title="确认删除？"
-              onConfirm={() => handleDelete(record.id)}
-              okText="删除"
-              cancelText="取消"
-              okButtonProps={{
-                danger: true,
-                loading: operation.isRunning(`delete-dataset:${record.id}`),
-              }}
-            >
-              <button className={`${styles.actionBtn} ${styles.danger}`}>
-                <DeleteOutlined />
-              </button>
-            </Popconfirm>
-          </div>
-        </GlassCard>
-      </MotionItem>
+          </Popconfirm>
+        </div>
+      </GlassCard>
     );
   };
 
@@ -396,9 +392,13 @@ export default function DatasetManager() {
           <SkeletonCard count={3} />
         </div>
       ) : datasets.length ? (
-        <MotionList layout className={styles.bentoGrid}>
-          {datasets.map(renderDatasetCard)}
-        </MotionList>
+        <VirtuosoGrid
+          data={datasets}
+          computeItemKey={(_, record) => record.id}
+          itemContent={(_, record) => renderDatasetCard(record)}
+          listClassName={styles.bentoGrid}
+          style={{ height: '100%' }}
+        />
       ) : (
         <EmptyState
           type="data"

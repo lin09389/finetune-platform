@@ -16,9 +16,10 @@ import {
 } from 'antd';
 import { useEffect, useMemo, useState, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Virtuoso } from 'react-virtuoso';
 import PageHeader from '../components/shared/PageHeader';
 import GlassCard from '../components/shared/GlassCard';
-import { MotionList, MotionItem, CountUp, MotionCard, MotionButton, FadeInSection } from '../components/shared/MotionWrapper';
+import { MotionItem, CountUp, MotionCard, MotionButton, FadeInSection } from '../components/shared/MotionWrapper';
 import StatusBadge, { StatusType } from '../components/shared/StatusBadge';
 import EmptyState from '../components/shared/EmptyState';
 import styles from './Evaluation.module.css';
@@ -598,10 +599,13 @@ export default function Evaluation() {
                     <span style={{ fontWeight: 500 }}>评估历史</span>
                 </div>
                 <div style={{ flex: 1, overflowY: 'auto', padding: '12px 16px' }}>
-                    <Spin spinning={historyLoading}>
+                        <Spin spinning={historyLoading}>
                         {historyRuns.length > 0 ? (
-                            <MotionList>
-                                {historyRuns.map((item) => {
+                            <Virtuoso
+                                data={historyRuns}
+                                computeItemKey={(_, item) => item.run_id}
+                                style={{ height: '100%' }}
+                                itemContent={(_, item) => {
                                     const isSelected = run?.run_id === item.run_id;
                                     let statusType: StatusType = 'info';
                                     if (item.status === 'completed' || item.status === 'completed_with_warnings') statusType = 'success';
@@ -663,8 +667,8 @@ export default function Evaluation() {
                                             </div>
                                         </MotionItem>
                                     );
-                                })}
-                            </MotionList>
+                                }}
+                            />
                         ) : (
                             <EmptyState
                                 description="暂无评估历史，点击右上角开始您的第一次测试吧"

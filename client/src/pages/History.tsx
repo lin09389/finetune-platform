@@ -26,6 +26,7 @@ import {
 } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { VirtuosoGrid } from 'react-virtuoso';
 import EmptyState from '../components/shared/EmptyState';
 import GlassCard from '../components/shared/GlassCard';
 import { useOperation } from '../hooks/useOperation';
@@ -43,11 +44,11 @@ import glassStyles from '../components/shared/GlassCard.module.css';
 import { MotionItem, MotionList } from '../components/shared/MotionWrapper';
 import PageHeader from '../components/shared/PageHeader';
 import { getApiErrorMessage, mergeLora } from '../services/api';
+import { useTrainingHistory, useInvalidateTrainingHistory } from '../services/queries';
 import {
   cleanupTrainingCheckpoints,
   compareTrainingCheckpoints,
   getTrainingCheckpoints,
-  getTrainingHistory,
   getTrainingTaskMetricsV2,
   resumeTraining,
 } from '../services/trainingApi';
@@ -188,7 +189,16 @@ export default function History({ mode = 'history' }: HistoryProps) {
       setIsTraining: state.setIsTraining,
     })));
   const [mergeForm] = Form.useForm();
-  const [loading, setLoading] = useState(false);
+  // react-query 负责拉取/缓存/失效；成功后同步到 appStore 供其他页面共享。
+  const historyQuery = useTrainingHistory();
+  const invalidateHistory = useInvalidateTrainingHistory();
+  useEffect(() => {
+    if (historyQuery.data) setTrainingRecords(historyQuery.data);
+  }, [historyQuery.data, setTrainingRecords]);
+  const loading = historyQuery.isFetching;
+  const refreshRecords = useCallback(() => {
+    void invalidateHistory();
+  }, [invalidateHistory]);
   const [selectedRecord, setSelectedRecord] = useState<TrainingRecord | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
@@ -225,22 +235,6 @@ export default function History({ mode = 'history' }: HistoryProps) {
     autoCompareIdsRef.current = defaultCompareIds;
     setCompareIds(defaultCompareIds);
   }, [compareIds, mode, trainingRecords]);
-
-  const loadRecords = useCallback(async () => {
-    setLoading(true);
-    try {
-      const records = await getTrainingHistory();
-      setTrainingRecords(records);
-    } catch (error: unknown) {
-      message.error(getApiErrorMessage(error, '加载训练历史失败'));
-    } finally {
-      setLoading(false);
-    }
-  }, [setTrainingRecords]);
-
-  useEffect(() => {
-    void loadRecords();
-  }, [loadRecords]);
 
   const isEligibleForMerge = (record: TrainingRecord | null) =>
     Boolean(
@@ -826,7 +820,7 @@ export default function History({ mode = 'history' }: HistoryProps) {
       await resumeTraining(selectedRecord.id, checkpointName);
       setIsTraining(true);
       message.success(`已从 ${checkpointName} 恢复训练`);
-      await loadRecords();
+      refreshRecords();
     } catch (error: unknown) {
       message.error(getApiErrorMessage(error, '恢复训练失败'));
     } finally {
@@ -921,7 +915,7 @@ export default function History({ mode = 'history' }: HistoryProps) {
               </Button>
               <Button
                 icon={<ReloadOutlined />}
-                onClick={() => void loadRecords()}
+                onClick={refreshRecords}
                 loading={loading}
               >
                 刷新
@@ -933,7 +927,9 @@ export default function History({ mode = 'history' }: HistoryProps) {
       </MotionItem>
 
       <MotionItem className={styles.tableCard}>
-        {sortRecentFirst(trainingRecords).length === 0 ? (
+        {(() => {
+          const sortedRecords = sortRecentFirst(trainingRecords);
+          return sortedRecords.length === 0 ? (
           <div className={glassStyles.glassCard}>
             <EmptyState
               type="data"
@@ -942,8 +938,12 @@ export default function History({ mode = 'history' }: HistoryProps) {
             />
           </div>
         ) : (
-          <div className={styles.historyGrid}>
-            {sortRecentFirst(trainingRecords).map((record) => {
+          <VirtuosoGrid
+            data={sortedRecords}
+            computeItemKey={(_, record) => record.id}
+            listClassName={styles.historyGrid}
+            style={{ height: '100%' }}
+            itemContent={(_, record) => {
               const finalLoss = record.finalLoss !== undefined && record.finalLoss !== null ? record.finalLoss.toFixed(4) : '-';
               let stripeColor = 'var(--text-tertiary)';
               if (record.status === 'completed') stripeColor = 'var(--success)';
@@ -954,7 +954,7 @@ export default function History({ mode = 'history' }: HistoryProps) {
               const isDisabled = compareIds.length >= maxCompareRecords && !isChecked;
 
               return (
-                <GlassCard key={record.id} className={styles.historyCard}>
+                <GlassCard className={styles.historyCard}>
                   <div className={styles.neonStripe} style={{ '--stripe-color': stripeColor } as React.CSSProperties} />
 
                   <div className={styles.cardHeader}>
@@ -1034,9 +1034,10 @@ export default function History({ mode = 'history' }: HistoryProps) {
                   </div>
                 </GlassCard>
               );
-            })}
-          </div>
-        )}
+            }}
+          />
+        );
+        })()}
       </MotionItem>
 
       <Drawer

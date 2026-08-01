@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { withQueryClient } from './queryTestUtils';
 
 const mockUseAppStore = vi.hoisted(() => vi.fn());
 const mockUseRuntimeContext = vi.hoisted(() => vi.fn());
@@ -261,7 +262,8 @@ vi.mock('react-virtuoso', () => {
     const items = data || Array.from({ length: totalCount || 0 }, (_, index) => index);
     return <div>{items.map((item, index) => <div key={index}>{itemContent?.(index, item)}</div>)}</div>;
   }
-  return { Virtuoso: MockVirtuoso };
+  // VirtuosoGrid shares the same data/itemContent contract; reuse the mock impl.
+  return { Virtuoso: MockVirtuoso, VirtuosoGrid: MockVirtuoso };
 });
 
 import ChatPage from '../pages/ChatNew';
@@ -276,12 +278,14 @@ import TrainingPage from '../pages/Training';
 
 const renderWithRouter = (ui: React.ReactElement, initialEntries = ['/']) =>
   render(
-    <MemoryRouter
-      initialEntries={initialEntries}
-      future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
-    >
-      {ui}
-    </MemoryRouter>,
+    withQueryClient(
+      <MemoryRouter
+        initialEntries={initialEntries}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        {ui}
+      </MemoryRouter>,
+    ),
   );
 
 describe('GA smoke pages', () => {
