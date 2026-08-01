@@ -247,15 +247,15 @@ client/src/
 **6. GPU 跨进程互斥（阶段 1）**
 - `core/gpu_coordination.py`：配置的 lease 路径由 SQLite 保存，claim/renew/release 使用 `BEGIN IMMEDIATE` 原子事务；旧 JSON lease 在独占迁移锁下原地迁移，过期状态视为空闲
 - lease schema 记录版本、device、holder/owner、时间戳及已知的 requested/reserved/total bytes；容量未知不会放宽独占 admission，也不把单进程 `torch.cuda.memory_allocated()` 当作全局空闲显存
-- 训练：model_loader claim（传递已知 requested bytes）/ pipeline cleanup + worker finally release
-- 推理：scheduler load claim / unload 或 shutdown release；冲突诊断包含 holder/device 和安全 remediation，不暴露 lease 路径
+- 训练：model_loader claim（传递已知 requested bytes）/ pipeline cleanup + worker finally release；训练与推理真实调用均使用不含模型路径的进程级 opaque owner，同一执行主体可重入，活动 lease 对不同 owner（即使 holder 相同）仍 fail-closed
+- 推理：scheduler load claim / unload 或 shutdown release；冲突诊断只包含 holder/device 和安全 remediation，不回显 owner 或 lease 路径
 - `GPU_COORDINATION=off` 仅非生产环境
 
 **7. 推理韧性与降级（阶段 1）**
 - 阻塞 I/O 经 `asyncio.to_thread` 卸下事件循环（如 deployment target 解析）
 - `inference/facade` 与 `core/inference_gateway` 对 list_backends / list_models 等返回 503/504 + `Retry-After`
 - `/internal/capabilities` 的 `api.batch` 仅表示真实存在的 batch API（当前为 false）；`features.native_batch_by_backend` 来自显式 backend contract，当前 HuggingFace 为 true，其余本地 backends 默认 false
-- OpenAI-compatible 非流式请求以 `inference_service_read_timeout_seconds` 覆盖 acquisition + generation，超时返回 504 / `inference_timeout` 并释放成功取得的引用；stream 保留 idle/read timeout，不增加总墙钟 deadline
+- OpenAI-compatible 非流式请求以 `inference_service_read_timeout_seconds` 覆盖 acquisition + generation，超时返回 504 / `inference_timeout`；同步 HuggingFace load 在受控线程边界执行，迟到成功会在完成后平衡引用且不会提前释放 GPU lease；stream 保留 idle/read timeout，不增加总墙钟 deadline
 - `ModelScheduler.release_model()` 只降低 refcount；refcount 为 0 的模型仍保留在缓存，由 LRU、显式 unload 或 shutdown 负责卸载
 - RAG/context/memory/chat session 等在 lifespan shutdown 时 `close()` 释放资源
 - checkpoint metadata 原子写（tmp + fsync + replace）

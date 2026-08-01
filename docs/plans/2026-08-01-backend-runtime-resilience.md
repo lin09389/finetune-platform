@@ -139,13 +139,20 @@ Baseline and wave commits (the worktree remains detached from `master`):
 | Wave 4 | `1ff76f8723d013de954cd8c4bf3be61c4ca7c561` | OpenAI/service-boundary/routes suite: 46 passed |
 | Wave 5 | this documentation commit | See the final commit hash reported with this commit; no runtime files are changed in this wave |
 
+Review-fix commits after the initial Wave 5 record:
+
+| Review fix | Commit | Measured result |
+|---|---|---|
+| GPU owner/admission | `f131f6c` | Phase 0 suite: 28 passed; same-holder/different-owner contention is covered in the independent-process contention case, and owner/path redaction is covered in the holder-blocking case |
+| Inference acquisition | `3fda096` | OpenAI/service-boundary/routes suite: 48 passed; real HF sync-loader heartbeat and late acquisition cleanup are covered |
+
 Final focused verification:
 
-- `test_inference_engine.py test_training.py test_training_queue.py test_datasets.py test_integration_evaluation.py test_phase0_security.py`: 130 collected; 129 passed, 1 known baseline failure at `test_training_pipeline_cleanup_releases_gpu_lease` (`SimpleNamespace.settings` missing)
-- `test_openai_compatible_api.py test_inference_service_boundary.py test_inference_routes.py`: 46 passed
+- `test_inference_engine.py test_training.py test_training_queue.py test_datasets.py test_integration_evaluation.py test_phase0_security.py`: 130 collected; 130 passed
+- `test_openai_compatible_api.py test_inference_service_boundary.py test_inference_routes.py`: 48 passed
 - `git diff --check`: passed
 - `py_compile` over changed Python production modules: passed
-- The plan's ruff command did not pass: 49 findings remain in the requested scope, including pre-existing backend/schema/import/style findings; no new finding was reported on the changed lines
+- The original plan-scope Ruff command had 49 findings. The review-fix exact Ruff run over all 11 changed Python files has 17 findings, all on pre-existing lines outside the review-fix hunks; no new finding was reported on the changed logic lines
 - Broader non-integration backend validation was not run; heavy GPU/native inference and e2e coverage remain environment-dependent
 
 ## Explicit non-goals
