@@ -6,7 +6,9 @@
 
 **GO for the four Task 0 integration facts with the isolated Electron 39.1.0 Spike dependency.** The three Pi-loop proofs and the real Windows utility-process proof pass with no skipped tests.
 
-**NO-GO for the repository's existing Electron 28.3.3 as a Pi runtime.** Its embedded Node is 18.18.2, which does not satisfy Pi's `>=22.19.0` engine. The root Electron dependency was not changed; the supported result is explicitly scoped to the isolated Spike dependency. This does not authorize Task 1.
+**NO-GO for the repository's existing Electron 28.3.3 as a Pi runtime.** Its embedded Node is 18.18.2, which does not satisfy Pi's `>=22.19.0` engine. The root Electron dependency was not changed; the supported result is explicitly scoped to the isolated Spike dependency.
+
+The main thread independently reviewed the recovery and Electron proofs and reran all four gates with zero skips. Task 0 is therefore accepted and Task 1 may begin. This acceptance does not authorize a production cutover, an ADR status change, or use of Electron 28 for Pi.
 
 ADR-0015 remains **Proposed** and ADR-0011 remains **Accepted**.
 
