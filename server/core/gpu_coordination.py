@@ -345,7 +345,18 @@ class GpuCoordinator:
                 f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.sqlite.tmp"
             )
             self._create_migrated_database(temporary, legacy_state)
-            os.replace(temporary, self.path)
+            replace_deadline = time.monotonic() + _MIGRATION_WAIT_SECONDS
+            while True:
+                try:
+                    os.replace(temporary, self.path)
+                    break
+                except PermissionError as exc:
+                    if time.monotonic() >= replace_deadline:
+                        raise GpuCoordinationError(
+                            "GPU lease migration could not activate its SQLite state; stop GPU workers and retry.",
+                            code="gpu_lease_migration_failed",
+                        ) from exc
+                    time.sleep(0.01)
             temporary = None
         finally:
             if temporary is not None:

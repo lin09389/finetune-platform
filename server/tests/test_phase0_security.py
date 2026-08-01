@@ -352,10 +352,7 @@ def _claim_gpu_from_process(lease_path, start_event, ready_event, read_barrier, 
 
 
 def _run_gpu_claim_contention(lease_path, holders, owners):
-    from core.gpu_coordination import GpuCoordinator
-
     lease_path.write_text("{}", encoding="utf-8")
-    GpuCoordinator(lease_path)
     context = multiprocessing.get_context("spawn")
     start_event = context.Event()
     ready_events = [context.Event(), context.Event()]
