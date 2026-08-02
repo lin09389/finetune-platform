@@ -27,6 +27,7 @@ function descriptors() {
   };
   return [
     { ...base, id: 'control-plane', label: 'Control', healthUrl: 'http://control/health' },
+    { ...base, id: 'pi-runtime', label: 'Pi', healthUrl: 'http://pi/status', runtimeKind: 'pi-websocket' },
     { ...base, id: 'inference-service', label: 'Inference', healthUrl: 'http://inference/health' },
     { ...base, id: 'training-worker', label: 'Training', healthUrl: null, processReadyDelayMs: 0 },
   ];
@@ -54,11 +55,76 @@ test('supervisor starts in dependency order and stops only owned processes in re
     log: {},
   });
   await supervisor.startAll();
-  assert.deepEqual(started, ['control-plane', 'inference-service', 'training-worker']);
+  assert.deepEqual(started, ['control-plane', 'pi-runtime', 'inference-service', 'training-worker']);
   assert.ok(supervisor.listStatuses().every((status) => status.state === 'ready'));
   await supervisor.stopAll();
-  assert.deepEqual(stopped, ['training-worker', 'inference-service', 'control-plane']);
+  assert.deepEqual(stopped, ['training-worker', 'inference-service', 'pi-runtime', 'control-plane']);
   assert.ok(supervisor.listStatuses().every((status) => status.state === 'stopped'));
+});
+
+test('supervisor gives Pi a graceful close opportunity before forced termination', async () => {
+  const graceful = [];
+  const forced = [];
+  const supervisor = new ProcessSupervisor({
+    descriptors: descriptors().filter((descriptor) => descriptor.id === 'pi-runtime'),
+    python: { command: 'python', prefixArgs: [] },
+    environment: {},
+    probe: async () => true,
+    sleep: async () => {},
+    spawnProcess: (_python, descriptor) => fakeChild(descriptor.id, 200),
+    gracefulStop: async (id, child) => {
+      graceful.push(id);
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+    },
+    terminateProcess: async (child, { force }) => {
+      if (force) forced.push(child.id);
+    },
+    log: {},
+  });
+
+  await supervisor.startService('pi-runtime');
+  await supervisor.stopService('pi-runtime');
+  assert.deepEqual(graceful, ['pi-runtime']);
+  assert.deepEqual(forced, []);
+});
+
+test('supervisor passes per-service probe headers without putting them in public status', async () => {
+  let seenHeaders;
+  const supervisor = new ProcessSupervisor({
+    descriptors: descriptors().filter((descriptor) => descriptor.id === 'pi-runtime'),
+    python: { command: 'python', prefixArgs: [] },
+    environment: {},
+    probe: async (_url, _timeout, _validator, headers) => {
+      seenHeaders = headers;
+      return true;
+    },
+    probeHeaders: () => ({ Authorization: 'Bearer internal-only' }),
+    sleep: async () => {},
+    spawnProcess: (_python, descriptor) => fakeChild(descriptor.id, 201),
+    log: {},
+  });
+
+  await supervisor.startService('pi-runtime');
+  assert.deepEqual(seenHeaders, { Authorization: 'Bearer internal-only' });
+  assert.equal('internal-only' in supervisor.getStatus('pi-runtime'), false);
+});
+
+test('supervisor treats an Electron utilityProcess without exitCode as alive', async () => {
+  const child = fakeChild('pi-runtime', 202);
+  child.exitCode = undefined;
+  const supervisor = new ProcessSupervisor({
+    descriptors: descriptors().filter((descriptor) => descriptor.id === 'pi-runtime'),
+    python: { command: 'python', prefixArgs: [] },
+    environment: {},
+    probe: async () => true,
+    sleep: async () => {},
+    spawnProcess: () => child,
+    log: {},
+  });
+
+  await supervisor.startService('pi-runtime');
+  assert.equal(supervisor.getStatus('pi-runtime').state, 'ready');
 });
 
 test('restart budget fails closed after the configured number of crashes', () => {

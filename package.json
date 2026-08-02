@@ -13,9 +13,14 @@
     "test:desktop": "node --test electron/test/*.test.js",
     "test:runtime-pack": "node --test electron/test/runtime-pack-policy.test.js",
     "test:package-policy": "node --test electron/test/package-policy.test.js",
+    "build:pi-runtime": "tsc -p electron/pi-runtime/tsconfig.json",
+    "prestart": "npm run build:pi-runtime",
+    "prebuild": "npm run build:pi-runtime",
     "build:runtime-pack": "node scripts/desktop/build-runtime-pack.mjs",
     "inspect:package": "node scripts/desktop/inspect-package.mjs",
+    "prebuild:electron": "npm run build:pi-runtime",
     "build:electron:unpacked": "electron-builder --win dir",
+    "prebuild:electron:unpacked": "npm run build:pi-runtime",
     "build": "cd client && npm run build",
     "build:electron": "electron-builder",
     "start": "electron ."
@@ -24,12 +29,15 @@
     "@earendil-works/pi-agent-core": "0.83.0",
     "@earendil-works/pi-ai": "0.83.0",
     "concurrently": "^8.2.2",
-    "wait-on": "^7.2.0"
+    "wait-on": "^7.2.0",
+    "ws": "8.21.1"
   },
   "devDependencies": {
     "@electron/asar": "3.4.1",
+    "@types/node": "22.20.1",
     "electron": "39.1.0",
-    "electron-builder": "^24.9.1"
+    "electron-builder": "^24.9.1",
+    "typescript": "5.9.3"
   },
   "build": {
     "appId": "com.finetune.platform",
@@ -40,6 +48,9 @@
     "files": [
       "electron/**/*",
       "!electron/test/**",
+      "!electron/**/*.ts",
+      "!electron/**/*.d.ts",
+      "!electron/pi-runtime/tsconfig.json",
       "client/dist/**/*",
       "package.json"
     ],

@@ -16,6 +16,10 @@ const REQUIRED_PATHS = Object.freeze([
   'node_modules/@earendil-works/pi-agent-core/package.json',
   'node_modules/@earendil-works/pi-ai/dist/index.js',
   'node_modules/@earendil-works/pi-ai/package.json',
+  'electron/pi-runtime/dist/protocol.js',
+  'electron/pi-runtime/dist/worker.js',
+  'node_modules/ws/index.js',
+  'node_modules/ws/package.json',
 ]);
 const MUTABLE_SEGMENTS = new Set([
   'data', 'models', 'datasets', 'outputs', 'workspaces', 'cache', 'caches', 'logs', 'uploads', 'backups',
@@ -28,6 +32,12 @@ const DEVELOPER_SEGMENTS = new Set([
 const SENSITIVE_VALUE_EXTENSION = /\.(db|db-shm|db-wal|sqlite|sqlite3|safetensors|ckpt|h5|bin|pt|pth|gguf|onnx|pem|key|p12|pfx)$/i;
 const SENSITIVE_NAME = /(^|[-_.])(secret|credential|private|api[-_.]?key)([-_.]|$)/i;
 const DEPENDENCY_SOURCE_EXTENSION = /\.(?:[cm]?js|[cm]?ts|tsx|map)$/i;
+const SOURCE_ONLY_PATHS = new Set([
+  'electron/pi-runtime/protocol.ts',
+  'electron/pi-runtime/worker.ts',
+  'electron/pi-runtime/ws.d.ts',
+  'electron/pi-runtime/tsconfig.json',
+]);
 
 function policyError(code, message) {
   return Object.assign(new Error(message), { code });
@@ -59,7 +69,8 @@ function isForbidden(filePath) {
     || (SENSITIVE_NAME.test(filename)
       && !(isProductionDependency && DEPENDENCY_SOURCE_EXTENSION.test(filename))
       && !(isProductionDependency && !filename.includes('.')));
-  return (!isDatasetPackageMarker(filePath) && !isProductionDependency && parts.some((part) => MUTABLE_SEGMENTS.has(part)))
+  return SOURCE_ONLY_PATHS.has(filePath)
+    || (!isDatasetPackageMarker(filePath) && !isProductionDependency && parts.some((part) => MUTABLE_SEGMENTS.has(part)))
     || (!isProductionDependency && parts.some((part) => DEVELOPER_SEGMENTS.has(part)))
     || isSensitiveValue;
 }

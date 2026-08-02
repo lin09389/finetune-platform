@@ -35,6 +35,7 @@ const SERVICE_STATES = Object.freeze([
 
 const START_ORDER = Object.freeze([
   'control-plane',
+  'pi-runtime',
   'inference-service',
   'training-worker',
 ]);
@@ -42,6 +43,7 @@ const START_ORDER = Object.freeze([
 const STOP_ORDER = Object.freeze([
   'training-worker',
   'inference-service',
+  'pi-runtime',
   'control-plane',
 ]);
 
@@ -160,6 +162,18 @@ function createServiceDescriptors(paths) {
       port: 8010,
       healthUrl: 'http://127.0.0.1:8010/health',
       healthValidator: (payload) => payload?.status === 'ok' && payload?.service_status === 'healthy',
+    }),
+    Object.freeze({
+      ...shared,
+      id: 'pi-runtime',
+      label: 'Pi runtime',
+      args: [],
+      healthUrl: 'http://127.0.0.1:8010/internal/agent-runtime/status',
+      healthValidator: (payload) => payload?.ready === true
+        && payload?.protocol_version === 'agent.pi.runtime.v1'
+        && payload?.runtime_name === 'pi'
+        && payload?.tool_execution === 'sequential',
+      runtimeKind: 'pi-websocket',
     }),
     Object.freeze({
       ...shared,

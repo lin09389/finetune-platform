@@ -1,0 +1,474 @@
+/**
+ * Transport-only Pi utility worker.
+ *
+ * Task 3B deliberately stops at the authenticated WebSocket boundary.  This
+ * process does not load Pi Agent, choose a provider, execute tools, or run a
+ * turn.  It owns only registration, strict frame transport, liveness,
+ * bounded queues, reconnect, and graceful close.
+ */
+
+import WebSocket from "ws";
+import {
+  decodeFrame,
+  encodeFrame,
+  MAX_CONTROL_FRAME_BYTES,
+  ProtocolError,
+  RuntimeFrame,
+  SCHEMA_VERSION,
+} from "./protocol";
+
+const HANDSHAKE_SCHEMA_VERSION = "agent.pi.runtime.handshake.v1" as const;
+const PI_RUNTIME_VERSION = "0.83.0" as const;
+const MAX_QUEUE_SIZE = 64;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
+const DEFAULT_RECONNECT_INITIAL_MS = 250;
+const DEFAULT_RECONNECT_MAX_MS = 5_000;
+const CLOSE_NORMAL = 1000;
+const CLOSE_PROTOCOL_ERROR = 4406;
+const CLOSE_NOT_READY = 4408;
+const CLOSE_TOO_LARGE = 4409;
+const CLOSE_BACKPRESSURE = 4429;
+const UNSUPPORTED_TYPES = new Set(["runtime.start_turn", "model.sample", "tool.invoke"]);
+
+type ParentPortLike = {
+  on(event: "message", listener: (message: unknown) => void): void;
+  postMessage(message: unknown): void;
+};
+
+type WorkerProcess = NodeJS.Process & { parentPort?: ParentPortLike };
+
+const parentPort = (process as WorkerProcess).parentPort;
+const runtimeProcess = process.env;
+
+function integerEnv(name: string, fallback: number, minimum: number, maximum: number): number {
+  const raw = runtimeProcess[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new Error("invalid worker timing configuration");
+  }
+  return value;
+}
+
+function requiredEnv(name: string): string {
+  const value = runtimeProcess[name]?.trim();
+  if (!value) throw new Error("worker configuration is incomplete");
+  return value;
+}
+
+function providerCredentialKey(key: string): boolean {
+  if (key === "PI_RUNTIME_TOKEN" || key.startsWith("PI_RUNTIME_")) return false;
+  return /^(?:OPENAI|ANTHROPIC|DEEPSEEK|GEMINI|MISTRAL|COHERE|GROQ|XAI|AZURE_|AWS_|GOOGLE_|HF_|HUGGINGFACE_|TOGETHER_|PERPLEXITY_)/i.test(key)
+    || /(?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET|PASSWORD|CREDENTIAL|AUTH[_-]?TOKEN|JWT_SECRET|INTERNAL_SERVICE|INFERENCE_INTERNAL)/i.test(key);
+}
+
+function assertMinimalEnvironment(): void {
+  if (Object.keys(runtimeProcess).some(providerCredentialKey)) {
+    throw Object.assign(new Error("worker environment contains a provider credential"), {
+      code: "PI_RUNTIME_ENV_FORBIDDEN",
+    });
+  }
+}
+
+function status(value: Record<string, unknown>): void {
+  const safe = JSON.stringify(value);
+  if (parentPort) {
+    parentPort.postMessage(value);
+  } else {
+    process.stdout.write(`${safe}\n`);
+  }
+}
+
+function isLoopbackUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "ws:" && url.protocol !== "wss:") return false;
+    if (url.username || url.password) return false;
+    if (url.searchParams.has("token") || url.searchParams.has("runtime_token")) return false;
+    return url.hostname === "127.0.0.1" || url.hostname === "[::1]" || url.hostname === "localhost";
+  } catch (_error) {
+    return false;
+  }
+}
+
+function exactKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const actual = Object.keys(value);
+  return actual.length === keys.length && actual.every((key) => keys.includes(key));
+}
+
+function isAcceptedHandshake(value: unknown, runtimeInstanceId: string, processBindingId: string): boolean {
+  if (!exactKeys(value, [
+    "type",
+    "schema_version",
+    "runtime_instance_id",
+    "process_binding_id",
+    "protocol_version",
+    "capabilities",
+  ])) return false;
+  const message = value as Record<string, unknown>;
+  if (message.type !== "runtime.handshake.accepted" || message.schema_version !== HANDSHAKE_SCHEMA_VERSION) return false;
+  if (message.runtime_instance_id !== runtimeInstanceId || message.process_binding_id !== processBindingId) return false;
+  if (message.protocol_version !== SCHEMA_VERSION) return false;
+  const capabilities = message.capabilities;
+  if (!exactKeys(capabilities, [
+    "protocol_version",
+    "tool_execution",
+    "supports_steering",
+    "supports_followup",
+    "supports_approval_resume",
+    "supports_snapshots",
+  ])) return false;
+  const negotiated = capabilities as Record<string, unknown>;
+  return negotiated.protocol_version === SCHEMA_VERSION
+    && negotiated.tool_execution === "sequential"
+    && negotiated.supports_steering === true
+    && negotiated.supports_followup === true
+    && negotiated.supports_approval_resume === true
+    && negotiated.supports_snapshots === true;
+}
+
+function handshakeMessage(runtimeInstanceId: string, processBindingId: string): string {
+  return JSON.stringify({
+    type: "runtime.handshake",
+    schema_version: HANDSHAKE_SCHEMA_VERSION,
+    runtime: {
+      runtime_name: "pi",
+      runtime_version: PI_RUNTIME_VERSION,
+      instance_id: runtimeInstanceId,
+      process_binding_id: processBindingId,
+    },
+    capabilities: {
+      protocol_version: SCHEMA_VERSION,
+      tool_execution: "sequential",
+      supports_steering: true,
+      supports_followup: true,
+      supports_approval_resume: true,
+      supports_snapshots: true,
+    },
+  });
+}
+
+function heartbeatFrame(runtimeInstanceId: string, sequence: number): RuntimeFrame {
+  const sentAt = new Date().toISOString();
+  return {
+    schema_version: SCHEMA_VERSION,
+    frame_id: `runtime-heartbeat-${runtimeInstanceId}-${sequence}`,
+    correlation_id: `runtime-heartbeat-correlation-${runtimeInstanceId}-${sequence}`,
+    session_id: `runtime-session-${runtimeInstanceId}`,
+    operation_id: "runtime-heartbeat",
+    sequence,
+    type: "runtime.heartbeat",
+    sent_at: sentAt,
+    payload: {
+      heartbeat: {
+        contract_kind: "event",
+        runtime_instance_id: runtimeInstanceId,
+        sequence,
+        sent_at: sentAt,
+      },
+    },
+  };
+}
+
+class PiTransportWorker {
+  private readonly websocketUrl: string;
+  private readonly token: string;
+  private readonly runtimeInstanceId: string;
+  private readonly processBindingId: string;
+  private readonly heartbeatIntervalMs: number;
+  private readonly reconnectInitialMs: number;
+  private readonly reconnectMaxMs: number;
+  private socket: WebSocket | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private readonly outboundQueue: Buffer[] = [];
+  private readonly inboundQueue: Buffer[] = [];
+  private processingInbound = false;
+  private heartbeatSequence = 0;
+  private reconnectAttempt = 0;
+  private connectionAttempt = 0;
+  private closing = false;
+  private fatal = false;
+  private exited = false;
+
+  constructor() {
+    assertMinimalEnvironment();
+    this.websocketUrl = requiredEnv("PI_RUNTIME_WS_URL");
+    this.token = requiredEnv("PI_RUNTIME_TOKEN");
+    this.runtimeInstanceId = requiredEnv("PI_RUNTIME_INSTANCE_ID");
+    this.processBindingId = requiredEnv("PI_RUNTIME_PROCESS_BINDING_ID");
+    if (runtimeProcess.PI_RUNTIME_VERSION && runtimeProcess.PI_RUNTIME_VERSION !== PI_RUNTIME_VERSION) {
+      throw new Error("unsupported Pi runtime version");
+    }
+    if (!isLoopbackUrl(this.websocketUrl)) {
+      throw new Error("Pi runtime WebSocket must use a loopback URL");
+    }
+    this.heartbeatIntervalMs = integerEnv(
+      "PI_RUNTIME_HEARTBEAT_INTERVAL_MS",
+      DEFAULT_HEARTBEAT_INTERVAL_MS,
+      10,
+      300_000,
+    );
+    this.reconnectInitialMs = integerEnv(
+      "PI_RUNTIME_RECONNECT_INITIAL_MS",
+      DEFAULT_RECONNECT_INITIAL_MS,
+      10,
+      60_000,
+    );
+    this.reconnectMaxMs = integerEnv(
+      "PI_RUNTIME_RECONNECT_MAX_MS",
+      DEFAULT_RECONNECT_MAX_MS,
+      this.reconnectInitialMs,
+      300_000,
+    );
+  }
+
+  start(): void {
+    this.connect();
+  }
+
+  close(): void {
+    if (this.closing) return;
+    this.closing = true;
+    this.clearReconnectTimer();
+    this.clearHeartbeatTimer();
+    if (!this.socket || this.socket.readyState === WebSocket.CLOSED) {
+      this.finish(0);
+      return;
+    }
+    this.socket.close(CLOSE_NORMAL, "runtime worker closing");
+  }
+
+  sendFrame(value: unknown): void {
+    if (this.closing || this.fatal) return;
+    let encoded: Buffer;
+    let frame: RuntimeFrame;
+    try {
+      encoded = encodeFrame(value as RuntimeFrame);
+      frame = decodeFrame(encoded);
+    } catch (error) {
+      this.safeProtocolFailure(error);
+      return;
+    }
+    if (UNSUPPORTED_TYPES.has(frame.type)) {
+      this.rejectNotReady();
+      return;
+    }
+    if (this.outboundQueue.length >= MAX_QUEUE_SIZE) {
+      status({ type: "backpressure", code: "RUNTIME_BACKPRESSURE", retryable: true });
+      return;
+    }
+    this.outboundQueue.push(encoded);
+    this.flushOutbound();
+  }
+
+  private connect(): void {
+    if (this.closing || this.fatal) return;
+    this.connectionAttempt += 1;
+    status({ type: "connecting", connection_attempt: this.connectionAttempt });
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(this.websocketUrl, {
+        headers: { Authorization: `Bearer ${this.token}` },
+        maxPayload: MAX_CONTROL_FRAME_BYTES,
+      });
+    } catch (_error) {
+      this.scheduleReconnect();
+      return;
+    }
+    this.socket = socket;
+    let handshakeAccepted = false;
+    socket.on("open", () => {
+      socket.send(handshakeMessage(this.runtimeInstanceId, this.processBindingId));
+    });
+    socket.on("message", (raw) => {
+      const bytes = this.rawBytes(raw);
+      if (bytes.byteLength > MAX_CONTROL_FRAME_BYTES) {
+        this.closeWithCode(CLOSE_TOO_LARGE);
+        return;
+      }
+      if (!handshakeAccepted) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(bytes.toString("utf8"));
+        } catch (_error) {
+          this.closeWithCode(CLOSE_PROTOCOL_ERROR);
+          return;
+        }
+        if (!isAcceptedHandshake(parsed, this.runtimeInstanceId, this.processBindingId)) {
+          this.closeWithCode(CLOSE_PROTOCOL_ERROR);
+          return;
+        }
+        handshakeAccepted = true;
+        this.reconnectAttempt = 0;
+        status({ type: "ready", connection_attempt: this.connectionAttempt });
+        this.startHeartbeat();
+        this.flushOutbound();
+        return;
+      }
+      if (this.inboundQueue.length >= MAX_QUEUE_SIZE) {
+        status({ type: "backpressure", code: "RUNTIME_BACKPRESSURE", retryable: true });
+        this.closeWithCode(CLOSE_BACKPRESSURE);
+        return;
+      }
+      this.inboundQueue.push(bytes);
+      this.drainInbound();
+    });
+    socket.on("error", () => {
+      // The close event owns reconnect. Error text is intentionally discarded.
+    });
+    socket.on("close", (code) => {
+      if (this.socket === socket) this.socket = null;
+      this.clearHeartbeatTimer();
+      if (this.closing || this.fatal) {
+        this.finish(this.fatal ? 1 : 0);
+        return;
+      }
+      status({ type: "disconnected", close_code: code });
+      this.scheduleReconnect();
+    });
+  }
+
+  private rawBytes(raw: WebSocket.RawData): Buffer {
+    if (Buffer.isBuffer(raw)) return raw;
+    if (Array.isArray(raw)) return Buffer.concat(raw);
+    if (raw instanceof ArrayBuffer) return Buffer.from(raw);
+    return Buffer.from(raw as Uint8Array);
+  }
+
+  private drainInbound(): void {
+    if (this.processingInbound) return;
+    this.processingInbound = true;
+    try {
+      while (this.inboundQueue.length > 0 && !this.fatal) {
+        const raw = this.inboundQueue.shift();
+        if (!raw) continue;
+        try {
+          const frame = decodeFrame(raw);
+          if (UNSUPPORTED_TYPES.has(frame.type)) {
+            this.rejectNotReady();
+            return;
+          }
+          status({ type: "frame", frame });
+        } catch (error) {
+          this.safeProtocolFailure(error);
+          return;
+        }
+      }
+    } finally {
+      this.processingInbound = false;
+    }
+  }
+
+  private flushOutbound(): void {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+    while (this.outboundQueue.length > 0 && this.socket.readyState === WebSocket.OPEN) {
+      const value = this.outboundQueue.shift();
+      if (value) this.socket.send(value);
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.clearHeartbeatTimer();
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+      this.sendFrame(heartbeatFrame(this.runtimeInstanceId, this.heartbeatSequence));
+      this.heartbeatSequence += 1;
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closing || this.fatal || this.reconnectTimer) return;
+    this.reconnectAttempt += 1;
+    const delay = Math.min(
+      this.reconnectMaxMs,
+      this.reconnectInitialMs * (2 ** Math.min(this.reconnectAttempt - 1, 10)),
+    );
+    status({ type: "reconnecting", attempt: this.reconnectAttempt, delay_ms: delay });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+
+  private rejectNotReady(): void {
+    this.fatal = true;
+    status({ type: "rejected", code: "PI_RUNTIME_NOT_READY", retryable: false });
+    this.closeWithCode(CLOSE_NOT_READY);
+  }
+
+  private safeProtocolFailure(error: unknown): void {
+    const code = error instanceof ProtocolError && /1 MiB|too large/i.test(error.message)
+      ? CLOSE_TOO_LARGE
+      : CLOSE_PROTOCOL_ERROR;
+    this.fatal = true;
+    status({ type: "rejected", code: "PI_WORKER_PROTOCOL_ERROR", retryable: false });
+    this.closeWithCode(code);
+  }
+
+  private closeWithCode(code: number): void {
+    this.clearHeartbeatTimer();
+    if (this.socket && this.socket.readyState !== WebSocket.CLOSED) {
+      this.socket.close(code, "runtime transport rejected");
+      return;
+    }
+    this.finish(1);
+  }
+
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  private finish(code: number): void {
+    if (this.exited) return;
+    this.exited = true;
+    status({ type: code === 0 ? "stopped" : "failed", code: code === 0 ? undefined : "PI_RUNTIME_TRANSPORT_FAILED" });
+    setImmediate(() => process.exit(code));
+  }
+}
+
+function dispatchParentMessage(worker: PiTransportWorker, value: unknown): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const message = value as Record<string, unknown>;
+  if (message.type === "close" || message.type === "shutdown") {
+    worker.close();
+    return;
+  }
+  if (message.type === "send-frame" || message.type === "frame") {
+    worker.sendFrame(message.frame);
+  }
+}
+
+let worker: PiTransportWorker;
+try {
+  worker = new PiTransportWorker();
+  parentPort?.on("message", (message) => dispatchParentMessage(worker, message));
+  process.stdin.on("data", (chunk) => {
+    for (const line of String(chunk).split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        dispatchParentMessage(worker, JSON.parse(line));
+      } catch (_error) {
+        status({ type: "rejected", code: "PI_WORKER_PROTOCOL_ERROR", retryable: false });
+      }
+    }
+  });
+  process.once("SIGTERM", () => worker.close());
+  process.once("SIGINT", () => worker.close());
+  worker.start();
+} catch (error) {
+  const code = error && typeof error === "object" && "code" in error
+    ? String((error as { code?: unknown }).code)
+    : "PI_RUNTIME_START_FAILED";
+  status({ type: "failed", code });
+  process.exitCode = 1;
+}

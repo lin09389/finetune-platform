@@ -93,6 +93,14 @@ INTEGRATION_ROUTERS = (
 )
 
 
+def _register_internal_runtime_transport(app: FastAPI) -> None:
+    """Mount the private Pi worker transport only on Agent-capable profiles."""
+
+    from agent_runtime.websocket import register_runtime_routes
+
+    register_runtime_routes(app)
+
+
 def _register_many(app: FastAPI, specs: Iterable[RouterSpec]) -> None:
     for spec in specs:
         spec.register(app)
@@ -147,6 +155,7 @@ def register_profile_routers(app: FastAPI, profile: ApplicationProfile) -> None:
         _register_many(app, AGENT_ROUTERS)
         _register_many(app, AGENT_AUXILIARY_ROUTERS)
         _register_experimental_routers(app)
+        _register_internal_runtime_transport(app)
     if profile is ApplicationProfile.COMBINED:
         _register_many(app, INTEGRATION_ROUTERS)
 

@@ -9,10 +9,18 @@ const { START_ORDER, STOP_ORDER, SERVICE_STATES, publicServiceStatus } = require
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-function probeHttp(url, timeoutMs = 2_000, validatePayload = null) {
+function childIsExited(child) {
+  if (!child || child.killed === true) return true;
+  // Electron utilityProcess does not expose the Node ChildProcess
+  // `exitCode` property; an undefined value therefore means "still running"
+  // until its exit event arrives.
+  return child.exitCode !== null && child.exitCode !== undefined;
+}
+
+function probeHttp(url, timeoutMs = 2_000, validatePayload = null, headers = undefined) {
   return new Promise((resolve) => {
     const transport = url.startsWith('https:') ? https : http;
-    const request = transport.get(url, { timeout: timeoutMs }, (response) => {
+    const request = transport.get(url, { timeout: timeoutMs, headers }, (response) => {
       if (response.statusCode !== 200) {
         response.resume();
         resolve(false);
@@ -65,7 +73,7 @@ function createTrainingWorkerProbe(python, databasePath) {
   ].join('; ');
   return (descriptor, child) => new Promise((resolve) => {
     if (descriptor.id !== 'training-worker' || !child?.pid) {
-      resolve(Boolean(child && !child.killed && child.exitCode === null));
+      resolve(!childIsExited(child));
       return;
     }
     execFile(
@@ -110,10 +118,12 @@ class ProcessSupervisor extends EventEmitter {
     python,
     environment,
     probe = probeHttp,
-    probeProcess = async (_descriptor, child) => Boolean(child && !child.killed && child.exitCode === null),
+    probeHeaders = (_descriptor) => undefined,
+    probeProcess = async (_descriptor, child) => !childIsExited(child),
     portAvailable = isPortAvailable,
     spawnProcess = spawnOwnedProcess,
     terminateProcess = terminateOwnedProcess,
+    gracefulStop = async (_id, _child) => {},
     sleep = delay,
     now = Date.now,
     log = console,
@@ -123,10 +133,12 @@ class ProcessSupervisor extends EventEmitter {
     this.python = python;
     this.environment = environment;
     this.probe = probe;
+    this.probeHeaders = probeHeaders;
     this.probeProcess = probeProcess;
     this.portAvailable = portAvailable;
     this.spawnProcess = spawnProcess;
     this.terminateProcess = terminateProcess;
+    this.gracefulStop = gracefulStop;
     this.sleep = sleep;
     this.now = now;
     this.log = log;
@@ -219,7 +231,7 @@ class ProcessSupervisor extends EventEmitter {
 
     let child;
     try {
-      child = this.spawnProcess(this.python, descriptor, this.environment);
+      child = await this.spawnProcess(this.python, descriptor, this.environment);
     } catch (error) {
       this.setState(id, 'failed', { lastError: error.message });
       throw error;
@@ -249,7 +261,7 @@ class ProcessSupervisor extends EventEmitter {
   async waitUntilReady(descriptor, child) {
     const startedAt = this.now();
     while (this.now() - startedAt < descriptor.startupTimeoutMs) {
-      if (!child || child.killed || child.exitCode !== null) return false;
+      if (childIsExited(child)) return false;
       if (await this.checkHealth(descriptor, child)) return true;
       await this.sleep(250);
     }
@@ -282,7 +294,12 @@ class ProcessSupervisor extends EventEmitter {
 
   async checkHealth(descriptor, child) {
     if (descriptor.healthUrl) {
-      return this.probe(descriptor.healthUrl, 2_000, descriptor.healthValidator);
+      return this.probe(
+        descriptor.healthUrl,
+        2_000,
+        descriptor.healthValidator,
+        this.probeHeaders(descriptor),
+      );
     }
     return this.probeProcess(descriptor, child);
   }
@@ -368,7 +385,7 @@ class ProcessSupervisor extends EventEmitter {
   }
 
   async stopChild(id, child, timeoutMs) {
-    if (child.exitCode !== null || child.killed) return;
+    if (childIsExited(child)) return;
     let settled = false;
     const exited = new Promise((resolve) => {
       child.once('exit', () => {
@@ -376,9 +393,14 @@ class ProcessSupervisor extends EventEmitter {
         resolve(true);
       });
     });
-    await this.terminateProcess(child, { force: false });
+    try {
+      await this.gracefulStop(id, child);
+    } catch (error) {
+      this.log.warn?.(`[desktop:${id}] graceful stop request failed`, error);
+    }
+    if (!settled) await this.terminateProcess(child, { force: false });
     await Promise.race([exited, this.sleep(timeoutMs)]);
-    if (!settled && child.exitCode === null) {
+    if (!settled && !childIsExited(child)) {
       this.log.warn?.(`[desktop:${id}] forcing owned process tree to stop`);
       await this.terminateProcess(child, { force: true });
       await Promise.race([exited, this.sleep(2_000)]);

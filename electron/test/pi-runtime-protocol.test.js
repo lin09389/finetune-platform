@@ -8,7 +8,12 @@ const { spawnSync } = require('node:child_process');
 const repoRoot = path.resolve(__dirname, '..', '..');
 const protocolTs = path.join(repoRoot, 'electron', 'pi-runtime', 'protocol.ts');
 const goldenPath = path.join(repoRoot, 'server', 'agent_runtime', 'fixtures', 'agent.pi.runtime.v1.golden.json');
-const nodeModulesRoot = process.env.PI_RUNTIME_NODE_MODULES || path.join(repoRoot, 'client', 'node_modules');
+const configuredNodeModulesRoot = process.env.PI_RUNTIME_NODE_MODULES;
+const nodeModulesCandidates = configuredNodeModulesRoot
+  ? [configuredNodeModulesRoot]
+  : [path.join(repoRoot, 'node_modules'), path.join(repoRoot, 'client', 'node_modules')];
+const nodeModulesRoot = nodeModulesCandidates.find((root) => fs.existsSync(path.join(root, 'typescript', 'lib', 'tsc.js')))
+  || nodeModulesCandidates[0];
 const tscJs = path.join(nodeModulesRoot, 'typescript', 'lib', 'tsc.js');
 
 function jsonPathParts(pathText) {

@@ -102,6 +102,15 @@ _LOCAL_AGENT_AUTH_FALLBACK_PREFIXES = (
     "/agent-permissions",
     "/agent-actions",
 )
+# These HTTP paths are deliberately the only JWT-middleware bypasses for the
+# internal Pi bootstrap/readiness probes. Each route performs its own
+# constant-time INTERNAL_SERVICE_API_KEY and loopback checks.
+_INTERNAL_RUNTIME_AUTH_PATHS = frozenset(
+    {
+        "/internal/agent-runtime/bootstrap",
+        "/internal/agent-runtime/status",
+    }
+)
 IP_BLACKLIST = {"1.2.3.4", "5.6.7.8"}
 WAF_RULES = [
     re.compile(r"union\s+select", re.I),
@@ -221,6 +230,7 @@ async def authentication_middleware(request: Request, call_next):
         path in _PUBLIC_PATHS
         or path.startswith("/docs/")
         or path.startswith("/redoc/")
+        or path in _INTERNAL_RUNTIME_AUTH_PATHS
         or _allows_local_agent_auth_fallback(path)
     ):
         return await call_next(request)

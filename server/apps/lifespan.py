@@ -559,6 +559,9 @@ def create_lifespan(profile: ApplicationProfile) -> Callable:
             if profile.includes_finetune:
                 await _shutdown_finetune_services(grpc_server)
             if profile.includes_agent:
+                runtime_registry = getattr(getattr(app, "state", None), "pi_worker_registry", None)
+                if runtime_registry is not None:
+                    runtime_registry.shutdown()
                 await _shutdown_agent_services()
             await _shutdown_shared_services()
 

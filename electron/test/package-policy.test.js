@@ -22,6 +22,10 @@ const PRODUCT_FILES = [
   'node_modules/@earendil-works/pi-agent-core/package.json',
   'node_modules/@earendil-works/pi-ai/dist/index.js',
   'node_modules/@earendil-works/pi-ai/package.json',
+  'electron/pi-runtime/dist/protocol.js',
+  'electron/pi-runtime/dist/worker.js',
+  'node_modules/ws/index.js',
+  'node_modules/ws/package.json',
 ];
 
 test('package policy accepts the desktop application code and runtime metadata', async () => {
@@ -30,11 +34,15 @@ test('package policy accepts the desktop application code and runtime metadata',
   assert.deepEqual(result.files, [
     'client/dist/index.html',
     'electron/main.js',
+    'electron/pi-runtime/dist/protocol.js',
+    'electron/pi-runtime/dist/worker.js',
     'electron/preload.js',
     'node_modules/@earendil-works/pi-agent-core/dist/index.js',
     'node_modules/@earendil-works/pi-agent-core/package.json',
     'node_modules/@earendil-works/pi-ai/dist/index.js',
     'node_modules/@earendil-works/pi-ai/package.json',
+    'node_modules/ws/index.js',
+    'node_modules/ws/package.json',
     'package.json',
     'server/main.py',
   ]);
@@ -53,6 +61,9 @@ test('package policy rejects mutable data and developer material', async () => {
     'server/modelscope_cache/index.json',
     'server/logs/runtime.log',
     'electron/test/main.test.js',
+    'electron/pi-runtime/worker.ts',
+    'electron/pi-runtime/protocol.ts',
+    'electron/pi-runtime/tsconfig.json',
     'experiments/pi-runtime-spike/node_modules/@earendil-works/pi-agent-core/dist/index.js',
     'pi/packages/agent/src/agent-loop.ts',
     '.venv/Scripts/python.exe',

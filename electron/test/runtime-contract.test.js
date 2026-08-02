@@ -25,14 +25,17 @@ test('desktop protocol and service endpoints are frozen at v1', () => {
   assert.equal(PROTOCOL_VERSION, 1);
   assert.deepEqual(services.map((service) => service.id), [
     'control-plane',
+    'pi-runtime',
     'inference-service',
     'training-worker',
   ]);
   assert.equal(services[0].healthUrl, 'http://127.0.0.1:8010/health');
-  assert.equal(services[1].healthUrl, 'http://127.0.0.1:8020/health');
-  assert.equal(services[2].healthUrl, null);
+  assert.equal(services[1].healthUrl, 'http://127.0.0.1:8010/internal/agent-runtime/status');
+  assert.equal(services[1].runtimeKind, 'pi-websocket');
+  assert.equal(services[2].healthUrl, 'http://127.0.0.1:8020/health');
+  assert.equal(services[3].healthUrl, null);
   assert.ok(services.every((service) => service.cwd === paths.dataRoot));
-  assert.deepEqual(STOP_ORDER, ['training-worker', 'inference-service', 'control-plane']);
+  assert.deepEqual(STOP_ORDER, ['training-worker', 'inference-service', 'pi-runtime', 'control-plane']);
 });
 
 test('managed runtime IPC exposes a strict, serializable protocol-v1 status', () => {
