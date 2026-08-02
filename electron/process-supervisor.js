@@ -10,7 +10,7 @@ const { START_ORDER, STOP_ORDER, SERVICE_STATES, publicServiceStatus } = require
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 function childIsExited(child) {
-  if (!child || child.killed === true) return true;
+  if (!child || child.__finetuneExited === true || child.killed === true) return true;
   // Electron utilityProcess does not expose the Node ChildProcess
   // `exitCode` property; an undefined value therefore means "still running"
   // until its exit event arrives.
@@ -97,6 +97,10 @@ function spawnOwnedProcess(python, descriptor, environment) {
 
 async function terminateOwnedProcess(child, { force = false } = {}) {
   if (!child || !child.pid) return;
+  if (child.__finetuneUtilityProcess === true && typeof child.kill === 'function') {
+    child.kill();
+    return;
+  }
   if (process.platform === 'win32') {
     await new Promise((resolve) => {
       const args = ['/PID', String(child.pid), '/T'];
@@ -123,7 +127,7 @@ class ProcessSupervisor extends EventEmitter {
     portAvailable = isPortAvailable,
     spawnProcess = spawnOwnedProcess,
     terminateProcess = terminateOwnedProcess,
-    gracefulStop = async (_id, _child) => {},
+    gracefulStop = async (_id, _child) => false,
     sleep = delay,
     now = Date.now,
     log = console,
@@ -237,10 +241,15 @@ class ProcessSupervisor extends EventEmitter {
       throw error;
     }
     record.child = child;
+    child.__finetuneExited = false;
     this.setState(id, 'starting', { pid: child.pid || null });
     this.pipeOutput(id, child);
-    child.once('error', (error) => this.handleChildFailure(id, child, error));
+    child.once('error', (error) => {
+      const normalized = error instanceof Error ? error : new Error(`Process failed: ${String(error)}`);
+      this.handleChildFailure(id, child, normalized);
+    });
     child.once('exit', (code, signal) => {
+      child.__finetuneExited = true;
       const detail = signal ? `signal ${signal}` : `code ${code}`;
       this.handleChildFailure(id, child, new Error(`Process exited with ${detail}`));
     });
@@ -263,7 +272,7 @@ class ProcessSupervisor extends EventEmitter {
     while (this.now() - startedAt < descriptor.startupTimeoutMs) {
       if (childIsExited(child)) return false;
       if (await this.checkHealth(descriptor, child)) return true;
-      await this.sleep(250);
+      await this.sleep(descriptor.startupProbeIntervalMs || 250);
     }
     return false;
   }
@@ -393,13 +402,17 @@ class ProcessSupervisor extends EventEmitter {
         resolve(true);
       });
     });
+    let gracefulRequested = false;
     try {
-      await this.gracefulStop(id, child);
+      gracefulRequested = (await this.gracefulStop(id, child)) === true;
     } catch (error) {
       this.log.warn?.(`[desktop:${id}] graceful stop request failed`, error);
     }
+    if (gracefulRequested && !settled) {
+      await Promise.race([exited, this.sleep(Math.min(timeoutMs, 1_000))]);
+    }
     if (!settled) await this.terminateProcess(child, { force: false });
-    await Promise.race([exited, this.sleep(timeoutMs)]);
+    if (!settled) await Promise.race([exited, this.sleep(timeoutMs)]);
     if (!settled && !childIsExited(child)) {
       this.log.warn?.(`[desktop:${id}] forcing owned process tree to stop`);
       await this.terminateProcess(child, { force: true });

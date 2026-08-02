@@ -177,7 +177,7 @@ class RuntimeBootstrapResponse(_StrictDTO):
     protocol_version: Literal["agent.pi.runtime.v1"]
     websocket_url: str
     websocket_path: str
-    token: str
+    token: str = Field(repr=False, min_length=32)
 
 
 class RuntimeHandshakeAccepted(_StrictDTO):
@@ -300,6 +300,8 @@ def register_runtime_routes(
                 ),
                 capabilities=payload.capabilities,
             )
+        except WorkerIdentityConflict:
+            return _reject_response(409, "runtime bootstrap identity conflict")
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError, WorkerNotReadyError) as exc:
             del exc
             return _reject_response(400, "invalid runtime bootstrap request")
@@ -316,7 +318,10 @@ def register_runtime_routes(
             websocket_path=path,
             token=grant.token.reveal(),
         )
-        return JSONResponse(response.model_dump(mode="json"))
+        return JSONResponse(
+            response.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
 
     @router.get(STATUS_PATH, include_in_schema=False)
     async def runtime_status(request: Request) -> JSONResponse:
@@ -337,7 +342,10 @@ def register_runtime_routes(
         if not _loopback_host(client_host):
             await _close(websocket, CLOSE_LOOPBACK_REQUIRED)
             return
-        if any(key.lower() in {"token", "runtime_token"} for key in websocket.query_params):
+        # No query string is part of the private transport contract. Rejecting
+        # all query parameters prevents a caller from placing a runtime token
+        # under an alternate key that access logs could retain.
+        if websocket.query_params:
             await _close(websocket, CLOSE_AUTHENTICATION_FAILED)
             return
         token = _bearer_token(websocket.headers.get("authorization"))
@@ -424,14 +432,21 @@ def register_runtime_routes(
                         if len(raw) > MAX_CONTROL_FRAME_BYTES:
                             await _close(websocket, CLOSE_TOO_LARGE)
                             break
-                        live_registry.enqueue_inbound(runtime_instance_id, raw)
+                        live_registry.enqueue_inbound(
+                            runtime_instance_id,
+                            raw,
+                            connection_id=registration.connection_id,
+                        )
                     except WorkerBackpressureError:
                         await _close(websocket, CLOSE_BACKPRESSURE)
                         break
                     except WorkerNotReadyError:
                         await _close(websocket, CLOSE_NOT_READY)
                         break
-                    except (ProtocolError, WorkerProtocolError, WorkerIdentityConflict):
+                    except WorkerIdentityConflict:
+                        await _close(websocket, CLOSE_IDENTITY_CONFLICT)
+                        break
+                    except (ProtocolError, WorkerProtocolError):
                         await _close(websocket, CLOSE_PROTOCOL_ERROR)
                         break
             finally:

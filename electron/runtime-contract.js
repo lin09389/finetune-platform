@@ -147,7 +147,8 @@ function createServiceDescriptors(paths) {
   const shared = {
     cwd: paths.dataRoot,
     restart: { maxAttempts: 3, windowMs: 60_000, delayMs: 1_000 },
-    startupTimeoutMs: 45_000,
+      startupTimeoutMs: 45_000,
+      startupProbeIntervalMs: 250,
     healthIntervalMs: 5_000,
     stopTimeoutMs: 8_000,
   };
@@ -174,6 +175,7 @@ function createServiceDescriptors(paths) {
         && payload?.runtime_name === 'pi'
         && payload?.tool_execution === 'sequential',
       runtimeKind: 'pi-websocket',
+      startupProbeIntervalMs: 1_000,
     }),
     Object.freeze({
       ...shared,

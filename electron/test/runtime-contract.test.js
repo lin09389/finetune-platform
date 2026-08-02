@@ -31,6 +31,7 @@ test('desktop protocol and service endpoints are frozen at v1', () => {
   ]);
   assert.equal(services[0].healthUrl, 'http://127.0.0.1:8010/health');
   assert.equal(services[1].healthUrl, 'http://127.0.0.1:8010/internal/agent-runtime/status');
+  assert.equal(services[1].startupProbeIntervalMs, 1_000);
   assert.equal(services[1].runtimeKind, 'pi-websocket');
   assert.equal(services[2].healthUrl, 'http://127.0.0.1:8020/health');
   assert.equal(services[3].healthUrl, null);

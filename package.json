@@ -7,10 +7,12 @@
   "license": "MIT",
   "scripts": {
     "dev": "concurrently \"npm run dev:react\" \"npm run dev:electron\"",
+    "predev": "npm run build:pi-runtime",
     "dev:react": "cd client && npm run dev -- --host 127.0.0.1 --port 5173",
     "dev:electron": "wait-on http://127.0.0.1:5173 && electron .",
     "check:encoding": "python scripts/check_encoding.py",
     "test:desktop": "node --test electron/test/*.test.js",
+    "pretest:desktop": "npm run build:pi-runtime",
     "test:runtime-pack": "node --test electron/test/runtime-pack-policy.test.js",
     "test:package-policy": "node --test electron/test/package-policy.test.js",
     "build:pi-runtime": "tsc -p electron/pi-runtime/tsconfig.json",

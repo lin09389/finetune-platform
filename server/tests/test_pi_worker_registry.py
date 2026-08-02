@@ -12,6 +12,7 @@ from agent_runtime.contracts import (
     CancellationRequest,
     CancelReason,
     Heartbeat,
+    RuntimeAcknowledgement,
     RuntimeCapabilities,
     RuntimeIdentity,
 )
@@ -21,12 +22,18 @@ from agent_runtime.protocol import (
     FrameType,
     HeartbeatFrame,
     HeartbeatPayload,
+    LifecyclePayload,
     ProtocolError,
+    RuntimeAckFrame,
+    RuntimeAckPayload,
+    TurnStartedFrame,
     encode_frame,
 )
 from agent_runtime.repository import AgentRuntimeRepository
 from agent_runtime.worker_registry import (
     PI_RUNTIME_VERSION,
+    PI_TO_PYTHON_FRAME_TYPES,
+    PYTHON_TO_PI_FRAME_TYPES,
     JournalAuthorityError,
     WorkerBackpressureError,
     WorkerIdentityConflict,
@@ -87,6 +94,38 @@ def cancel_frame(frame_id: str = "frame-1") -> CancelFrame:
     )
 
 
+def ack_frame(sequence: int = 0) -> RuntimeAckFrame:
+    return RuntimeAckFrame(
+        frame_id=f"ack-{sequence}",
+        correlation_id=f"ack-correlation-{sequence}",
+        session_id="session-1",
+        operation_id="operation-1",
+        sequence=sequence,
+        sent_at=NOW,
+        payload=RuntimeAckPayload(
+            ack=RuntimeAcknowledgement(
+                operation_id="operation-1",
+                session_id="session-1",
+                accepted=True,
+                ack_for_type="runtime.cancel",
+                acknowledged_at=NOW,
+            )
+        ),
+    )
+
+
+def lifecycle_frame(sequence: int = 0) -> TurnStartedFrame:
+    return TurnStartedFrame(
+        frame_id=f"turn-started-{sequence}",
+        correlation_id=f"turn-correlation-{sequence}",
+        session_id="session-1",
+        operation_id="operation-1",
+        sequence=sequence,
+        sent_at=NOW,
+        payload=LifecyclePayload(turn_id="turn-1"),
+    )
+
+
 def test_registry_registers_one_strict_sequential_worker() -> None:
     registry = WorkerRegistry()
     worker = registry.bootstrap(identity=identity(), capabilities=RuntimeCapabilities())
@@ -102,6 +141,11 @@ def test_registry_registers_one_strict_sequential_worker() -> None:
     assert registration.capabilities.tool_execution == "sequential"
     assert registration.schedulable is True
     assert registry.get("runtime-1") is registration
+
+
+def test_runtime_frame_direction_matrix_is_exhaustive_and_disjoint() -> None:
+    assert not (PI_TO_PYTHON_FRAME_TYPES & PYTHON_TO_PI_FRAME_TYPES)
+    assert frozenset(FrameType) == PI_TO_PYTHON_FRAME_TYPES | PYTHON_TO_PI_FRAME_TYPES
 
 
 def test_registry_rejects_concurrent_duplicate_and_bad_token() -> None:
@@ -242,13 +286,13 @@ def test_bounded_inbound_and_outbound_queues_fail_with_retryable_backpressure() 
         connection_id="connection-1",
     )
 
-    registry.enqueue_outbound("runtime-1", heartbeat())
+    registry.enqueue_outbound("runtime-1", ack_frame())
     with pytest.raises(WorkerBackpressureError) as outbound_error:
-        registry.enqueue_outbound("runtime-1", heartbeat(sequence=1))
+        registry.enqueue_outbound("runtime-1", ack_frame(sequence=1))
     assert outbound_error.value.code == "RUNTIME_BACKPRESSURE"
     assert outbound_error.value.retryable is True
 
-    raw = encode_frame(cancel_frame())
+    raw = encode_frame(lifecycle_frame())
     registry.enqueue_inbound("runtime-1", raw)
     with pytest.raises(WorkerBackpressureError) as inbound_error:
         registry.enqueue_inbound("runtime-1", raw)
@@ -271,6 +315,60 @@ def test_heartbeat_updates_liveness_without_filling_application_queue() -> None:
     assert registry.get("runtime-1").last_heartbeat_at is not None
     with pytest.raises(TimeoutError):
         registry.pop_inbound("runtime-1", timeout=0.01)
+
+
+def test_replaced_socket_cannot_write_into_or_refresh_the_new_connection() -> None:
+    current = [100.0]
+    registry = WorkerRegistry(clock=lambda: current[0])
+    first = registry.bootstrap(identity=identity(), capabilities=RuntimeCapabilities())
+    registry.register(
+        identity=first.identity,
+        capabilities=first.capabilities,
+        token=first.token.reveal(),
+        connection_id="connection-old",
+    )
+    second = registry.bootstrap(
+        identity=identity(binding_id="process-2"),
+        capabilities=RuntimeCapabilities(),
+    )
+    replacement = registry.register(
+        identity=second.identity,
+        capabilities=second.capabilities,
+        token=second.token.reveal(),
+        connection_id="connection-new",
+    )
+    current[0] = 101.0
+
+    with pytest.raises(WorkerIdentityConflict, match="replaced"):
+        registry.enqueue_inbound(
+            "runtime-1",
+            encode_frame(heartbeat()),
+            connection_id="connection-old",
+        )
+
+    assert replacement.last_heartbeat_at == 100.0
+    registry.enqueue_inbound(
+        "runtime-1",
+        encode_frame(heartbeat()),
+        connection_id="connection-new",
+    )
+    assert replacement.last_heartbeat_at == 101.0
+
+
+def test_transport_rejects_frames_sent_in_the_wrong_direction() -> None:
+    registry = WorkerRegistry()
+    worker = registry.bootstrap(identity=identity(), capabilities=RuntimeCapabilities())
+    registry.register(
+        identity=worker.identity,
+        capabilities=worker.capabilities,
+        token=worker.token.reveal(),
+        connection_id="connection-1",
+    )
+
+    with pytest.raises(Exception, match="direction"):
+        registry.enqueue_inbound("runtime-1", encode_frame(ack_frame()))
+    with pytest.raises(Exception, match="direction"):
+        registry.enqueue_outbound("runtime-1", heartbeat())
 
 
 def test_transport_uses_strict_frame_codec_and_rejects_unready_turn_execution() -> None:
@@ -316,12 +414,13 @@ def test_command_send_requires_the_task_2_sqlite_journal(tmp_path: Path) -> None
     with pytest.raises(JournalAuthorityError):
         registry.enqueue_outbound("runtime-1", cancel_frame())
 
-    repository.append_runtime_event(
+    repository.accept_command(
         session_id="session-1",
         frame_id="frame-1",
         operation_id="operation-1",
-        event_type="runtime.command.accepted",
-        payload={"operation_type": "runtime.cancel"},
+        idempotency_key="idempotency-1",
+        operation_type="runtime.cancel",
+        payload={"target_operation_id": "target-1"},
         sequence=0,
     )
     registry.send_command("runtime-1", cancel_frame())

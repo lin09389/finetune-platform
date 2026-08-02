@@ -11,6 +11,7 @@ import WebSocket from "ws";
 import {
   decodeFrame,
   encodeFrame,
+  FRAME_TYPES,
   MAX_CONTROL_FRAME_BYTES,
   ProtocolError,
   RuntimeFrame,
@@ -29,6 +30,51 @@ const CLOSE_NOT_READY = 4408;
 const CLOSE_TOO_LARGE = 4409;
 const CLOSE_BACKPRESSURE = 4429;
 const UNSUPPORTED_TYPES = new Set(["runtime.start_turn", "model.sample", "tool.invoke"]);
+const PI_TO_PYTHON_TYPES = new Set([
+  "model.sample",
+  "tool.invoke",
+  "runtime.snapshot_candidate",
+  "runtime.heartbeat",
+  "turn.started",
+  "turn.completed",
+  "turn.failed",
+  "message.started",
+  "message.completed",
+  "tool.started",
+  "tool.completed",
+  "queue.accepted",
+  "queue.consumed",
+]);
+const PYTHON_TO_PI_TYPES = new Set([
+  "runtime.start_turn",
+  "runtime.cancel",
+  "runtime.enqueue_steering",
+  "runtime.enqueue_followup",
+  "runtime.resolve_approval",
+  "runtime.restore",
+  "runtime.close_session",
+  "model.delta",
+  "model.completion",
+  "model.error",
+  "tool.result",
+  "tool.error",
+  "runtime.ack",
+]);
+const DIRECTED_FRAME_TYPES = new Set([...PI_TO_PYTHON_TYPES, ...PYTHON_TO_PI_TYPES]);
+if (DIRECTED_FRAME_TYPES.size !== FRAME_TYPES.length
+  || FRAME_TYPES.some((frameType) => !DIRECTED_FRAME_TYPES.has(frameType))) {
+  throw new Error("agent.pi.runtime.v1 frame directions must be exhaustive and disjoint");
+}
+const ALLOWED_PI_RUNTIME_ENV_KEYS = new Set([
+  "PI_RUNTIME_WS_URL",
+  "PI_RUNTIME_TOKEN",
+  "PI_RUNTIME_INSTANCE_ID",
+  "PI_RUNTIME_PROCESS_BINDING_ID",
+  "PI_RUNTIME_VERSION",
+  "PI_RUNTIME_HEARTBEAT_INTERVAL_MS",
+  "PI_RUNTIME_RECONNECT_INITIAL_MS",
+  "PI_RUNTIME_RECONNECT_MAX_MS",
+]);
 
 type ParentPortLike = {
   on(event: "message", listener: (message: unknown) => void): void;
@@ -57,7 +103,7 @@ function requiredEnv(name: string): string {
 }
 
 function providerCredentialKey(key: string): boolean {
-  if (key === "PI_RUNTIME_TOKEN" || key.startsWith("PI_RUNTIME_")) return false;
+  if (key.startsWith("PI_RUNTIME_")) return !ALLOWED_PI_RUNTIME_ENV_KEYS.has(key);
   return /^(?:OPENAI|ANTHROPIC|DEEPSEEK|GEMINI|MISTRAL|COHERE|GROQ|XAI|AZURE_|AWS_|GOOGLE_|HF_|HUGGINGFACE_|TOGETHER_|PERPLEXITY_)/i.test(key)
     || /(?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET|PASSWORD|CREDENTIAL|AUTH[_-]?TOKEN|JWT_SECRET|INTERNAL_SERVICE|INFERENCE_INTERNAL)/i.test(key);
 }
@@ -185,6 +231,8 @@ class PiTransportWorker {
   private readonly outboundQueue: Buffer[] = [];
   private readonly inboundQueue: Buffer[] = [];
   private processingInbound = false;
+  private sendingOutbound = false;
+  private handshakeAccepted = false;
   private heartbeatSequence = 0;
   private reconnectAttempt = 0;
   private connectionAttempt = 0;
@@ -196,6 +244,7 @@ class PiTransportWorker {
     assertMinimalEnvironment();
     this.websocketUrl = requiredEnv("PI_RUNTIME_WS_URL");
     this.token = requiredEnv("PI_RUNTIME_TOKEN");
+    delete runtimeProcess.PI_RUNTIME_TOKEN;
     this.runtimeInstanceId = requiredEnv("PI_RUNTIME_INSTANCE_ID");
     this.processBindingId = requiredEnv("PI_RUNTIME_PROCESS_BINDING_ID");
     if (runtimeProcess.PI_RUNTIME_VERSION && runtimeProcess.PI_RUNTIME_VERSION !== PI_RUNTIME_VERSION) {
@@ -255,8 +304,12 @@ class PiTransportWorker {
       this.rejectNotReady();
       return;
     }
+    if (!PI_TO_PYTHON_TYPES.has(frame.type)) {
+      this.safeProtocolFailure(new ProtocolError("runtime frame direction is invalid"));
+      return;
+    }
     if (this.outboundQueue.length >= MAX_QUEUE_SIZE) {
-      status({ type: "backpressure", code: "RUNTIME_BACKPRESSURE", retryable: true });
+      this.rejectBackpressure();
       return;
     }
     this.outboundQueue.push(encoded);
@@ -278,7 +331,7 @@ class PiTransportWorker {
       return;
     }
     this.socket = socket;
-    let handshakeAccepted = false;
+    this.handshakeAccepted = false;
     socket.on("open", () => {
       socket.send(handshakeMessage(this.runtimeInstanceId, this.processBindingId));
     });
@@ -288,7 +341,7 @@ class PiTransportWorker {
         this.closeWithCode(CLOSE_TOO_LARGE);
         return;
       }
-      if (!handshakeAccepted) {
+      if (!this.handshakeAccepted) {
         let parsed: unknown;
         try {
           parsed = JSON.parse(bytes.toString("utf8"));
@@ -300,7 +353,7 @@ class PiTransportWorker {
           this.closeWithCode(CLOSE_PROTOCOL_ERROR);
           return;
         }
-        handshakeAccepted = true;
+        this.handshakeAccepted = true;
         this.reconnectAttempt = 0;
         status({ type: "ready", connection_attempt: this.connectionAttempt });
         this.startHeartbeat();
@@ -320,6 +373,8 @@ class PiTransportWorker {
     });
     socket.on("close", (code) => {
       if (this.socket === socket) this.socket = null;
+      this.handshakeAccepted = false;
+      this.sendingOutbound = false;
       this.clearHeartbeatTimer();
       if (this.closing || this.fatal) {
         this.finish(this.fatal ? 1 : 0);
@@ -350,6 +405,10 @@ class PiTransportWorker {
             this.rejectNotReady();
             return;
           }
+          if (!PYTHON_TO_PI_TYPES.has(frame.type)) {
+            this.safeProtocolFailure(new ProtocolError("runtime frame direction is invalid"));
+            return;
+          }
           status({ type: "frame", frame });
         } catch (error) {
           this.safeProtocolFailure(error);
@@ -362,11 +421,21 @@ class PiTransportWorker {
   }
 
   private flushOutbound(): void {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
-    while (this.outboundQueue.length > 0 && this.socket.readyState === WebSocket.OPEN) {
-      const value = this.outboundQueue.shift();
-      if (value) this.socket.send(value);
-    }
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN
+      || !this.handshakeAccepted || this.sendingOutbound) return;
+    const value = this.outboundQueue.shift();
+    if (!value) return;
+    this.sendingOutbound = true;
+    const socket = this.socket;
+    socket.send(value, (error?: Error) => {
+      if (this.socket !== socket) return;
+      this.sendingOutbound = false;
+      if (error) {
+        socket.close(CLOSE_PROTOCOL_ERROR, "runtime transport send failed");
+        return;
+      }
+      this.flushOutbound();
+    });
   }
 
   private startHeartbeat(): void {
@@ -398,6 +467,12 @@ class PiTransportWorker {
     this.fatal = true;
     status({ type: "rejected", code: "PI_RUNTIME_NOT_READY", retryable: false });
     this.closeWithCode(CLOSE_NOT_READY);
+  }
+
+  private rejectBackpressure(): void {
+    this.fatal = true;
+    status({ type: "backpressure", code: "RUNTIME_BACKPRESSURE", retryable: true });
+    this.closeWithCode(CLOSE_BACKPRESSURE);
   }
 
   private safeProtocolFailure(error: unknown): void {

@@ -6,8 +6,14 @@ import json
 from datetime import UTC, datetime
 
 import pytest
-from agent_runtime.contracts import Heartbeat, RuntimeCapabilities
-from agent_runtime.protocol import HeartbeatFrame, HeartbeatPayload, encode_frame
+from agent_runtime.contracts import Heartbeat, RuntimeAcknowledgement, RuntimeCapabilities
+from agent_runtime.protocol import (
+    HeartbeatFrame,
+    HeartbeatPayload,
+    RuntimeAckFrame,
+    RuntimeAckPayload,
+    encode_frame,
+)
 from agent_runtime.websocket import (
     BOOTSTRAP_PATH,
     CLOSE_PROTOCOL_ERROR,
@@ -57,6 +63,7 @@ def bootstrap(client: TestClient, *, instance_id: str = "runtime-1", binding_id:
         },
     )
     assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
     return response.json()
 
 
@@ -94,12 +101,69 @@ def heartbeat_frame(instance_id: str = "runtime-1") -> bytes:
     )
 
 
+def ack_frame() -> RuntimeAckFrame:
+    return RuntimeAckFrame(
+        frame_id="ack-1",
+        correlation_id="ack-correlation-1",
+        session_id="runtime-session",
+        operation_id="runtime-ack",
+        sequence=0,
+        sent_at=NOW,
+        payload=RuntimeAckPayload(
+            ack=RuntimeAcknowledgement(
+                operation_id="runtime-ack",
+                session_id="runtime-session",
+                accepted=True,
+                ack_for_type="runtime.cancel",
+                acknowledged_at=NOW,
+            )
+        ),
+    )
+
+
 def test_bootstrap_requires_loopback_internal_key_and_is_not_public_schema() -> None:
     app, _ = make_app()
     with TestClient(LoopbackClientApp(app)) as client:
         unauthorized = client.post(BOOTSTRAP_PATH, json={})
         assert unauthorized.status_code == 401
         assert BOOTSTRAP_PATH not in (client.get("/openapi.json").json().get("paths") or {})
+
+
+def test_bootstrap_token_is_hidden_from_dto_repr_and_capability_drift_is_stable() -> None:
+    from agent_runtime.websocket import RuntimeBootstrapResponse
+
+    dto = RuntimeBootstrapResponse(
+        schema_version="agent.pi.runtime.bootstrap.v1",
+        runtime_instance_id="runtime-1",
+        process_binding_id="process-1",
+        protocol_version="agent.pi.runtime.v1",
+        websocket_url="ws://127.0.0.1:8010/internal/agent-runtime/ws/runtime-1/process-1",
+        websocket_path="/internal/agent-runtime/ws/runtime-1/process-1",
+        token="secret-runtime-token-that-must-not-appear",
+    )
+    assert "secret-runtime-token" not in repr(dto)
+
+    app, _ = make_app()
+    with TestClient(LoopbackClientApp(app)) as client:
+        bootstrap(client)
+        payload = {
+            "schema_version": "agent.pi.runtime.bootstrap.v1",
+            "runtime_name": "pi",
+            "runtime_version": "0.83.0",
+            "runtime_instance_id": "runtime-1",
+            "process_binding_id": "process-1",
+            "protocol_version": "agent.pi.runtime.v1",
+            "capabilities": RuntimeCapabilities(
+                supports_snapshots=False,
+            ).model_dump(mode="json"),
+        }
+        response = client.post(
+            BOOTSTRAP_PATH,
+            headers={"Authorization": f"Bearer {INTERNAL_KEY}"},
+            json=payload,
+        )
+        assert response.status_code == 409
+        assert response.json() == {"detail": "runtime bootstrap identity conflict"}
 
 
 def test_real_websocket_authentication_negotiation_heartbeat_and_bidirectional_frame() -> None:
@@ -117,9 +181,9 @@ def test_real_websocket_authentication_negotiation_heartbeat_and_bidirectional_f
             assert accepted["type"] == "runtime.handshake.accepted"
             assert "token" not in json.dumps(accepted)
 
-            registry.enqueue_outbound("runtime-1", HeartbeatFrame.model_validate(json.loads(heartbeat_frame())))
+            registry.enqueue_outbound("runtime-1", ack_frame())
             outbound = websocket.receive_bytes()
-            assert json.loads(outbound)["type"] == "runtime.heartbeat"
+            assert json.loads(outbound)["type"] == "runtime.ack"
 
             websocket.send_bytes(heartbeat_frame())
             assert registry.get("runtime-1").last_heartbeat_at is not None
@@ -133,6 +197,19 @@ def test_bad_token_is_rejected_before_websocket_accept() -> None:
         with pytest.raises(Exception) as excinfo, client.websocket_connect(
             ws_path,
             headers={"Authorization": "Bearer wrong-token"},
+        ):
+            pass
+        assert "403" in str(excinfo.value) or "4401" in str(excinfo.value)
+
+
+def test_websocket_rejects_every_query_string_before_accept() -> None:
+    app, _ = make_app()
+    with TestClient(LoopbackClientApp(app)) as client:
+        response = bootstrap(client)
+        ws_path = response["websocket_url"].split("127.0.0.1:8010", 1)[-1]
+        with pytest.raises(Exception) as excinfo, client.websocket_connect(
+            f"{ws_path}?authorization={response['token']}",
+            headers={"Authorization": f"Bearer {response['token']}"},
         ):
             pass
         assert "403" in str(excinfo.value) or "4401" in str(excinfo.value)

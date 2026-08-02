@@ -40,6 +40,7 @@ const DEV_FRONTEND_URL = process.env.ELECTRON_RENDERER_URL || 'http://127.0.0.1:
 const isDev = !app.isPackaged;
 const PI_RUNTIME_VERSION = '0.83.0';
 const PI_RUNTIME_BOOTSTRAP_PATH = '/internal/agent-runtime/bootstrap';
+const PI_RUNTIME_BOOTSTRAP_TIMEOUT_MS = 5_000;
 const PI_RUNTIME_CAPABILITIES = Object.freeze({
   protocol_version: 'agent.pi.runtime.v1',
   tool_execution: 'sequential',
@@ -113,6 +114,7 @@ async function requestPiRuntimeBootstrap({ internalServiceKey, runtimeInstanceId
         Authorization: `Bearer ${internalServiceKey}`,
         'Content-Type': 'application/json',
       },
+      signal: AbortSignal.timeout(PI_RUNTIME_BOOTSTRAP_TIMEOUT_MS),
       body: JSON.stringify({
         schema_version: 'agent.pi.runtime.bootstrap.v1',
         runtime_name: 'pi',
@@ -171,6 +173,7 @@ async function spawnPiRuntime({ internalServiceKey, runtimeInstanceId }) {
       processBindingId,
     }),
   });
+  child.__finetuneUtilityProcess = true;
   child.__piRuntimeBinding = processBindingId;
   return child;
 }
@@ -370,7 +373,9 @@ async function initializeDesktopRuntime() {
       gracefulStop: async (id, child) => {
         if (id === 'pi-runtime' && typeof child.postMessage === 'function') {
           child.postMessage({ type: 'close' });
+          return true;
         }
+        return false;
       },
       log: console,
     });

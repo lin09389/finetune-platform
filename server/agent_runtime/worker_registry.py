@@ -54,6 +54,39 @@ RUNTIME_COMMAND_TYPES: Final[frozenset[FrameType]] = frozenset(
         FrameType.RUNTIME_CLOSE_SESSION,
     }
 )
+PYTHON_TO_PI_FRAME_TYPES: Final[frozenset[FrameType]] = frozenset(
+    {
+        *RUNTIME_COMMAND_TYPES,
+        FrameType.MODEL_DELTA,
+        FrameType.MODEL_COMPLETION,
+        FrameType.MODEL_ERROR,
+        FrameType.TOOL_RESULT,
+        FrameType.TOOL_ERROR,
+        FrameType.RUNTIME_ACK,
+    }
+)
+PI_TO_PYTHON_FRAME_TYPES: Final[frozenset[FrameType]] = frozenset(
+    {
+        FrameType.MODEL_SAMPLE,
+        FrameType.TOOL_INVOKE,
+        FrameType.RUNTIME_SNAPSHOT_CANDIDATE,
+        FrameType.RUNTIME_HEARTBEAT,
+        FrameType.TURN_STARTED,
+        FrameType.TURN_COMPLETED,
+        FrameType.TURN_FAILED,
+        FrameType.MESSAGE_STARTED,
+        FrameType.MESSAGE_COMPLETED,
+        FrameType.TOOL_STARTED,
+        FrameType.TOOL_COMPLETED,
+        FrameType.QUEUE_ACCEPTED,
+        FrameType.QUEUE_CONSUMED,
+    }
+)
+if (
+    PYTHON_TO_PI_FRAME_TYPES & PI_TO_PYTHON_FRAME_TYPES
+    or frozenset(FrameType) != PYTHON_TO_PI_FRAME_TYPES | PI_TO_PYTHON_FRAME_TYPES
+):
+    raise RuntimeError("agent.pi.runtime.v1 frame directions must be exhaustive and disjoint")
 
 
 class WorkerRegistryError(RuntimeError):
@@ -342,9 +375,9 @@ class WorkerRegistry:
             # just before rotation and replace the newer binding afterward.
             self.verify_token(runtime, token)
             grant = self._grants.get(key)
-            if grant is not None and (
-                grant.identity != runtime or grant.capabilities != negotiated
-            ):
+            if grant is None:
+                raise WorkerTokenError("worker bootstrap grant is missing")
+            if grant.identity != runtime or grant.capabilities != negotiated:
                 raise WorkerIdentityConflict("runtime capability negotiation conflict")
 
             current = self._registrations.get(runtime.instance_id)
@@ -450,41 +483,58 @@ class WorkerRegistry:
                 self._deactivate_locked(registration, revoke_token=False)
         return tuple(stale)
 
-    def enqueue_inbound(self, runtime_instance_id: str, raw: bytes | bytearray | memoryview) -> RuntimeFrame:
-        registration = self.require(runtime_instance_id)
+    def enqueue_inbound(
+        self,
+        runtime_instance_id: str,
+        raw: bytes | bytearray | memoryview,
+        *,
+        connection_id: str | None = None,
+    ) -> RuntimeFrame:
         try:
             frame = decode_frame(raw)
         except ProtocolError:
             raise
         self.reject_unimplemented_type(frame.type)
+        if frame.type not in PI_TO_PYTHON_FRAME_TYPES:
+            raise WorkerProtocolError("runtime frame direction is invalid")
         encoded = encode_frame(frame)
         # Decode after encoding as a defense against transport adapters that
         # accidentally bypass the strict codec at either side.
         decoded = decode_frame(encoded)
-        if frame.type is FrameType.RUNTIME_HEARTBEAT:
-            heartbeat = decoded.payload.heartbeat
-            if heartbeat.runtime_instance_id != registration.identity.instance_id:
-                raise WorkerProtocolError("heartbeat runtime identity conflict")
-            self.record_heartbeat(
-                runtime_instance_id,
-                sequence=heartbeat.sequence,
-                process_binding_id=registration.identity.process_binding_id,
-            )
-            # Liveness heartbeats are consumed by the registry itself; they
-            # must not fill the application event queue while no turn
-            # executor is present in Task 3B.
-            return decoded
-        registration.connection.put_inbound(encoded)
+        self.cleanup_stale()
+        with self._lock:
+            registration = self._registrations.get(str(runtime_instance_id))
+            if registration is None or not registration.active or not registration.schedulable:
+                raise WorkerNotReadyError("Pi worker is not schedulable")
+            if connection_id is not None and registration.connection_id != connection_id:
+                raise WorkerIdentityConflict("worker connection was replaced")
+            if frame.type is FrameType.RUNTIME_HEARTBEAT:
+                heartbeat = decoded.payload.heartbeat
+                if heartbeat.runtime_instance_id != registration.identity.instance_id:
+                    raise WorkerProtocolError("heartbeat runtime identity conflict")
+                registration.last_heartbeat_at = self.clock()
+                registration.schedulable = True
+                # Liveness heartbeats are consumed by the registry itself; they
+                # must not fill the application event queue while no turn
+                # executor is present in Task 3B.
+                return decoded
+            registration.connection.put_inbound(encoded)
         return decoded
 
     def enqueue_outbound(self, runtime_instance_id: str, frame: RuntimeFrame) -> RuntimeFrame:
-        registration = self.require(runtime_instance_id)
         self.reject_unimplemented_type(frame.type)
+        if frame.type not in PYTHON_TO_PI_FRAME_TYPES:
+            raise WorkerProtocolError("runtime frame direction is invalid")
         if frame.type in RUNTIME_COMMAND_TYPES:
             self._require_journal_fact(frame)
         encoded = encode_frame(frame)
         decoded = decode_frame(encoded)
-        registration.connection.put_outbound(encoded)
+        self.cleanup_stale()
+        with self._lock:
+            registration = self._registrations.get(str(runtime_instance_id))
+            if registration is None or not registration.active or not registration.schedulable:
+                raise WorkerNotReadyError("Pi worker is not schedulable")
+            registration.connection.put_outbound(encoded)
         return decoded
 
     def send_command(self, runtime_instance_id: str, frame: RuntimeFrame) -> RuntimeFrame:
@@ -521,8 +571,20 @@ class WorkerRegistry:
             or journal.get("session_id") != frame.session_id
             or journal.get("frame_id") != frame.frame_id
             or journal.get("operation_id") != frame.operation_id
+            or journal.get("event_type") != "runtime.command.accepted"
         ):
             raise JournalAuthorityError("runtime command is missing its committed journal fact")
+        payload = journal.get("payload")
+        if not isinstance(payload, Mapping) or payload.get("operation_type") != frame.type.value:
+            raise JournalAuthorityError("runtime command journal fact has the wrong operation type")
+        operation = repository.get_operation(frame.session_id, frame.operation_id)
+        if (
+            operation is None
+            or operation.get("frame_id") != frame.frame_id
+            or operation.get("operation_type") != frame.type.value
+            or operation.get("status") != "accepted"
+        ):
+            raise JournalAuthorityError("runtime command operation is not durably accepted")
 
     def _deactivate_locked(self, registration: WorkerRegistration, *, revoke_token: bool) -> None:
         registration.active = False
@@ -574,6 +636,8 @@ __all__ = [
     "JournalAuthorityError",
     "MAX_QUEUE_LIMIT",
     "PI_RUNTIME_VERSION",
+    "PI_TO_PYTHON_FRAME_TYPES",
+    "PYTHON_TO_PI_FRAME_TYPES",
     "RUNTIME_COMMAND_TYPES",
     "UNIMPLEMENTED_FRAME_TYPES",
     "WorkerBackpressureError",

@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const test = require('node:test');
-const { ProcessSupervisor } = require('../process-supervisor');
+const { ProcessSupervisor, terminateOwnedProcess } = require('../process-supervisor');
 
 function fakeChild(id, pid) {
   const child = new EventEmitter();
@@ -87,6 +87,37 @@ test('supervisor gives Pi a graceful close opportunity before forced termination
   await supervisor.stopService('pi-runtime');
   assert.deepEqual(graceful, ['pi-runtime']);
   assert.deepEqual(forced, []);
+});
+
+test('supervisor waits for an asynchronous Pi graceful close before terminating it', async () => {
+  const events = [];
+  const child = fakeChild('pi-runtime', 203);
+  const supervisor = new ProcessSupervisor({
+    descriptors: descriptors().filter((descriptor) => descriptor.id === 'pi-runtime'),
+    python: { command: 'python', prefixArgs: [] },
+    environment: {},
+    probe: async () => true,
+    sleep: async (milliseconds) => { events.push(`sleep:${milliseconds}`); },
+    spawnProcess: () => child,
+    gracefulStop: async () => { events.push('graceful'); return true; },
+    terminateProcess: async (_child, { force }) => {
+      events.push(`terminate:${force}`);
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+    },
+    log: {},
+  });
+
+  await supervisor.startService('pi-runtime');
+  await supervisor.stopService('pi-runtime');
+  assert.deepEqual(events, ['graceful', 'sleep:10', 'terminate:false']);
+});
+
+test('owned Electron utility processes terminate through their process adapter', async () => {
+  let kills = 0;
+  const child = { pid: 204, __finetuneUtilityProcess: true, kill: () => { kills += 1; } };
+  await terminateOwnedProcess(child, { force: false });
+  assert.equal(kills, 1);
 });
 
 test('supervisor passes per-service probe headers without putting them in public status', async () => {

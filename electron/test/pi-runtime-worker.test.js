@@ -113,6 +113,28 @@ function handshakeMessage() {
   });
 }
 
+function heartbeatMessage(sequence = 0) {
+  const sentAt = '2026-08-02T04:00:00Z';
+  return {
+    schema_version: 'agent.pi.runtime.v1',
+    frame_id: `heartbeat-${sequence}`,
+    correlation_id: `heartbeat-correlation-${sequence}`,
+    session_id: 'runtime-session-runtime-worker-test',
+    operation_id: 'runtime-heartbeat',
+    sequence,
+    type: 'runtime.heartbeat',
+    sent_at: sentAt,
+    payload: {
+      heartbeat: {
+        contract_kind: 'event',
+        runtime_instance_id: 'runtime-worker-test',
+        sequence,
+        sent_at: sentAt,
+      },
+    },
+  };
+}
+
 test('compiled Pi worker registers, heartbeats, reconnects, and closes without token leakage', async (t) => {
   let connectionCount = 0;
   let heartbeatCount = 0;
@@ -238,4 +260,61 @@ test('worker refuses provider credentials in its child environment without leaki
   const output = child.__output();
   assert.doesNotMatch(output.output, /worker-secret-must-not-leak/);
   assert.doesNotMatch(output.errorOutput, /worker-secret-must-not-leak/);
+});
+
+test('worker queues ordinary frames until the handshake is accepted', async (t) => {
+  let accepted = false;
+  let earlyFrame = false;
+  let heartbeatReceived = false;
+  const { server, url } = await localServer((socket) => {
+    socket.on('message', (message) => {
+      const value = JSON.parse(message.toString());
+      if (value.type === 'runtime.handshake') {
+        setTimeout(() => {
+          accepted = true;
+          socket.send(JSON.stringify({
+            type: 'runtime.handshake.accepted',
+            schema_version: 'agent.pi.runtime.handshake.v1',
+            runtime_instance_id: 'runtime-worker-test',
+            process_binding_id: 'process-worker-test',
+            protocol_version: 'agent.pi.runtime.v1',
+            capabilities: {
+              protocol_version: 'agent.pi.runtime.v1',
+              tool_execution: 'sequential',
+              supports_steering: true,
+              supports_followup: true,
+              supports_approval_resume: true,
+              supports_snapshots: true,
+            },
+          }));
+        }, 100);
+        return;
+      }
+      if (!accepted) earlyFrame = true;
+      if (value.type === 'runtime.heartbeat') heartbeatReceived = true;
+    });
+  });
+  t.after(() => server.close());
+  const child = spawnWorker(url);
+  t.after(() => { if (!child.killed) child.kill(); });
+  await child.__status((value) => value.type === 'connecting');
+  child.stdin.write(`${JSON.stringify({ type: 'send-frame', frame: heartbeatMessage() })}\n`);
+  await child.__status((value) => value.type === 'ready');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(earlyFrame, false);
+  assert.equal(heartbeatReceived, true);
+  child.stdin.write('{"type":"close"}\n');
+  await once(child, 'exit');
+});
+
+test('worker rejects prefixed credential aliases in its child environment', async (t) => {
+  const secret = 'prefixed-secret-must-not-leak';
+  const child = spawnWorker('ws://127.0.0.1:9/not-used', { PI_RUNTIME_OPENAI_API_KEY: secret });
+  t.after(() => { if (!child.killed) child.kill(); });
+  const status = await child.__status((value) => value.type === 'failed');
+  assert.equal(status.code, 'PI_RUNTIME_ENV_FORBIDDEN');
+  await once(child, 'exit');
+  const output = child.__output();
+  assert.doesNotMatch(output.output, new RegExp(secret));
+  assert.doesNotMatch(output.errorOutput, new RegExp(secret));
 });
