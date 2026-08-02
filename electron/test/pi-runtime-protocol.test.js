@@ -62,7 +62,12 @@ test('TypeScript agent.pi.runtime.v1 decoder executes with Python golden parity'
     assert.equal(protocol.SCHEMA_VERSION, golden.schema_version);
     assert.equal(protocol.SCHEMA_VERSION, 'agent.pi.runtime.v1');
     assert.deepEqual([...protocol.FRAME_TYPES].sort(), [...golden.frame_types].sort());
+    assert.equal(protocol.FRAME_TYPES.length, 26);
+    assert.equal(golden.accepted_frames.length, 26);
     assert.equal(protocol.MAX_CONTROL_FRAME_BYTES, 1_048_576);
+
+    const acceptedTypes = new Set(golden.accepted_frames.map((frame) => frame.type));
+    assert.deepEqual([...acceptedTypes].sort(), [...golden.frame_types].sort());
 
     for (const frame of golden.accepted_frames) {
       const raw = Buffer.from(JSON.stringify(frame), 'utf8');
@@ -73,6 +78,8 @@ test('TypeScript agent.pi.runtime.v1 decoder executes with Python golden parity'
       const roundTrip = protocol.decodeFrame(encoded);
       assert.equal(roundTrip.type, frame.type);
       assert.equal(roundTrip.sequence, frame.sequence);
+      // encodeFrame must reject incomplete objects instead of trusting callers.
+      assert.throws(() => protocol.encodeFrame({ ...frame, payload: {} }), (error) => error.name === 'ProtocolError');
     }
 
     for (const caseItem of golden.rejected_cases) {
@@ -95,17 +102,32 @@ test('TypeScript agent.pi.runtime.v1 decoder executes with Python golden parity'
     assert.ok(charsNeeded < protocol.MAX_CONTROL_FRAME_BYTES);
     assert.throws(() => protocol.decodeFrame(multibyte), /before JSON decode/);
 
+    // Illegal UTF-8 must fail closed (fatal TextDecoder), not be replaced with U+FFFD.
+    const illegalUtf8 = Buffer.from([0x7b, 0xff, 0x7d]);
+    assert.throws(() => protocol.decodeFrame(illegalUtf8), /UTF-8/i);
+
     const publicKeys = protocol.publicEnvelopeKeys();
     assert.ok(!publicKeys.includes('token'));
     assert.ok(!publicKeys.includes('runtime_token'));
     assert.ok(!publicKeys.includes('api_key'));
+    assert.ok(protocol.FORBIDDEN_SECRET_FIELD_NAMES.has('api_key'));
+    assert.ok(!protocol.FORBIDDEN_SECRET_FIELD_NAMES.has('completion_tokens'));
 
-    const sample = golden.accepted_frames[0];
-    const encoded = protocol.encodeFrame(protocol.decodeFrame(Buffer.from(JSON.stringify(sample), 'utf8')));
-    const lowered = encoded.toString('utf8').toLowerCase();
-    assert.ok(!lowered.includes('runtime_token'));
-    assert.ok(!lowered.includes('api_key'));
-    assert.ok(!lowered.includes('authorization'));
+    const startTurn = golden.accepted_frames.find((frame) => frame.type === 'runtime.start_turn');
+    assert.ok(startTurn);
+    assert.match(startTurn.payload.turn.prompt_text, /Authorization: Bearer/);
+    const usageFrame = golden.accepted_frames.find((frame) => frame.type === 'model.delta');
+    assert.equal(usageFrame.payload.delta.usage.completion_tokens, 2);
+
+    // Incomplete nested payloads rejected by both decode and encode.
+    assert.throws(
+      () => protocol.decodeFrame(Buffer.from(JSON.stringify({ ...startTurn, payload: {} }), 'utf8')),
+      /missing required field|payload/i,
+    );
+    assert.throws(
+      () => protocol.decodeFrame(Buffer.from(JSON.stringify({ ...startTurn, payload: { turn: {} } }), 'utf8')),
+      /missing required field|payload\.turn/i,
+    );
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

@@ -14,6 +14,7 @@ from typing import Annotated, Any, Final, Literal
 from pydantic import Field, TypeAdapter, ValidationError, model_validator
 
 from .contracts import (
+    FORBIDDEN_SECRET_FIELD_NAMES,
     SCHEMA_VERSION,
     ApprovalResolutionRef,
     CancellationRequest,
@@ -130,13 +131,6 @@ class ModelErrorPayload(RuntimeDomainModel):
 class ToolResultPayload(RuntimeDomainModel):
     result: CanonicalToolResult
 
-    @model_validator(mode="after")
-    def reject_oversized_inline(self) -> ToolResultPayload:
-        text = self.result.inline_text
-        if text is not None and len(text.encode("utf-8")) > 65_536:
-            raise ValueError("inline tool result exceeds bound; use result_ref")
-        return self
-
 
 class ToolErrorPayload(RuntimeDomainModel):
     result: CanonicalToolResult
@@ -174,6 +168,12 @@ class LifecyclePayload(RuntimeDomainModel):
     tool_call_id: NonEmptyId | None = None
     queue_entry_id: NonEmptyId | None = None
     detail: Annotated[str, Field(max_length=10_000)] | None = None
+
+    @model_validator(mode="after")
+    def require_one_lifecycle_id(self) -> LifecyclePayload:
+        if not any((self.turn_id, self.message_id, self.tool_call_id, self.queue_entry_id)):
+            raise ValueError("lifecycle payload requires turn_id, message_id, tool_call_id, or queue_entry_id")
+        return self
 
 
 class StartTurnFrame(_FrameBase):
@@ -352,12 +352,13 @@ def _normalize_json(value: Any) -> Any:
 def encode_frame(frame: RuntimeFrame) -> bytes:
     """Encode a validated frame to deterministic UTF-8 JSON bytes."""
 
+    assert_envelope_correlation(frame)
     payload = _normalize_json(json.loads(frame.model_dump_json()))
-    text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    _assert_no_forbidden_secret_fields(payload)
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     raw = text.encode("utf-8")
     if len(raw) > MAX_CONTROL_FRAME_BYTES:
         raise ProtocolError("encoded control frame exceeds 1 MiB")
-    _assert_no_secret_leak(text)
     return raw
 
 
@@ -374,9 +375,11 @@ def decode_frame(raw: bytes | bytearray | memoryview) -> RuntimeFrame:
     except UnicodeDecodeError as exc:
         raise ProtocolError("control frame is not valid UTF-8") from exc
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, parse_constant=_reject_nonstandard_json_constant)
     except json.JSONDecodeError as exc:
         raise ProtocolError("control frame is not valid JSON") from exc
+    except ProtocolError:
+        raise
     if not isinstance(parsed, dict):
         raise ProtocolError("control frame must be a JSON object")
     schema_version = parsed.get("schema_version")
@@ -386,9 +389,15 @@ def decode_frame(raw: bytes | bytearray | memoryview) -> RuntimeFrame:
     if not isinstance(frame_type, str) or frame_type not in FRAME_TYPES:
         raise ProtocolError(f"unknown frame type: {frame_type!r}")
     try:
-        return _FRAME_ADAPTER.validate_python(parsed)
+        frame = _FRAME_ADAPTER.validate_python(parsed)
     except ValidationError as exc:
         raise ProtocolError(_safe_validation_message(exc)) from exc
+    assert_envelope_correlation(frame)
+    return frame
+
+
+def _reject_nonstandard_json_constant(value: str) -> None:
+    raise ProtocolError(f"non-standard JSON constant rejected: {value}")
 
 
 def _safe_validation_message(exc: ValidationError) -> str:
@@ -400,11 +409,43 @@ def _safe_validation_message(exc: ValidationError) -> str:
     return "; ".join(parts) or "invalid frame"
 
 
-def _assert_no_secret_leak(text: str) -> None:
-    lowered = text.lower()
-    for needle in ("runtime_token", "api_key", "authorization", "bearer ", "provider_secret"):
-        if needle in lowered:
-            raise ProtocolError("encoded frame must not contain secret fields")
+def _assert_no_forbidden_secret_fields(value: Any, *, path: str = "$") -> None:
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            normalized = str(key).lower().replace("-", "_")
+            if normalized in FORBIDDEN_SECRET_FIELD_NAMES:
+                raise ProtocolError(f"secret-bearing field {key!r} is forbidden at {path}")
+            _assert_no_forbidden_secret_fields(nested, path=f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, nested in enumerate(value):
+            _assert_no_forbidden_secret_fields(nested, path=f"{path}[{index}]")
+
+
+def assert_envelope_correlation(frame: RuntimeFrame) -> None:
+    """Ensure nested session/operation IDs match the envelope (fail closed)."""
+
+    payload = frame.payload.model_dump(mode="python")
+    _correlate_ids(
+        payload,
+        session_id=frame.session_id,
+        operation_id=frame.operation_id,
+        path="payload",
+    )
+
+
+def _correlate_ids(value: Any, *, session_id: str, operation_id: str, path: str) -> None:
+    if isinstance(value, dict):
+        nested_session = value.get("session_id")
+        if nested_session is not None and nested_session != session_id:
+            raise ProtocolError(f"{path}.session_id does not match envelope.session_id")
+        nested_operation = value.get("operation_id")
+        if nested_operation is not None and nested_operation != operation_id:
+            raise ProtocolError(f"{path}.operation_id does not match envelope.operation_id")
+        for key, nested in value.items():
+            _correlate_ids(nested, session_id=session_id, operation_id=operation_id, path=f"{path}.{key}")
+    elif isinstance(value, list | tuple):
+        for index, nested in enumerate(value):
+            _correlate_ids(nested, session_id=session_id, operation_id=operation_id, path=f"{path}[{index}]")
 
 
 class IssuedRuntimeToken:

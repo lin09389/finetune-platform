@@ -3,6 +3,10 @@
 These DTOs describe the platform's runtime control-plane facts. They must not
 import DeepAgents, LangGraph, FastAPI, Electron, or concrete model clients, and
 they never carry provider secrets, runtime tokens, or executable callables.
+
+Secret boundaries are schema-driven: only exact forbidden credential field names
+are rejected. Ordinary text (including documented Authorization examples) and
+usage counters such as ``completion_tokens`` are allowed.
 """
 
 from __future__ import annotations
@@ -30,7 +34,8 @@ SCHEMA_VERSION: Final[Literal["agent.pi.runtime.v1"]] = "agent.pi.runtime.v1"
 MAX_INLINE_TEXT_BYTES: Final[int] = 65_536
 TOOL_EXECUTION_MODE: Final[Literal["sequential"]] = "sequential"
 
-_SECRET_FIELD_NAMES: Final[frozenset[str]] = frozenset(
+# Exact credential field names only. Do not substring-match "token"/"secret".
+FORBIDDEN_SECRET_FIELD_NAMES: Final[frozenset[str]] = frozenset(
     {
         "api_key",
         "apikey",
@@ -95,6 +100,26 @@ def _coerce_tuple(value: object) -> tuple:
     raise ValueError("expected a list or tuple")
 
 
+def utf8_byte_length(value: str) -> int:
+    return len(value.encode("utf-8"))
+
+
+def _limit_utf8_bytes(max_bytes: int, *, field_name: str):
+    def _validate(value: str) -> str:
+        size = utf8_byte_length(value)
+        if size > max_bytes:
+            raise ValueError(f"{field_name} exceeds {max_bytes} UTF-8 bytes ({size})")
+        return value
+
+    return _validate
+
+
+def json_utf8_byte_length(value: object) -> int:
+    return len(
+        json.dumps(thaw_json(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+
+
 def _freeze_json(value: JsonValue) -> JsonValue:
     if isinstance(value, Mapping):
         _reject_secret_keys(value)
@@ -143,7 +168,7 @@ def jsonable(value: object) -> JsonValue:
 def _reject_secret_keys(value: Mapping[str, Any]) -> Mapping[str, Any]:
     for key in value:
         normalized = str(key).lower().replace("-", "_")
-        if normalized in _SECRET_FIELD_NAMES or any(part in normalized for part in ("api_key", "token", "secret", "password", "credential")):
+        if normalized in FORBIDDEN_SECRET_FIELD_NAMES:
             raise ValueError(f"secret-bearing field {key!r} is forbidden on runtime contracts")
     return value
 
@@ -179,6 +204,24 @@ NonEmptyId = Annotated[str, Field(min_length=1, max_length=200)]
 NonNegativeSequence = Annotated[int, Field(ge=0)]
 PositiveAttempt = Annotated[int, Field(ge=1)]
 JsonObjectTuple = Annotated[tuple[FrozenJsonObject, ...], BeforeValidator(_coerce_tuple)]
+InlineText = Annotated[str, AfterValidator(_limit_utf8_bytes(MAX_INLINE_TEXT_BYTES, field_name="inline text"))]
+BoundedPromptText = Annotated[
+    str,
+    Field(min_length=1),
+    AfterValidator(_limit_utf8_bytes(MAX_INLINE_TEXT_BYTES, field_name="prompt_text")),
+]
+BoundedCommandText = Annotated[
+    str,
+    Field(min_length=1),
+    AfterValidator(_limit_utf8_bytes(MAX_INLINE_TEXT_BYTES, field_name="text")),
+]
+def _optional_inline_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return _limit_utf8_bytes(MAX_INLINE_TEXT_BYTES, field_name="text")(value)
+
+
+OptionalInlineText = Annotated[str | None, AfterValidator(_optional_inline_text)]
 
 
 class ContractKind(StrEnum):
@@ -306,7 +349,7 @@ class TurnRequest(RuntimeDomainModel):
     operation_id: NonEmptyId
     turn_id: NonEmptyId
     session_id: NonEmptyId
-    prompt_text: Annotated[str, Field(min_length=1, max_length=MAX_INLINE_TEXT_BYTES)]
+    prompt_text: BoundedPromptText
     idempotency_key: NonEmptyId
     sequence: NonNegativeSequence
     attempt: PositiveAttempt = 1
@@ -331,6 +374,18 @@ class ModelRequest(RuntimeDomainModel):
     def serialize_frozen_tuples(self, value: tuple[FrozenJsonObject, ...]) -> list[JsonValue]:
         return [thaw_json(item) for item in value]
 
+    @model_validator(mode="after")
+    def reject_oversized_messages(self) -> ModelRequest:
+        for index, message in enumerate(self.messages):
+            size = json_utf8_byte_length(message)
+            if size > MAX_INLINE_TEXT_BYTES:
+                raise ValueError(f"messages[{index}] exceeds inline bound; use result_ref outside control frames")
+        for index, tool in enumerate(self.tools):
+            size = json_utf8_byte_length(tool)
+            if size > MAX_INLINE_TEXT_BYTES:
+                raise ValueError(f"tools[{index}] exceeds inline bound")
+        return self
+
 
 class ModelStreamDelta(RuntimeDomainModel):
     contract_kind: Literal[ContractKind.EVENT] = ContractKind.EVENT
@@ -339,10 +394,10 @@ class ModelStreamDelta(RuntimeDomainModel):
     session_id: NonEmptyId
     sequence: NonNegativeSequence
     kind: ModelDeltaKindValue
-    text: Annotated[str, Field(max_length=MAX_INLINE_TEXT_BYTES)] | None = None
+    text: OptionalInlineText = None
     tool_call_id: NonEmptyId | None = None
     canonical_tool_name: NonEmptyId | None = None
-    arguments_text: Annotated[str, Field(max_length=MAX_INLINE_TEXT_BYTES)] | None = None
+    arguments_text: OptionalInlineText = None
     usage: FrozenJsonObject | None = None
     occurred_at: UtcDateTime
 
@@ -361,6 +416,8 @@ class ModelStreamDelta(RuntimeDomainModel):
             raise ValueError("tool-call deltas require tool_call_id")
         if self.kind is ModelDeltaKind.USAGE and self.usage is None:
             raise ValueError("usage deltas require usage")
+        if self.usage is not None and json_utf8_byte_length(self.usage) > MAX_INLINE_TEXT_BYTES:
+            raise ValueError("usage exceeds inline bound")
         return self
 
 
@@ -378,6 +435,15 @@ class ModelCompletion(RuntimeDomainModel):
     @field_serializer("assistant_message", "usage")
     def serialize_json_fields(self, value: FrozenJsonObject | None) -> JsonValue:
         return thaw_json(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def reject_oversized_inline_message(self) -> ModelCompletion:
+        size = json_utf8_byte_length(self.assistant_message)
+        if size > MAX_INLINE_TEXT_BYTES:
+            raise ValueError("assistant_message exceeds inline bound; use result_ref")
+        if self.usage is not None and json_utf8_byte_length(self.usage) > MAX_INLINE_TEXT_BYTES:
+            raise ValueError("usage exceeds inline bound")
+        return self
 
 
 class ModelError(RuntimeDomainModel):
@@ -409,6 +475,12 @@ class CanonicalToolInvocation(RuntimeDomainModel):
     def serialize_arguments(self, value: FrozenJsonObject) -> JsonValue:
         return thaw_json(value)
 
+    @model_validator(mode="after")
+    def reject_oversized_arguments(self) -> CanonicalToolInvocation:
+        if json_utf8_byte_length(self.arguments) > MAX_INLINE_TEXT_BYTES:
+            raise ValueError("arguments exceed inline bound; use result_ref outside control frames")
+        return self
+
 
 class CanonicalToolResult(RuntimeDomainModel):
     contract_kind: Literal[ContractKind.RESULT] = ContractKind.RESULT
@@ -417,7 +489,7 @@ class CanonicalToolResult(RuntimeDomainModel):
     operation_id: NonEmptyId
     session_id: NonEmptyId
     status: Literal["success", "error", "cancelled"]
-    inline_text: Annotated[str, Field(max_length=MAX_INLINE_TEXT_BYTES)] | None = None
+    inline_text: OptionalInlineText = None
     output: FrozenJsonObject | None = None
     result_ref: ResultRef | None = None
     error_code: NonEmptyId | None = None
@@ -438,8 +510,8 @@ class CanonicalToolResult(RuntimeDomainModel):
         else:
             if self.error_code is None or self.error_message is None:
                 raise ValueError("non-successful tool results require error_code and error_message")
-        if self.inline_text is not None and len(self.inline_text.encode("utf-8")) > MAX_INLINE_TEXT_BYTES:
-            raise ValueError("inline_text exceeds MAX_INLINE_TEXT_BYTES")
+        if self.output is not None and json_utf8_byte_length(self.output) > MAX_INLINE_TEXT_BYTES:
+            raise ValueError("structured output exceeds inline bound; use result_ref")
         return self
 
 
@@ -471,7 +543,7 @@ class SteeringCommand(RuntimeDomainModel):
     command_id: NonEmptyId
     operation_id: NonEmptyId
     session_id: NonEmptyId
-    text: Annotated[str, Field(min_length=1, max_length=MAX_INLINE_TEXT_BYTES)]
+    text: BoundedCommandText
     idempotency_key: NonEmptyId
     sequence: NonNegativeSequence
     queued_at: UtcDateTime
@@ -482,7 +554,7 @@ class FollowUpCommand(RuntimeDomainModel):
     command_id: NonEmptyId
     operation_id: NonEmptyId
     session_id: NonEmptyId
-    text: Annotated[str, Field(min_length=1, max_length=MAX_INLINE_TEXT_BYTES)]
+    text: BoundedCommandText
     idempotency_key: NonEmptyId
     sequence: NonNegativeSequence
     queued_at: UtcDateTime

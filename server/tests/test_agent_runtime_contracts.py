@@ -356,6 +356,18 @@ def test_secret_fields_and_wrong_types_fail_closed() -> None:
                 "requested_at": UTC_NOW.isoformat().replace("+00:00", "Z"),
             }
         )
+    # Usage counters containing the substring "token" remain legal.
+    usage = ModelStreamDelta(
+        request_id="req-1",
+        operation_id="op-1",
+        session_id="sess-1",
+        sequence=0,
+        kind=ModelDeltaKind.USAGE,
+        usage=freeze_json_object({"completion_tokens": 2, "prompt_tokens": 1, "total_tokens": 3}),
+        occurred_at=UTC_NOW,
+    )
+    assert usage.usage is not None
+    assert usage.usage["completion_tokens"] == 2
     with pytest.raises(ValidationError):
         Heartbeat.model_validate(
             {

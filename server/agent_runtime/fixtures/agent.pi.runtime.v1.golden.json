@@ -1,168 +1,809 @@
 {
   "schema_version": "agent.pi.runtime.v1",
   "frame_types": [
-    "runtime.start_turn",
+    "message.completed",
+    "message.started",
+    "model.completion",
+    "model.delta",
+    "model.error",
+    "model.sample",
+    "queue.accepted",
+    "queue.consumed",
+    "runtime.ack",
     "runtime.cancel",
-    "runtime.enqueue_steering",
+    "runtime.close_session",
     "runtime.enqueue_followup",
+    "runtime.enqueue_steering",
+    "runtime.heartbeat",
     "runtime.resolve_approval",
     "runtime.restore",
-    "runtime.close_session",
-    "model.delta",
-    "model.completion",
-    "model.error",
-    "tool.result",
-    "tool.error",
-    "runtime.ack",
-    "model.sample",
-    "tool.invoke",
     "runtime.snapshot_candidate",
-    "runtime.heartbeat",
-    "turn.started",
+    "runtime.start_turn",
+    "tool.completed",
+    "tool.error",
+    "tool.invoke",
+    "tool.result",
+    "tool.started",
     "turn.completed",
     "turn.failed",
-    "message.started",
-    "message.completed",
-    "tool.started",
-    "tool.completed",
-    "queue.accepted",
-    "queue.consumed"
+    "turn.started"
   ],
   "accepted_frames": [
     {
-      "schema_version": "agent.pi.runtime.v1",
-      "frame_id": "frm-heartbeat-1",
       "correlation_id": "corr-1",
-      "session_id": "sess-1",
+      "frame_id": "frm-1",
       "operation_id": "op-1",
-      "sequence": 0,
-      "type": "runtime.heartbeat",
+      "payload": {
+        "turn": {
+          "attempt": 1,
+          "contract_kind": "command",
+          "idempotency_key": "idem-1",
+          "operation_id": "op-1",
+          "prompt_text": "Authorization: Bearer example is documentation text",
+          "requested_at": "2026-08-02T04:00:00Z",
+          "sequence": 0,
+          "session_id": "sess-1",
+          "turn_id": "turn-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
       "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.start_turn"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "cancel": {
+          "contract_kind": "command",
+          "idempotency_key": "idem-2",
+          "operation_id": "op-1",
+          "reason": "user",
+          "requested_at": "2026-08-02T04:00:00Z",
+          "session_id": "sess-1",
+          "target_operation_id": "op-9"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.cancel"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "steering": {
+          "command_id": "steer-1",
+          "contract_kind": "command",
+          "idempotency_key": "idem-3",
+          "operation_id": "op-1",
+          "queued_at": "2026-08-02T04:00:00Z",
+          "sequence": 1,
+          "session_id": "sess-1",
+          "text": "steer"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.enqueue_steering"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "followup": {
+          "command_id": "follow-1",
+          "contract_kind": "command",
+          "idempotency_key": "idem-4",
+          "operation_id": "op-1",
+          "queued_at": "2026-08-02T04:00:00Z",
+          "sequence": 2,
+          "session_id": "sess-1",
+          "text": "follow"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.enqueue_followup"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "resolution": {
+          "approval_id": "apr-1",
+          "contract_kind": "command",
+          "decision": "approve",
+          "idempotency_key": "idem-5",
+          "invocation_id": "inv-1",
+          "operation_id": "op-1",
+          "resolved_at": "2026-08-02T04:00:00Z",
+          "session_id": "sess-1",
+          "tool_call_id": "call-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.resolve_approval"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "pending_invocation_id": "inv-1",
+        "restore_sequence": 0,
+        "snapshot_ref": {
+          "artifact_kind": "tool_output",
+          "byte_length": 32,
+          "content_type": "text/plain",
+          "digest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "ref_id": "res-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.restore"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "reason": "closed"
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.close_session"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "delta": {
+          "arguments_text": null,
+          "canonical_tool_name": null,
+          "contract_kind": "event",
+          "kind": "usage",
+          "occurred_at": "2026-08-02T04:00:00Z",
+          "operation_id": "op-1",
+          "request_id": "req-1",
+          "sequence": 4,
+          "session_id": "sess-1",
+          "text": null,
+          "tool_call_id": null,
+          "usage": {
+            "completion_tokens": 2,
+            "prompt_tokens": 1,
+            "total_tokens": 3
+          }
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "model.delta"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "completion": {
+          "assistant_message": {
+            "content": "hi",
+            "role": "assistant"
+          },
+          "completed_at": "2026-08-02T04:00:00Z",
+          "contract_kind": "result",
+          "operation_id": "op-1",
+          "request_id": "req-1",
+          "result_ref": null,
+          "session_id": "sess-1",
+          "stop_reason": "stop",
+          "usage": {
+            "completion_tokens": 2
+          }
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "model.completion"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "error": {
+          "code": "timeout",
+          "contract_kind": "result",
+          "message": "timed out",
+          "occurred_at": "2026-08-02T04:00:00Z",
+          "operation_id": "op-1",
+          "request_id": "req-1",
+          "retryable": false,
+          "session_id": "sess-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "model.error"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "result": {
+          "completed_at": "2026-08-02T04:00:00Z",
+          "contract_kind": "result",
+          "error_code": null,
+          "error_message": null,
+          "inline_text": null,
+          "invocation_id": "inv-1",
+          "operation_id": "op-1",
+          "output": null,
+          "result_ref": {
+            "artifact_kind": "tool_output",
+            "byte_length": 32,
+            "content_type": "text/plain",
+            "digest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "ref_id": "res-1"
+          },
+          "session_id": "sess-1",
+          "status": "success",
+          "tool_call_id": "call-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "tool.result"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "result": {
+          "completed_at": "2026-08-02T04:00:00Z",
+          "contract_kind": "result",
+          "error_code": "handler",
+          "error_message": "failed",
+          "inline_text": null,
+          "invocation_id": "inv-1",
+          "operation_id": "op-1",
+          "output": null,
+          "result_ref": null,
+          "session_id": "sess-1",
+          "status": "error",
+          "tool_call_id": "call-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "tool.error"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "ack": {
+          "accepted": true,
+          "ack_for_type": "runtime.start_turn",
+          "acknowledged_at": "2026-08-02T04:00:00Z",
+          "contract_kind": "acknowledgement",
+          "detail": null,
+          "operation_id": "op-1",
+          "session_id": "sess-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.ack"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "request": {
+          "attempt": 1,
+          "contract_kind": "request",
+          "idempotency_key": "idem-6",
+          "messages": [
+            {
+              "content": "hi",
+              "role": "user"
+            }
+          ],
+          "model_ref": "build-default",
+          "operation_id": "op-1",
+          "request_id": "req-1",
+          "requested_at": "2026-08-02T04:00:00Z",
+          "sequence": 3,
+          "session_id": "sess-1",
+          "tools": [],
+          "turn_id": "turn-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "model.sample"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "invocation": {
+          "arguments": {
+            "path": "a.py"
+          },
+          "attempt": 1,
+          "canonical_tool_name": "workspace.read_file",
+          "contract_kind": "request",
+          "idempotency_key": "idem-7",
+          "invocation_id": "inv-1",
+          "operation_id": "op-1",
+          "requested_at": "2026-08-02T04:00:00Z",
+          "sequence": 5,
+          "session_id": "sess-1",
+          "tool_call_id": "call-1",
+          "turn_id": "turn-1"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "tool.invoke"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "snapshot": {
+          "contract_kind": "request",
+          "created_at": "2026-08-02T04:00:00Z",
+          "operation_id": "op-1",
+          "result_ref": null,
+          "sequence": 6,
+          "session_id": "sess-1",
+          "snapshot_id": "snap-1",
+          "state_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.snapshot_candidate"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
       "payload": {
         "heartbeat": {
           "contract_kind": "event",
           "runtime_instance_id": "rt-1",
-          "session_id": "sess-1",
-          "sequence": 0,
-          "sent_at": "2026-08-02T04:00:00Z"
+          "sent_at": "2026-08-02T04:00:00Z",
+          "sequence": 7,
+          "session_id": "sess-1"
         }
-      }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.heartbeat"
     },
     {
-      "schema_version": "agent.pi.runtime.v1",
-      "frame_id": "frm-tool-result-1",
-      "correlation_id": "corr-2",
-      "session_id": "sess-1",
-      "operation_id": "op-2",
-      "sequence": 3,
-      "type": "tool.result",
-      "sent_at": "2026-08-02T04:00:01Z",
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
       "payload": {
-        "result": {
-          "contract_kind": "result",
-          "invocation_id": "inv-1",
-          "tool_call_id": "call-1",
-          "operation_id": "op-2",
-          "session_id": "sess-1",
-          "status": "success",
-          "inline_text": null,
-          "output": null,
-          "result_ref": {
-            "ref_id": "res-1",
-            "artifact_kind": "tool_output",
-            "byte_length": 2048,
-            "content_type": "text/plain",
-            "digest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-          },
-          "error_code": null,
-          "error_message": null,
-          "completed_at": "2026-08-02T04:00:01Z"
-        }
-      }
+        "detail": null,
+        "message_id": null,
+        "queue_entry_id": null,
+        "tool_call_id": null,
+        "turn_id": "turn-1"
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "turn.started"
     },
     {
-      "schema_version": "agent.pi.runtime.v1",
-      "frame_id": "frm-close-1",
-      "correlation_id": "corr-3",
-      "session_id": "sess-1",
-      "operation_id": "op-3",
-      "sequence": 9,
-      "type": "runtime.close_session",
-      "sent_at": "2026-08-02T04:00:02Z",
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
       "payload": {
-        "reason": "closed"
-      }
+        "detail": null,
+        "message_id": null,
+        "queue_entry_id": null,
+        "tool_call_id": null,
+        "turn_id": "turn-1"
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "turn.completed"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "detail": "boom",
+        "message_id": null,
+        "queue_entry_id": null,
+        "tool_call_id": null,
+        "turn_id": "turn-1"
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "turn.failed"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "detail": null,
+        "message_id": "msg-1",
+        "queue_entry_id": null,
+        "tool_call_id": null,
+        "turn_id": null
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "message.started"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "detail": null,
+        "message_id": "msg-1",
+        "queue_entry_id": null,
+        "tool_call_id": null,
+        "turn_id": null
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "message.completed"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "detail": null,
+        "message_id": null,
+        "queue_entry_id": null,
+        "tool_call_id": "call-1",
+        "turn_id": null
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "tool.started"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "detail": null,
+        "message_id": null,
+        "queue_entry_id": null,
+        "tool_call_id": "call-1",
+        "turn_id": null
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "tool.completed"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "detail": null,
+        "message_id": null,
+        "queue_entry_id": "q-1",
+        "tool_call_id": null,
+        "turn_id": null
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "queue.accepted"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "detail": null,
+        "message_id": null,
+        "queue_entry_id": "q-1",
+        "tool_call_id": null,
+        "turn_id": null
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "queue.consumed"
     }
   ],
   "rejected_cases": [
     {
       "name": "unknown_schema_version",
+      "reason_contains": "schema_version",
       "frame": {
-        "schema_version": "agent.pi.runtime.v0",
-        "frame_id": "frm-x",
-        "correlation_id": "corr-x",
-        "session_id": "sess-1",
-        "operation_id": "op-x",
-        "sequence": 0,
-        "type": "runtime.heartbeat",
-        "sent_at": "2026-08-02T04:00:00Z",
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
         "payload": {
-          "heartbeat": {
-            "contract_kind": "event",
-            "runtime_instance_id": "rt-1",
-            "session_id": "sess-1",
+          "turn": {
+            "attempt": 1,
+            "contract_kind": "command",
+            "idempotency_key": "idem-1",
+            "operation_id": "op-1",
+            "prompt_text": "Authorization: Bearer example is documentation text",
+            "requested_at": "2026-08-02T04:00:00Z",
             "sequence": 0,
-            "sent_at": "2026-08-02T04:00:00Z"
+            "session_id": "sess-1",
+            "turn_id": "turn-1"
           }
-        }
-      },
-      "reason_contains": "schema_version"
+        },
+        "schema_version": "agent.pi.runtime.v0",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.start_turn"
+      }
     },
     {
       "name": "unknown_frame_type",
+      "reason_contains": "frame type",
       "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "reason": "closed"
+        },
         "schema_version": "agent.pi.runtime.v1",
-        "frame_id": "frm-x",
-        "correlation_id": "corr-x",
-        "session_id": "sess-1",
-        "operation_id": "op-x",
-        "sequence": 0,
-        "type": "runtime.unknown",
         "sent_at": "2026-08-02T04:00:00Z",
-        "payload": {}
-      },
-      "reason_contains": "frame type"
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.unknown"
+      }
     },
     {
       "name": "unknown_envelope_field",
+      "reason_contains": "",
       "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "reason": "closed"
+        },
         "schema_version": "agent.pi.runtime.v1",
-        "frame_id": "frm-x",
-        "correlation_id": "corr-x",
-        "session_id": "sess-1",
-        "operation_id": "op-x",
-        "sequence": 0,
-        "type": "runtime.close_session",
         "sent_at": "2026-08-02T04:00:00Z",
-        "payload": { "reason": "closed" },
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.close_session",
         "runtime_token": "leak"
-      },
-      "reason_contains": ""
+      }
     },
     {
       "name": "non_utc_timestamp",
+      "reason_contains": "UTC",
       "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "reason": "closed"
+        },
         "schema_version": "agent.pi.runtime.v1",
-        "frame_id": "frm-x",
-        "correlation_id": "corr-x",
-        "session_id": "sess-1",
-        "operation_id": "op-x",
-        "sequence": 0,
-        "type": "runtime.close_session",
         "sent_at": "2026-08-02T12:00:00+08:00",
-        "payload": { "reason": "closed" }
-      },
-      "reason_contains": "UTC"
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.close_session"
+      }
+    },
+    {
+      "name": "empty_start_turn_payload",
+      "reason_contains": "",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {},
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.start_turn"
+      }
+    },
+    {
+      "name": "empty_turn_object",
+      "reason_contains": "",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "turn": {}
+        },
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.start_turn"
+      }
+    },
+    {
+      "name": "session_mismatch",
+      "reason_contains": "session_id",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "turn": {
+            "attempt": 1,
+            "contract_kind": "command",
+            "idempotency_key": "idem-1",
+            "operation_id": "op-1",
+            "prompt_text": "Authorization: Bearer example is documentation text",
+            "requested_at": "2026-08-02T04:00:00Z",
+            "sequence": 0,
+            "session_id": "other-sess",
+            "turn_id": "turn-1"
+          }
+        },
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.start_turn"
+      }
+    },
+    {
+      "name": "operation_mismatch",
+      "reason_contains": "operation_id",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "invocation": {
+            "arguments": {
+              "path": "a.py"
+            },
+            "attempt": 1,
+            "canonical_tool_name": "workspace.read_file",
+            "contract_kind": "request",
+            "idempotency_key": "idem-7",
+            "invocation_id": "inv-1",
+            "operation_id": "other-op",
+            "requested_at": "2026-08-02T04:00:00Z",
+            "sequence": 5,
+            "session_id": "sess-1",
+            "tool_call_id": "call-1",
+            "turn_id": "turn-1"
+          }
+        },
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "tool.invoke"
+      }
+    },
+    {
+      "name": "forbidden_api_key_field",
+      "reason_contains": "",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "invocation": {
+            "arguments": {
+              "api_key": "sk-test"
+            },
+            "attempt": 1,
+            "canonical_tool_name": "workspace.read_file",
+            "contract_kind": "request",
+            "idempotency_key": "idem-7",
+            "invocation_id": "inv-1",
+            "operation_id": "op-1",
+            "requested_at": "2026-08-02T04:00:00Z",
+            "sequence": 5,
+            "session_id": "sess-1",
+            "tool_call_id": "call-1",
+            "turn_id": "turn-1"
+          }
+        },
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "tool.invoke"
+      }
+    },
+    {
+      "name": "lifecycle_missing_ids",
+      "reason_contains": "",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {},
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "turn.started"
+      }
     }
   ]
 }

@@ -5,6 +5,8 @@ wired into the production DeepAgents execution path.
 """
 
 from .contracts import (
+    FORBIDDEN_SECRET_FIELD_NAMES,
+    MAX_INLINE_TEXT_BYTES,
     SCHEMA_VERSION,
     ApprovalDecision,
     ApprovalResolutionRef,
@@ -45,8 +47,10 @@ from .protocol import (
 
 __all__ = [
     "SCHEMA_VERSION",
+    "FORBIDDEN_SECRET_FIELD_NAMES",
     "FRAME_TYPES",
     "MAX_CONTROL_FRAME_BYTES",
+    "MAX_INLINE_TEXT_BYTES",
     "ApprovalDecision",
     "ApprovalResolutionRef",
     "ApprovalSuspensionRef",

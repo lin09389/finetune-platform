@@ -1,8 +1,9 @@
 /**
- * Wire DTO/decoder mirror for agent.pi.runtime.v1.
+ * Strict wire DTO/decoder mirror for agent.pi.runtime.v1.
  *
- * This module intentionally imports neither Electron APIs nor networking code.
- * It only validates and round-trips control frames.
+ * decodeFrame and encodeFrame share validateRuntimeFrame so incomplete or
+ * uncorrelated frames cannot round-trip. This module imports neither Electron
+ * APIs nor networking code.
  */
 
 export const SCHEMA_VERSION = "agent.pi.runtime.v1" as const;
@@ -41,8 +42,12 @@ export const FRAME_TYPES = [
 export type FrameType = (typeof FRAME_TYPES)[number];
 
 export type JsonPrimitive = string | number | boolean | null;
-export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
+export type JsonValue = JsonPrimitive | JsonObject | JsonValue[] | readonly JsonValue[];
 export type JsonObject = { readonly [key: string]: JsonValue };
+
+function asJsonObject(value: Record<string, JsonValue>): JsonObject {
+  return Object.freeze(value) as JsonObject;
+}
 
 export interface RuntimeFrame {
   readonly schema_version: typeof SCHEMA_VERSION;
@@ -63,7 +68,8 @@ export class ProtocolError extends Error {
   }
 }
 
-const FORBIDDEN_SECRET_KEYS = new Set([
+/** Exact credential field names only — never substring-match "token". */
+export const FORBIDDEN_SECRET_FIELD_NAMES = new Set([
   "api_key",
   "apikey",
   "authorization",
@@ -88,13 +94,15 @@ const ENVELOPE_KEYS = new Set([
   "payload",
 ]);
 
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function assertNoSecretKeys(value: unknown, path: string): void {
+function assertNoForbiddenSecretFields(value: unknown, path: string): void {
   if (Array.isArray(value)) {
-    value.forEach((item, index) => assertNoSecretKeys(item, `${path}[${index}]`));
+    value.forEach((item, index) => assertNoForbiddenSecretFields(item, `${path}[${index}]`));
     return;
   }
   if (!isObject(value)) {
@@ -102,38 +110,62 @@ function assertNoSecretKeys(value: unknown, path: string): void {
   }
   for (const [key, nested] of Object.entries(value)) {
     const normalized = key.toLowerCase().replace(/-/g, "_");
-    if (
-      FORBIDDEN_SECRET_KEYS.has(normalized) ||
-      normalized.includes("api_key") ||
-      normalized.includes("token") ||
-      normalized.includes("secret") ||
-      normalized.includes("password") ||
-      normalized.includes("credential")
-    ) {
+    if (FORBIDDEN_SECRET_FIELD_NAMES.has(normalized)) {
       throw new ProtocolError(`secret-bearing field ${key} is forbidden at ${path}`);
     }
-    assertNoSecretKeys(nested, `${path}.${key}`);
+    assertNoForbiddenSecretFields(nested, `${path}.${key}`);
   }
 }
 
-function assertExactKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>, path: string): void {
+function assertExactKeys(
+  value: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  path: string,
+  required: ReadonlySet<string> = allowed,
+): void {
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       throw new ProtocolError(`unknown field ${key} at ${path}`);
     }
   }
+  for (const key of required) {
+    if (!(key in value)) {
+      throw new ProtocolError(`missing required field ${key} at ${path}`);
+    }
+  }
 }
 
-function requireString(value: unknown, path: string): string {
-  if (typeof value !== "string" || value.length < 1 || value.length > 200) {
-    throw new ProtocolError(`${path} must be a non-empty string <= 200 chars`);
+function requireString(value: unknown, path: string, maxChars = 200): string {
+  if (typeof value !== "string" || value.length < 1 || value.length > maxChars) {
+    throw new ProtocolError(`${path} must be a non-empty string <= ${maxChars} chars`);
   }
   return value;
 }
 
+function requireOptionalString(value: unknown, path: string, maxChars = 200): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return requireString(value, path, maxChars);
+}
+
 function requireSequence(value: unknown, path: string): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || !Number.isFinite(value)) {
     throw new ProtocolError(`${path} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function requireAttempt(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || !Number.isFinite(value)) {
+    throw new ProtocolError(`${path} must be a positive integer`);
+  }
+  return value;
+}
+
+function requireBoolean(value: unknown, path: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new ProtocolError(`${path} must be a boolean`);
   }
   return value;
 }
@@ -152,6 +184,60 @@ function requireUtcTimestamp(value: unknown, path: string): string {
   return value.endsWith("+00:00") ? `${value.slice(0, -6)}Z` : value;
 }
 
+function utf8ByteLength(value: string): number {
+  return Buffer.byteLength(value, "utf8");
+}
+
+function requireInlineText(value: unknown, path: string): string {
+  const text = requireString(value, path, Number.MAX_SAFE_INTEGER);
+  const size = utf8ByteLength(text);
+  if (size > MAX_INLINE_TEXT_BYTES) {
+    throw new ProtocolError(`${path} exceeds ${MAX_INLINE_TEXT_BYTES} UTF-8 bytes (${size})`);
+  }
+  return text;
+}
+
+function requireOptionalInlineText(value: unknown, path: string): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return requireInlineText(value, path);
+}
+
+function jsonUtf8ByteLength(value: JsonValue): number {
+  return Buffer.byteLength(JSON.stringify(sortKeysDeep(value)), "utf8");
+}
+
+function requireJsonObject(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertNoForbiddenSecretFields(value, path);
+  const size = jsonUtf8ByteLength(value as JsonObject);
+  if (size > MAX_INLINE_TEXT_BYTES) {
+    throw new ProtocolError(`${path} exceeds inline bound; use result_ref`);
+  }
+  return freezeJson(value as JsonObject) as JsonObject;
+}
+
+function requireOptionalJsonObject(value: unknown, path: string): JsonObject | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return requireJsonObject(value, path);
+}
+
+function requireHexDigest(value: unknown, path: string): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const digest = requireString(value, path, 64);
+  if (digest.length !== 64 || !/^[0-9a-f]+$/.test(digest)) {
+    throw new ProtocolError(`${path} must be lowercase hex sha256`);
+  }
+  return digest;
+}
+
 function freezeJson(value: JsonValue): JsonValue {
   if (Array.isArray(value)) {
     const items: JsonValue[] = value.map((item) => freezeJson(item));
@@ -166,187 +252,10 @@ function freezeJson(value: JsonValue): JsonValue {
     Object.freeze(out);
     return out;
   }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new ProtocolError("non-standard JSON number rejected");
+  }
   return value;
-}
-
-function decodePayload(type: FrameType, payload: unknown): JsonObject {
-  if (!isObject(payload)) {
-    throw new ProtocolError("payload must be an object");
-  }
-  assertNoSecretKeys(payload, "payload");
-
-  switch (type) {
-    case "runtime.start_turn":
-      assertExactKeys(payload, new Set(["turn"]), "payload");
-      break;
-    case "runtime.cancel":
-      assertExactKeys(payload, new Set(["cancel"]), "payload");
-      break;
-    case "runtime.enqueue_steering":
-      assertExactKeys(payload, new Set(["steering"]), "payload");
-      break;
-    case "runtime.enqueue_followup":
-      assertExactKeys(payload, new Set(["followup"]), "payload");
-      break;
-    case "runtime.resolve_approval":
-      assertExactKeys(payload, new Set(["resolution"]), "payload");
-      break;
-    case "runtime.restore":
-      assertExactKeys(payload, new Set(["restore_sequence", "snapshot_ref", "pending_invocation_id"]), "payload");
-      if (typeof payload.restore_sequence !== "number" || !Number.isInteger(payload.restore_sequence) || payload.restore_sequence < 0) {
-        throw new ProtocolError("payload.restore_sequence must be a non-negative integer");
-      }
-      break;
-    case "runtime.close_session":
-      assertExactKeys(payload, new Set(["reason"]), "payload");
-      requireString(payload.reason, "payload.reason");
-      break;
-    case "model.delta":
-      assertExactKeys(payload, new Set(["delta"]), "payload");
-      break;
-    case "model.completion":
-      assertExactKeys(payload, new Set(["completion"]), "payload");
-      break;
-    case "model.error":
-      assertExactKeys(payload, new Set(["error"]), "payload");
-      break;
-    case "tool.result":
-    case "tool.error":
-      assertExactKeys(payload, new Set(["result"]), "payload");
-      if (!isObject(payload.result)) {
-        throw new ProtocolError("payload.result must be an object");
-      }
-      if (typeof payload.result.inline_text === "string") {
-        const bytes = Buffer.byteLength(payload.result.inline_text, "utf8");
-        if (bytes > MAX_INLINE_TEXT_BYTES) {
-          throw new ProtocolError("inline tool result exceeds bound; use result_ref");
-        }
-      }
-      if (type === "tool.error" && payload.result.status === "success") {
-        throw new ProtocolError("tool.error frames require a non-success result");
-      }
-      break;
-    case "runtime.ack":
-      assertExactKeys(payload, new Set(["ack"]), "payload");
-      break;
-    case "model.sample":
-      assertExactKeys(payload, new Set(["request"]), "payload");
-      break;
-    case "tool.invoke":
-      assertExactKeys(payload, new Set(["invocation"]), "payload");
-      break;
-    case "runtime.snapshot_candidate":
-      assertExactKeys(payload, new Set(["snapshot"]), "payload");
-      break;
-    case "runtime.heartbeat":
-      assertExactKeys(payload, new Set(["heartbeat"]), "payload");
-      break;
-    case "turn.started":
-    case "turn.completed":
-    case "turn.failed":
-    case "message.started":
-    case "message.completed":
-    case "tool.started":
-    case "tool.completed":
-    case "queue.accepted":
-    case "queue.consumed":
-      assertExactKeys(
-        payload,
-        new Set(["turn_id", "message_id", "tool_call_id", "queue_entry_id", "detail"]),
-        "payload",
-      );
-      break;
-    default: {
-      const _exhaustive: never = type;
-      throw new ProtocolError(`unknown frame type: ${_exhaustive}`);
-    }
-  }
-
-  return freezeJson(payload as JsonObject) as JsonObject;
-}
-
-export function isFrameType(value: unknown): value is FrameType {
-  return typeof value === "string" && (FRAME_TYPES as readonly string[]).includes(value);
-}
-
-export function decodeFrame(raw: Uint8Array | Buffer | string): RuntimeFrame {
-  let bytes: Buffer;
-  if (typeof raw === "string") {
-    bytes = Buffer.from(raw, "utf8");
-  } else if (Buffer.isBuffer(raw)) {
-    bytes = raw;
-  } else {
-    bytes = Buffer.from(raw);
-  }
-
-  if (bytes.byteLength > MAX_CONTROL_FRAME_BYTES) {
-    throw new ProtocolError("control frame exceeds 1 MiB before JSON decode");
-  }
-
-  let text: string;
-  try {
-    text = bytes.toString("utf8");
-  } catch {
-    throw new ProtocolError("control frame is not valid UTF-8");
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new ProtocolError("control frame is not valid JSON");
-  }
-
-  if (!isObject(parsed)) {
-    throw new ProtocolError("control frame must be a JSON object");
-  }
-  assertExactKeys(parsed, ENVELOPE_KEYS, "envelope");
-  assertNoSecretKeys(parsed, "envelope");
-
-  if (parsed.schema_version !== SCHEMA_VERSION) {
-    throw new ProtocolError(`unknown schema_version: ${String(parsed.schema_version)}`);
-  }
-  if (!isFrameType(parsed.type)) {
-    throw new ProtocolError(`unknown frame type: ${String(parsed.type)}`);
-  }
-
-  const frame: RuntimeFrame = Object.freeze({
-    schema_version: SCHEMA_VERSION,
-    frame_id: requireString(parsed.frame_id, "frame_id"),
-    correlation_id: requireString(parsed.correlation_id, "correlation_id"),
-    session_id: requireString(parsed.session_id, "session_id"),
-    operation_id: requireString(parsed.operation_id, "operation_id"),
-    sequence: requireSequence(parsed.sequence, "sequence"),
-    type: parsed.type,
-    sent_at: requireUtcTimestamp(parsed.sent_at, "sent_at"),
-    payload: decodePayload(parsed.type, parsed.payload),
-  });
-  return frame;
-}
-
-export function encodeFrame(frame: RuntimeFrame): Buffer {
-  const normalized = sortKeysDeep({
-    schema_version: frame.schema_version,
-    frame_id: frame.frame_id,
-    correlation_id: frame.correlation_id,
-    session_id: frame.session_id,
-    operation_id: frame.operation_id,
-    sequence: frame.sequence,
-    type: frame.type,
-    sent_at: frame.sent_at.endsWith("+00:00") ? `${frame.sent_at.slice(0, -6)}Z` : frame.sent_at,
-    payload: frame.payload,
-  });
-  const encoded = Buffer.from(JSON.stringify(normalized), "utf8");
-  if (encoded.byteLength > MAX_CONTROL_FRAME_BYTES) {
-    throw new ProtocolError("encoded control frame exceeds 1 MiB");
-  }
-  const lowered = encoded.toString("utf8").toLowerCase();
-  for (const needle of ["runtime_token", "api_key", "authorization", "bearer ", "provider_secret"]) {
-    if (lowered.includes(needle)) {
-      throw new ProtocolError("encoded frame must not contain secret fields");
-    }
-  }
-  return encoded;
 }
 
 function sortKeysDeep(value: JsonValue): JsonValue {
@@ -361,6 +270,790 @@ function sortKeysDeep(value: JsonValue): JsonValue {
     return out;
   }
   return value;
+}
+
+function requireResultRef(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set(["ref_id", "artifact_kind", "byte_length", "content_type", "digest_sha256"]),
+    path,
+    new Set(["ref_id", "artifact_kind", "byte_length", "content_type"]),
+  );
+  const artifactKind = requireString(value.artifact_kind, `${path}.artifact_kind`);
+  if (!["tool_output", "model_output", "snapshot"].includes(artifactKind)) {
+    throw new ProtocolError(`${path}.artifact_kind is invalid`);
+  }
+  if (typeof value.byte_length !== "number" || !Number.isInteger(value.byte_length) || value.byte_length < 0) {
+    throw new ProtocolError(`${path}.byte_length must be a non-negative integer`);
+  }
+  return asJsonObject({
+    ref_id: requireString(value.ref_id, `${path}.ref_id`),
+    artifact_kind: artifactKind,
+    byte_length: value.byte_length,
+    content_type: requireString(value.content_type, `${path}.content_type`),
+    digest_sha256: requireHexDigest(value.digest_sha256, `${path}.digest_sha256`),
+  });
+}
+
+function requireOptionalResultRef(value: unknown, path: string): JsonObject | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return requireResultRef(value, path);
+}
+
+function requireTurn(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "operation_id",
+      "turn_id",
+      "session_id",
+      "prompt_text",
+      "idempotency_key",
+      "sequence",
+      "attempt",
+      "requested_at",
+    ]),
+    path,
+    new Set([
+      "contract_kind",
+      "operation_id",
+      "turn_id",
+      "session_id",
+      "prompt_text",
+      "idempotency_key",
+      "sequence",
+      "requested_at",
+    ]),
+  );
+  if (value.contract_kind !== "command") {
+    throw new ProtocolError(`${path}.contract_kind must be command`);
+  }
+  return asJsonObject({
+    contract_kind: "command",
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    turn_id: requireString(value.turn_id, `${path}.turn_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    prompt_text: requireInlineText(value.prompt_text, `${path}.prompt_text`),
+    idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
+    sequence: requireSequence(value.sequence, `${path}.sequence`),
+    attempt: value.attempt === undefined ? 1 : requireAttempt(value.attempt, `${path}.attempt`),
+    requested_at: requireUtcTimestamp(value.requested_at, `${path}.requested_at`),
+  });
+}
+
+function requireCancel(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "operation_id",
+      "session_id",
+      "target_operation_id",
+      "reason",
+      "idempotency_key",
+      "requested_at",
+    ]),
+    path,
+  );
+  if (value.contract_kind !== "command") {
+    throw new ProtocolError(`${path}.contract_kind must be command`);
+  }
+  const reason = requireString(value.reason, `${path}.reason`);
+  if (!["user", "system", "timeout", "superseded"].includes(reason)) {
+    throw new ProtocolError(`${path}.reason is invalid`);
+  }
+  return asJsonObject({
+    contract_kind: "command",
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    target_operation_id: requireString(value.target_operation_id, `${path}.target_operation_id`),
+    reason,
+    idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
+    requested_at: requireUtcTimestamp(value.requested_at, `${path}.requested_at`),
+  });
+}
+
+function requireQueuedCommand(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "command_id",
+      "operation_id",
+      "session_id",
+      "text",
+      "idempotency_key",
+      "sequence",
+      "queued_at",
+    ]),
+    path,
+  );
+  if (value.contract_kind !== "command") {
+    throw new ProtocolError(`${path}.contract_kind must be command`);
+  }
+  return asJsonObject({
+    contract_kind: "command",
+    command_id: requireString(value.command_id, `${path}.command_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    text: requireInlineText(value.text, `${path}.text`),
+    idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
+    sequence: requireSequence(value.sequence, `${path}.sequence`),
+    queued_at: requireUtcTimestamp(value.queued_at, `${path}.queued_at`),
+  });
+}
+
+function requireResolution(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "approval_id",
+      "invocation_id",
+      "tool_call_id",
+      "operation_id",
+      "session_id",
+      "decision",
+      "idempotency_key",
+      "resolved_at",
+    ]),
+    path,
+  );
+  if (value.contract_kind !== "command") {
+    throw new ProtocolError(`${path}.contract_kind must be command`);
+  }
+  const decision = requireString(value.decision, `${path}.decision`);
+  if (!["approve", "reject"].includes(decision)) {
+    throw new ProtocolError(`${path}.decision is invalid`);
+  }
+  return asJsonObject({
+    contract_kind: "command",
+    approval_id: requireString(value.approval_id, `${path}.approval_id`),
+    invocation_id: requireString(value.invocation_id, `${path}.invocation_id`),
+    tool_call_id: requireString(value.tool_call_id, `${path}.tool_call_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    decision,
+    idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
+    resolved_at: requireUtcTimestamp(value.resolved_at, `${path}.resolved_at`),
+  });
+}
+
+function requireModelRequest(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "request_id",
+      "operation_id",
+      "session_id",
+      "turn_id",
+      "model_ref",
+      "messages",
+      "tools",
+      "idempotency_key",
+      "sequence",
+      "attempt",
+      "requested_at",
+    ]),
+    path,
+    new Set([
+      "contract_kind",
+      "request_id",
+      "operation_id",
+      "session_id",
+      "turn_id",
+      "model_ref",
+      "messages",
+      "idempotency_key",
+      "sequence",
+      "requested_at",
+    ]),
+  );
+  if (value.contract_kind !== "request") {
+    throw new ProtocolError(`${path}.contract_kind must be request`);
+  }
+  if (!Array.isArray(value.messages)) {
+    throw new ProtocolError(`${path}.messages must be an array`);
+  }
+  const messages = value.messages.map((item, index) => requireJsonObject(item, `${path}.messages[${index}]`));
+  const tools = Array.isArray(value.tools)
+    ? value.tools.map((item, index) => requireJsonObject(item, `${path}.tools[${index}]`))
+    : [];
+  return asJsonObject({
+    contract_kind: "request",
+    request_id: requireString(value.request_id, `${path}.request_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    turn_id: requireString(value.turn_id, `${path}.turn_id`),
+    model_ref: requireString(value.model_ref, `${path}.model_ref`),
+    messages,
+    tools,
+    idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
+    sequence: requireSequence(value.sequence, `${path}.sequence`),
+    attempt: value.attempt === undefined ? 1 : requireAttempt(value.attempt, `${path}.attempt`),
+    requested_at: requireUtcTimestamp(value.requested_at, `${path}.requested_at`),
+  }) as JsonObject;
+}
+
+function requireModelDelta(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "request_id",
+      "operation_id",
+      "session_id",
+      "sequence",
+      "kind",
+      "text",
+      "tool_call_id",
+      "canonical_tool_name",
+      "arguments_text",
+      "usage",
+      "occurred_at",
+    ]),
+    path,
+    new Set(["contract_kind", "request_id", "operation_id", "session_id", "sequence", "kind", "occurred_at"]),
+  );
+  if (value.contract_kind !== "event") {
+    throw new ProtocolError(`${path}.contract_kind must be event`);
+  }
+  const kind = requireString(value.kind, `${path}.kind`);
+  if (!["text", "tool_call_start", "tool_call_delta", "tool_call_end", "usage"].includes(kind)) {
+    throw new ProtocolError(`${path}.kind is invalid`);
+  }
+  const text = requireOptionalInlineText(value.text, `${path}.text`);
+  const usage = requireOptionalJsonObject(value.usage, `${path}.usage`);
+  if (kind === "text" && text === null) {
+    throw new ProtocolError(`${path}.text is required for text deltas`);
+  }
+  if ((kind === "tool_call_start" || kind === "tool_call_delta" || kind === "tool_call_end") && value.tool_call_id == null) {
+    throw new ProtocolError(`${path}.tool_call_id is required for tool-call deltas`);
+  }
+  if (kind === "usage" && usage === null) {
+    throw new ProtocolError(`${path}.usage is required for usage deltas`);
+  }
+  return asJsonObject({
+    contract_kind: "event",
+    request_id: requireString(value.request_id, `${path}.request_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    sequence: requireSequence(value.sequence, `${path}.sequence`),
+    kind,
+    text,
+    tool_call_id: requireOptionalString(value.tool_call_id, `${path}.tool_call_id`),
+    canonical_tool_name: requireOptionalString(value.canonical_tool_name, `${path}.canonical_tool_name`),
+    arguments_text: requireOptionalInlineText(value.arguments_text, `${path}.arguments_text`),
+    usage,
+    occurred_at: requireUtcTimestamp(value.occurred_at, `${path}.occurred_at`),
+  });
+}
+
+function requireModelCompletion(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "request_id",
+      "operation_id",
+      "session_id",
+      "stop_reason",
+      "assistant_message",
+      "usage",
+      "result_ref",
+      "completed_at",
+    ]),
+    path,
+    new Set(["contract_kind", "request_id", "operation_id", "session_id", "stop_reason", "assistant_message", "completed_at"]),
+  );
+  if (value.contract_kind !== "result") {
+    throw new ProtocolError(`${path}.contract_kind must be result`);
+  }
+  return asJsonObject({
+    contract_kind: "result",
+    request_id: requireString(value.request_id, `${path}.request_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    stop_reason: requireString(value.stop_reason, `${path}.stop_reason`, 100),
+    assistant_message: requireJsonObject(value.assistant_message, `${path}.assistant_message`),
+    usage: requireOptionalJsonObject(value.usage, `${path}.usage`),
+    result_ref: requireOptionalResultRef(value.result_ref, `${path}.result_ref`),
+    completed_at: requireUtcTimestamp(value.completed_at, `${path}.completed_at`),
+  });
+}
+
+function requireModelError(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set(["contract_kind", "request_id", "operation_id", "session_id", "code", "message", "retryable", "occurred_at"]),
+    path,
+    new Set(["contract_kind", "request_id", "operation_id", "session_id", "code", "message", "occurred_at"]),
+  );
+  if (value.contract_kind !== "result") {
+    throw new ProtocolError(`${path}.contract_kind must be result`);
+  }
+  return asJsonObject({
+    contract_kind: "result",
+    request_id: requireString(value.request_id, `${path}.request_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    code: requireString(value.code, `${path}.code`),
+    message: requireString(value.message, `${path}.message`, 10_000),
+    retryable: value.retryable === undefined ? false : requireBoolean(value.retryable, `${path}.retryable`),
+    occurred_at: requireUtcTimestamp(value.occurred_at, `${path}.occurred_at`),
+  });
+}
+
+function requireInvocation(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "invocation_id",
+      "tool_call_id",
+      "operation_id",
+      "session_id",
+      "turn_id",
+      "canonical_tool_name",
+      "arguments",
+      "idempotency_key",
+      "sequence",
+      "attempt",
+      "requested_at",
+    ]),
+    path,
+    new Set([
+      "contract_kind",
+      "invocation_id",
+      "tool_call_id",
+      "operation_id",
+      "session_id",
+      "turn_id",
+      "canonical_tool_name",
+      "idempotency_key",
+      "sequence",
+      "requested_at",
+    ]),
+  );
+  if (value.contract_kind !== "request") {
+    throw new ProtocolError(`${path}.contract_kind must be request`);
+  }
+  return asJsonObject({
+    contract_kind: "request",
+    invocation_id: requireString(value.invocation_id, `${path}.invocation_id`),
+    tool_call_id: requireString(value.tool_call_id, `${path}.tool_call_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    turn_id: requireString(value.turn_id, `${path}.turn_id`),
+    canonical_tool_name: requireString(value.canonical_tool_name, `${path}.canonical_tool_name`),
+    arguments: value.arguments === undefined ? Object.freeze({}) : requireJsonObject(value.arguments, `${path}.arguments`),
+    idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
+    sequence: requireSequence(value.sequence, `${path}.sequence`),
+    attempt: value.attempt === undefined ? 1 : requireAttempt(value.attempt, `${path}.attempt`),
+    requested_at: requireUtcTimestamp(value.requested_at, `${path}.requested_at`),
+  });
+}
+
+function requireToolResult(value: unknown, path: string, requireErrorStatus: boolean): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "invocation_id",
+      "tool_call_id",
+      "operation_id",
+      "session_id",
+      "status",
+      "inline_text",
+      "output",
+      "result_ref",
+      "error_code",
+      "error_message",
+      "completed_at",
+    ]),
+    path,
+    new Set(["contract_kind", "invocation_id", "tool_call_id", "operation_id", "session_id", "status", "completed_at"]),
+  );
+  if (value.contract_kind !== "result") {
+    throw new ProtocolError(`${path}.contract_kind must be result`);
+  }
+  const status = requireString(value.status, `${path}.status`);
+  if (!["success", "error", "cancelled"].includes(status)) {
+    throw new ProtocolError(`${path}.status is invalid`);
+  }
+  if (requireErrorStatus && status === "success") {
+    throw new ProtocolError("tool.error frames require a non-success result");
+  }
+  const inlineText = requireOptionalInlineText(value.inline_text, `${path}.inline_text`);
+  const output = requireOptionalJsonObject(value.output, `${path}.output`);
+  const resultRef = requireOptionalResultRef(value.result_ref, `${path}.result_ref`);
+  const errorCode = requireOptionalString(value.error_code, `${path}.error_code`);
+  const errorMessage = requireOptionalString(value.error_message, `${path}.error_message`, 10_000);
+  if (status === "success") {
+    if (errorCode !== null || errorMessage !== null) {
+      throw new ProtocolError(`${path} successful results cannot include error fields`);
+    }
+    if (inlineText === null && output === null && resultRef === null) {
+      throw new ProtocolError(`${path} successful results require inline_text, output, or result_ref`);
+    }
+  } else if (errorCode === null || errorMessage === null) {
+    throw new ProtocolError(`${path} non-successful results require error_code and error_message`);
+  }
+  return asJsonObject({
+    contract_kind: "result",
+    invocation_id: requireString(value.invocation_id, `${path}.invocation_id`),
+    tool_call_id: requireString(value.tool_call_id, `${path}.tool_call_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    status,
+    inline_text: inlineText,
+    output,
+    result_ref: resultRef,
+    error_code: errorCode,
+    error_message: errorMessage,
+    completed_at: requireUtcTimestamp(value.completed_at, `${path}.completed_at`),
+  });
+}
+
+function requireAck(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set(["contract_kind", "operation_id", "session_id", "accepted", "ack_for_type", "detail", "acknowledged_at"]),
+    path,
+    new Set(["contract_kind", "operation_id", "session_id", "accepted", "ack_for_type", "acknowledged_at"]),
+  );
+  if (value.contract_kind !== "acknowledgement") {
+    throw new ProtocolError(`${path}.contract_kind must be acknowledgement`);
+  }
+  return asJsonObject({
+    contract_kind: "acknowledgement",
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    accepted: requireBoolean(value.accepted, `${path}.accepted`),
+    ack_for_type: requireString(value.ack_for_type, `${path}.ack_for_type`, 100),
+    detail: requireOptionalString(value.detail, `${path}.detail`, 10_000),
+    acknowledged_at: requireUtcTimestamp(value.acknowledged_at, `${path}.acknowledged_at`),
+  });
+}
+
+function requireSnapshot(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "snapshot_id",
+      "operation_id",
+      "session_id",
+      "sequence",
+      "state_digest",
+      "result_ref",
+      "created_at",
+    ]),
+    path,
+    new Set(["contract_kind", "snapshot_id", "operation_id", "session_id", "sequence", "state_digest", "created_at"]),
+  );
+  if (value.contract_kind !== "request") {
+    throw new ProtocolError(`${path}.contract_kind must be request`);
+  }
+  const digest = requireHexDigest(value.state_digest, `${path}.state_digest`);
+  if (digest === null) {
+    throw new ProtocolError(`${path}.state_digest is required`);
+  }
+  return asJsonObject({
+    contract_kind: "request",
+    snapshot_id: requireString(value.snapshot_id, `${path}.snapshot_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    sequence: requireSequence(value.sequence, `${path}.sequence`),
+    state_digest: digest,
+    result_ref: requireOptionalResultRef(value.result_ref, `${path}.result_ref`),
+    created_at: requireUtcTimestamp(value.created_at, `${path}.created_at`),
+  });
+}
+
+function requireHeartbeat(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set(["contract_kind", "runtime_instance_id", "session_id", "sequence", "sent_at"]),
+    path,
+    new Set(["contract_kind", "runtime_instance_id", "sequence", "sent_at"]),
+  );
+  if (value.contract_kind !== "event") {
+    throw new ProtocolError(`${path}.contract_kind must be event`);
+  }
+  return asJsonObject({
+    contract_kind: "event",
+    runtime_instance_id: requireString(value.runtime_instance_id, `${path}.runtime_instance_id`),
+    session_id: requireOptionalString(value.session_id, `${path}.session_id`),
+    sequence: requireSequence(value.sequence, `${path}.sequence`),
+    sent_at: requireUtcTimestamp(value.sent_at, `${path}.sent_at`),
+  });
+}
+
+function requireLifecycle(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set(["turn_id", "message_id", "tool_call_id", "queue_entry_id", "detail"]),
+    path,
+    new Set(),
+  );
+  const turnId = requireOptionalString(value.turn_id, `${path}.turn_id`);
+  const messageId = requireOptionalString(value.message_id, `${path}.message_id`);
+  const toolCallId = requireOptionalString(value.tool_call_id, `${path}.tool_call_id`);
+  const queueEntryId = requireOptionalString(value.queue_entry_id, `${path}.queue_entry_id`);
+  if (!turnId && !messageId && !toolCallId && !queueEntryId) {
+    throw new ProtocolError(`${path} requires turn_id, message_id, tool_call_id, or queue_entry_id`);
+  }
+  return asJsonObject({
+    turn_id: turnId,
+    message_id: messageId,
+    tool_call_id: toolCallId,
+    queue_entry_id: queueEntryId,
+    detail: requireOptionalString(value.detail, `${path}.detail`, 10_000),
+  });
+}
+
+function validatePayload(type: FrameType, payload: unknown): JsonObject {
+  if (!isObject(payload)) {
+    throw new ProtocolError("payload must be an object");
+  }
+  assertNoForbiddenSecretFields(payload, "payload");
+
+  switch (type) {
+    case "runtime.start_turn":
+      assertExactKeys(payload, new Set(["turn"]), "payload");
+      return asJsonObject({ turn: requireTurn(payload.turn, "payload.turn") });
+    case "runtime.cancel":
+      assertExactKeys(payload, new Set(["cancel"]), "payload");
+      return asJsonObject({ cancel: requireCancel(payload.cancel, "payload.cancel") });
+    case "runtime.enqueue_steering":
+      assertExactKeys(payload, new Set(["steering"]), "payload");
+      return asJsonObject({ steering: requireQueuedCommand(payload.steering, "payload.steering") });
+    case "runtime.enqueue_followup":
+      assertExactKeys(payload, new Set(["followup"]), "payload");
+      return asJsonObject({ followup: requireQueuedCommand(payload.followup, "payload.followup") });
+    case "runtime.resolve_approval":
+      assertExactKeys(payload, new Set(["resolution"]), "payload");
+      return asJsonObject({ resolution: requireResolution(payload.resolution, "payload.resolution") });
+    case "runtime.restore":
+      assertExactKeys(
+        payload,
+        new Set(["restore_sequence", "snapshot_ref", "pending_invocation_id"]),
+        "payload",
+        new Set(["restore_sequence"]),
+      );
+      return asJsonObject({
+        restore_sequence: requireSequence(payload.restore_sequence, "payload.restore_sequence"),
+        snapshot_ref: requireOptionalResultRef(payload.snapshot_ref, "payload.snapshot_ref"),
+        pending_invocation_id: requireOptionalString(payload.pending_invocation_id, "payload.pending_invocation_id"),
+      });
+    case "runtime.close_session":
+      assertExactKeys(payload, new Set(["reason"]), "payload");
+      return asJsonObject({ reason: requireString(payload.reason, "payload.reason") });
+    case "model.delta":
+      assertExactKeys(payload, new Set(["delta"]), "payload");
+      return asJsonObject({ delta: requireModelDelta(payload.delta, "payload.delta") });
+    case "model.completion":
+      assertExactKeys(payload, new Set(["completion"]), "payload");
+      return asJsonObject({ completion: requireModelCompletion(payload.completion, "payload.completion") });
+    case "model.error":
+      assertExactKeys(payload, new Set(["error"]), "payload");
+      return asJsonObject({ error: requireModelError(payload.error, "payload.error") });
+    case "tool.result":
+      assertExactKeys(payload, new Set(["result"]), "payload");
+      return asJsonObject({ result: requireToolResult(payload.result, "payload.result", false) });
+    case "tool.error":
+      assertExactKeys(payload, new Set(["result"]), "payload");
+      return asJsonObject({ result: requireToolResult(payload.result, "payload.result", true) });
+    case "runtime.ack":
+      assertExactKeys(payload, new Set(["ack"]), "payload");
+      return asJsonObject({ ack: requireAck(payload.ack, "payload.ack") });
+    case "model.sample":
+      assertExactKeys(payload, new Set(["request"]), "payload");
+      return asJsonObject({ request: requireModelRequest(payload.request, "payload.request") });
+    case "tool.invoke":
+      assertExactKeys(payload, new Set(["invocation"]), "payload");
+      return asJsonObject({ invocation: requireInvocation(payload.invocation, "payload.invocation") });
+    case "runtime.snapshot_candidate":
+      assertExactKeys(payload, new Set(["snapshot"]), "payload");
+      return asJsonObject({ snapshot: requireSnapshot(payload.snapshot, "payload.snapshot") });
+    case "runtime.heartbeat":
+      assertExactKeys(payload, new Set(["heartbeat"]), "payload");
+      return asJsonObject({ heartbeat: requireHeartbeat(payload.heartbeat, "payload.heartbeat") });
+    case "turn.started":
+    case "turn.completed":
+    case "turn.failed":
+    case "message.started":
+    case "message.completed":
+    case "tool.started":
+    case "tool.completed":
+    case "queue.accepted":
+    case "queue.consumed":
+      return requireLifecycle(payload, "payload");
+    default: {
+      const _exhaustive: never = type;
+      throw new ProtocolError(`unknown frame type: ${_exhaustive}`);
+    }
+  }
+}
+
+function correlateEnvelope(frame: RuntimeFrame): void {
+  const walk = (value: JsonValue, path: string): void => {
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => walk(item, `${path}[${index}]`));
+      return;
+    }
+    if (!isObject(value)) {
+      return;
+    }
+    if ("session_id" in value && value.session_id !== null && value.session_id !== frame.session_id) {
+      throw new ProtocolError(`${path}.session_id does not match envelope.session_id`);
+    }
+    if ("operation_id" in value && value.operation_id !== null && value.operation_id !== frame.operation_id) {
+      throw new ProtocolError(`${path}.operation_id does not match envelope.operation_id`);
+    }
+    for (const [key, nested] of Object.entries(value)) {
+      walk(nested as JsonValue, `${path}.${key}`);
+    }
+  };
+  walk(frame.payload, "payload");
+}
+
+export function isFrameType(value: unknown): value is FrameType {
+  return typeof value === "string" && (FRAME_TYPES as readonly string[]).includes(value);
+}
+
+/** Shared strict validator used by decodeFrame and encodeFrame. */
+export function validateRuntimeFrame(value: unknown): RuntimeFrame {
+  if (!isObject(value)) {
+    throw new ProtocolError("control frame must be a JSON object");
+  }
+  assertExactKeys(value, ENVELOPE_KEYS, "envelope");
+  assertNoForbiddenSecretFields(value, "envelope");
+  if (value.schema_version !== SCHEMA_VERSION) {
+    throw new ProtocolError(`unknown schema_version: ${String(value.schema_version)}`);
+  }
+  if (!isFrameType(value.type)) {
+    throw new ProtocolError(`unknown frame type: ${String(value.type)}`);
+  }
+  const frame: RuntimeFrame = Object.freeze({
+    schema_version: SCHEMA_VERSION,
+    frame_id: requireString(value.frame_id, "frame_id"),
+    correlation_id: requireString(value.correlation_id, "correlation_id"),
+    session_id: requireString(value.session_id, "session_id"),
+    operation_id: requireString(value.operation_id, "operation_id"),
+    sequence: requireSequence(value.sequence, "sequence"),
+    type: value.type,
+    sent_at: requireUtcTimestamp(value.sent_at, "sent_at"),
+    payload: validatePayload(value.type, value.payload),
+  });
+  correlateEnvelope(frame);
+  return frame;
+}
+
+export function decodeFrame(raw: Uint8Array | Buffer | string): RuntimeFrame {
+  let bytes: Uint8Array;
+  if (typeof raw === "string") {
+    bytes = Buffer.from(raw, "utf8");
+  } else if (Buffer.isBuffer(raw)) {
+    bytes = raw;
+  } else {
+    bytes = raw;
+  }
+
+  if (bytes.byteLength > MAX_CONTROL_FRAME_BYTES) {
+    throw new ProtocolError("control frame exceeds 1 MiB before JSON decode");
+  }
+
+  let text: string;
+  try {
+    text = utf8Decoder.decode(bytes);
+  } catch {
+    throw new ProtocolError("control frame is not valid UTF-8");
+  }
+
+  if (/\bNaN\b|\bInfinity\b|\b-Infinity\b/.test(text)) {
+    throw new ProtocolError("non-standard JSON constant rejected");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new ProtocolError("control frame is not valid JSON");
+  }
+
+  return validateRuntimeFrame(parsed);
+}
+
+export function encodeFrame(frame: RuntimeFrame | Record<string, unknown>): Buffer {
+  const validated = validateRuntimeFrame(frame);
+  const normalized = sortKeysDeep({
+    schema_version: validated.schema_version,
+    frame_id: validated.frame_id,
+    correlation_id: validated.correlation_id,
+    session_id: validated.session_id,
+    operation_id: validated.operation_id,
+    sequence: validated.sequence,
+    type: validated.type,
+    sent_at: validated.sent_at,
+    payload: validated.payload,
+  });
+  assertNoForbiddenSecretFields(normalized, "envelope");
+  const encoded = Buffer.from(JSON.stringify(normalized), "utf8");
+  if (encoded.byteLength > MAX_CONTROL_FRAME_BYTES) {
+    throw new ProtocolError("encoded control frame exceeds 1 MiB");
+  }
+  return encoded;
 }
 
 export function publicEnvelopeKeys(): readonly string[] {
