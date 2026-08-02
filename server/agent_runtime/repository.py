@@ -161,6 +161,21 @@ def _decode_payload(row: dict[str, Any], *, field: str = "payload_json") -> dict
     return row
 
 
+def _decode_outbox(row: Mapping[str, Any]) -> dict[str, Any]:
+    data = dict(row)
+    _decode_payload(data)
+    expected = payload_digest(
+        {
+            "event_type": data.get("event_type"),
+            "message": data.get("message"),
+            "payload": data.get("payload") or {},
+        }
+    )
+    if data.get("payload_digest") != expected:
+        raise RuntimeOutboxConflict("public outbox payload digest mismatch")
+    return data
+
+
 class AgentRuntimeRepository:
     """Read facade and UnitOfWork factory for one SQLite database path."""
 
@@ -370,10 +385,16 @@ class AgentRuntimeRepository:
             rows = conn.execute(query, tuple(params)).fetchall()
         result: list[dict[str, Any]] = []
         for raw in rows:
-            data = _row_to_dict(raw) or {}
-            _decode_payload(data)
-            result.append(data)
+            result.append(_decode_outbox(raw))
         return result
+
+    def get_public_outbox(self, outbox_id: str) -> dict[str, Any] | None:
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_runtime_public_outbox WHERE id = ?",
+                (outbox_id,),
+            ).fetchone()
+        return _decode_outbox(row) if row is not None else None
 
     def claim_public_outbox(
         self,
@@ -418,12 +439,7 @@ class AgentRuntimeRepository:
                 f"SELECT * FROM agent_runtime_public_outbox WHERE id IN ({placeholders}) ORDER BY sequence ASC",
                 tuple(ids),
             ).fetchall()
-        result: list[dict[str, Any]] = []
-        for raw in rows:
-            data = _row_to_dict(raw) or {}
-            _decode_payload(data)
-            result.append(data)
-        return result
+            return [_decode_outbox(raw) for raw in rows]
 
     def mark_public_outbox_delivered(self, outbox_id: str, *, consumer_id: str) -> bool:
         now = utc_now()

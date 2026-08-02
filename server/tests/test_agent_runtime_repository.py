@@ -8,6 +8,7 @@ import pytest
 from agent_runtime.repository import (
     AgentRuntimeRepository,
     RuntimeIdentityConflict,
+    RuntimeOutboxConflict,
     RuntimeSequenceConflict,
 )
 from agent_session.repository import AgentSessionRepository
@@ -60,6 +61,10 @@ def test_task_2_migration_is_017_idempotent_and_constrained(tmp_path: Path) -> N
             row[0] for row in conn.execute("SELECT version FROM migration_runs WHERE status = 'ok'")
         }
         columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_runtime_journal)")}
+        outbox_columns = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(agent_runtime_public_outbox)")
+        }
         foreign_keys = conn.execute("PRAGMA foreign_key_list(agent_runtime_journal)").fetchall()
 
     assert "017" in versions
@@ -76,6 +81,7 @@ def test_task_2_migration_is_017_idempotent_and_constrained(tmp_path: Path) -> N
         "agent_runtime_snapshots",
     } <= tables
     assert {"session_id", "sequence", "frame_id", "payload_digest"} <= columns
+    assert "payload_digest" in outbox_columns
     assert any(row[2] == "agent_sessions" for row in foreign_keys)
 
 
@@ -176,6 +182,43 @@ def test_journal_sequence_is_gap_free_and_explicit_sequence_is_checked(tmp_path:
     assert [row["sequence"] for row in repository.list_journal("session-1")] == [0, 1]
 
 
+def test_duplicate_runtime_frame_rejects_changed_side_effect_facts(tmp_path: Path) -> None:
+    _, repository, _ = _repositories(tmp_path)
+    repository.append_runtime_event(
+        session_id="session-1",
+        frame_id="frame-1",
+        operation_id="operation-1",
+        event_type="turn.started",
+        payload={"turn_id": "turn-1"},
+        session_status="running",
+        workbench_projection={"status": "running"},
+        public_event={
+            "event_type": "turn.started",
+            "message": "Turn started",
+            "payload": {"summary": "started"},
+        },
+    )
+
+    with pytest.raises(RuntimeIdentityConflict):
+        repository.append_runtime_event(
+            session_id="session-1",
+            frame_id="frame-1",
+            operation_id="operation-1",
+            event_type="turn.started",
+            payload={"turn_id": "turn-1"},
+            session_status="completed",
+            workbench_projection={"status": "completed"},
+            public_event={
+                "event_type": "turn.completed",
+                "message": "Turn completed",
+                "payload": {"summary": "completed"},
+            },
+        )
+
+    assert len(repository.list_journal("session-1")) == 1
+    assert len(repository.list_public_outbox("session-1")) == 1
+
+
 def test_public_payload_is_redacted_and_outbox_delivery_is_leased_once(tmp_path: Path) -> None:
     _, repository, _ = _repositories(tmp_path)
     repository.accept_command(
@@ -224,6 +267,33 @@ def test_public_payload_is_redacted_and_outbox_delivery_is_leased_once(tmp_path:
         )
         == []
     )
+
+
+def test_corrupt_outbox_payload_is_not_claimed_or_broadcastable(tmp_path: Path) -> None:
+    _, repository, db_path = _repositories(tmp_path)
+    repository.accept_command(
+        session_id="session-1",
+        frame_id="frame-1",
+        operation_id="operation-1",
+        idempotency_key="idempotency-1",
+        operation_type="runtime.start_turn",
+        payload={"prompt": "inspect"},
+        public_event=_public_event(),
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE agent_runtime_public_outbox SET payload_json = ?",
+            ('{"summary":"tampered"}',),
+        )
+
+    with pytest.raises(RuntimeOutboxConflict, match="digest mismatch"):
+        repository.claim_public_outbox(consumer_id="consumer-1", session_id="session-1")
+
+    with sqlite3.connect(db_path) as conn:
+        status = conn.execute(
+            "SELECT status FROM agent_runtime_public_outbox"
+        ).fetchone()[0]
+    assert status == "pending"
 
 
 def test_two_repository_instances_compete_on_one_sqlite_authority(tmp_path: Path) -> None:

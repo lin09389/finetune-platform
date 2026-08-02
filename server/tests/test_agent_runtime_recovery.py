@@ -12,7 +12,7 @@ from agent_runtime.reducer import (
     replay_events,
     state_digest,
 )
-from agent_runtime.repository import AgentRuntimeRepository
+from agent_runtime.repository import AgentRuntimeRepository, RuntimeSnapshotConflict
 from agent_session.repository import AgentSessionRepository
 
 from core.db_manager import get_db_pool
@@ -171,4 +171,53 @@ def test_repository_discards_corrupt_latest_snapshot_and_replays_tail(tmp_path: 
                 "SELECT COUNT(*) FROM agent_runtime_snapshots WHERE snapshot_id = 'snapshot-valid'"
             ).fetchone()[0]
             == 1
+        )
+
+
+def test_snapshot_preserves_internal_state_and_must_match_journal_prefix(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "snapshot-authority.db")
+    sessions = AgentSessionRepository(db_path)
+    sessions.create_session(
+        {"id": "session-1", "agent_id": "build", "status": "running", "title": "Snapshot"}
+    )
+    repository = AgentRuntimeRepository(db_path)
+    event = _event(
+        0,
+        "queue.accepted",
+        {
+            "queue_entry_id": "queue-1",
+            "kind": "steering",
+            "text": "Explain Authorization: Bearer syntax in C:/workspace/readme.md",
+        },
+    )
+    repository.append_runtime_event(
+        session_id="session-1",
+        frame_id=str(event["frame_id"]),
+        operation_id="operation-1",
+        event_type=str(event["event_type"]),
+        payload=dict(event["payload"]),
+        sequence=0,
+    )
+    state = replay_events([event], session_id="session-1")
+
+    saved = repository.save_snapshot(
+        session_id="session-1",
+        snapshot_id="snapshot-valid",
+        sequence=0,
+        state=state,
+    )
+    assert saved["state"] == state
+
+    altered = dict(state)
+    altered["queue"] = {
+        "queue-1": {"kind": "steering", "state": "accepted", "text": "different"}
+    }
+    with pytest.raises(RuntimeSnapshotConflict, match="authoritative journal prefix"):
+        repository.save_snapshot(
+            session_id="session-1",
+            snapshot_id="snapshot-invalid",
+            sequence=0,
+            state=altered,
         )

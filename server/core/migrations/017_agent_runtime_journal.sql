@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS agent_runtime_invocations (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (session_id, idempotency_key),
+    UNIQUE (session_id, invocation_id),
     FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE
 );
 
@@ -154,7 +155,8 @@ CREATE TABLE IF NOT EXISTS agent_runtime_approvals (
     resolved_at TEXT,
     UNIQUE (session_id, invocation_id),
     FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE,
-    FOREIGN KEY (invocation_id) REFERENCES agent_runtime_invocations(invocation_id) ON DELETE CASCADE
+    FOREIGN KEY (session_id, invocation_id)
+        REFERENCES agent_runtime_invocations(session_id, invocation_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_runtime_approvals_pending
@@ -167,7 +169,9 @@ CREATE TABLE IF NOT EXISTS agent_runtime_workbench_projection (
     state_json TEXT NOT NULL DEFAULT '{}',
     state_digest TEXT NOT NULL CHECK (length(state_digest) = 64),
     updated_at TEXT NOT NULL,
-    FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE
+    FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (session_id, sequence)
+        REFERENCES agent_runtime_journal(session_id, sequence) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS agent_runtime_public_outbox (
@@ -177,6 +181,7 @@ CREATE TABLE IF NOT EXISTS agent_runtime_public_outbox (
     event_type TEXT NOT NULL,
     message TEXT NOT NULL,
     payload_json TEXT NOT NULL DEFAULT '{}',
+    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
     projection_sequence INTEGER NOT NULL CHECK (projection_sequence >= 0),
     status TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'leased', 'delivered', 'dead')),
@@ -188,7 +193,9 @@ CREATE TABLE IF NOT EXISTS agent_runtime_public_outbox (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (session_id, sequence),
-    FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE
+    FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (session_id, sequence)
+        REFERENCES agent_runtime_journal(session_id, sequence) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_runtime_public_outbox_delivery
@@ -206,7 +213,9 @@ CREATE TABLE IF NOT EXISTS agent_runtime_snapshots (
     state_digest TEXT NOT NULL CHECK (length(state_digest) = 64),
     created_at TEXT NOT NULL,
     UNIQUE (session_id, sequence),
-    FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE
+    FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (session_id, sequence)
+        REFERENCES agent_runtime_journal(session_id, sequence) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_runtime_snapshots_latest

@@ -117,11 +117,38 @@ def test_one_uow_connection_commits_all_runtime_authority_and_calls_publisher_af
     assert result.duplicate is False
     assert uow.committed is True
     assert published and published[0][0]["id"] == result.outbox["id"]
-    assert sessions.get_session("session-1")["status"] == "running"
+    persisted_session = sessions.get_session("session-1")
+    assert persisted_session["status"] == "running"
+    assert persisted_session["metadata"]["current_phase"] == "running"
+    assert persisted_session["metadata"]["state"]["current_phase"] == "running"
     assert repository.get_operation("session-1", "operation-1") is not None
     assert len(repository.list_journal("session-1")) == 1
     assert repository.get_workbench_projection("session-1")["sequence"] == 0
     assert len(repository.list_public_outbox("session-1")) == 1
+
+
+def test_unsupported_session_status_fails_closed_and_rolls_back(tmp_path: Path) -> None:
+    sessions, repository, _ = _repository(tmp_path)
+
+    with pytest.raises(ValueError, match="unsupported atomic session status"):
+        repository.accept_command(
+            session_id="session-1",
+            frame_id="frame-invalid-status",
+            operation_id="operation-invalid-status",
+            idempotency_key="idempotency-invalid-status",
+            operation_type="runtime.start_turn",
+            payload={"prompt": "inspect"},
+            session_status="made_up",
+            public_event={
+                "event_type": "turn.started",
+                "message": "Turn started",
+                "payload": {},
+            },
+        )
+
+    assert sessions.get_session("session-1")["status"] == "idle"
+    assert repository.list_journal("session-1") == []
+    assert repository.list_public_outbox("session-1") == []
 
 
 @pytest.mark.parametrize(

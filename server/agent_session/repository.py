@@ -336,6 +336,24 @@ class AgentSessionRepository:
             row = conn.execute("SELECT * FROM agent_sessions WHERE id = ?", (session_id,)).fetchone()
         return _row(row)
 
+    @staticmethod
+    def get_session_with_connection(
+        conn: sqlite3.Connection,
+        session_id: str,
+    ) -> dict[str, Any] | None:
+        """Read a session through a caller-owned transaction.
+
+        Runtime Units of Work use this narrow seam so the existing session
+        state machine can update lifecycle metadata without opening a second
+        SQLite connection or committing outside the runtime transaction.
+        """
+
+        row = conn.execute(
+            "SELECT * FROM agent_sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        return _row(row)
+
     def run_write_with_retry(self, operation, *, attempts: int = 5, base_delay: float = 0.05) -> Any:
         last_exc: Exception | None = None
         for attempt in range(max(1, attempts)):
@@ -406,6 +424,29 @@ class AgentSessionRepository:
         with get_db_pool(self.db_path).get_connection() as conn:
             dynamic_update(conn, "agent_sessions", "id", session_id, updates, self._SESSION_UPDATABLE)
         return self.get_session(session_id) or {}
+
+    @classmethod
+    def update_session_with_connection(
+        cls,
+        conn: sqlite3.Connection,
+        session_id: str,
+        **updates: Any,
+    ) -> dict[str, Any]:
+        """Update a session without taking ownership of the transaction."""
+
+        values = dict(updates)
+        if "metadata" in values:
+            values["metadata"] = _json(values["metadata"])
+        values["updated_at"] = _now()
+        dynamic_update(
+            conn,
+            "agent_sessions",
+            "id",
+            session_id,
+            values,
+            cls._SESSION_UPDATABLE,
+        )
+        return cls.get_session_with_connection(conn, session_id) or {}
 
     def add_part(
         self,

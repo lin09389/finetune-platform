@@ -9,9 +9,17 @@ from contextlib import AbstractContextManager
 from types import TracebackType
 from typing import Any, Self
 
+from agent_session.repository import AgentSessionRepository
+from agent_session.session_state_machine import AgentSessionStateMachine
+
 from core.db_manager import get_db_pool
 
-from .reducer import SNAPSHOT_SCHEMA_VERSION, classify_recovery, state_digest
+from .reducer import (
+    SNAPSHOT_SCHEMA_VERSION,
+    classify_recovery,
+    replay_events,
+    state_digest,
+)
 from .repository import (
     AgentRuntimeRepository,
     AgentRuntimeRepositoryError,
@@ -20,6 +28,7 @@ from .repository import (
     RuntimeSnapshotConflict,
     RuntimeWriteResult,
     _as_json_value,
+    _decode_outbox,
     _decode_payload,
     _reject_secret_keys,
     canonical_json,
@@ -28,6 +37,26 @@ from .repository import (
     sanitize_public_payload,
     utc_now,
 )
+
+
+class _ConnectionBoundSessionRepository:
+    """Expose the session state-machine repository API on one UoW connection."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection = connection
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        return AgentSessionRepository.get_session_with_connection(
+            self.connection,
+            session_id,
+        )
+
+    def update_session(self, session_id: str, **updates: Any) -> dict[str, Any]:
+        return AgentSessionRepository.update_session_with_connection(
+            self.connection,
+            session_id,
+            **updates,
+        )
 
 
 class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
@@ -86,8 +115,8 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
                 if self.on_commit is not None and self._outbox_ids:
                     rows = [
                         row
-                        for row in self.repository.list_public_outbox()
-                        if row.get("id") in set(self._outbox_ids)
+                        for outbox_id in self._outbox_ids
+                        if (row := self.repository.get_public_outbox(outbox_id)) is not None
                     ]
                     self.on_commit(rows)
             return result
@@ -158,10 +187,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             "SELECT * FROM agent_runtime_public_outbox WHERE session_id = ? AND sequence = ?",
             (session_id, sequence),
         ).fetchone()
-        data = dict(row) if row is not None else None
-        if data is not None:
-            _decode_payload(data)
-        return data
+        return _decode_outbox(row) if row is not None else None
 
     def _next_sequence(self, conn: sqlite3.Connection, session_id: str) -> int:
         row = conn.execute(
@@ -179,17 +205,26 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         event_type: str,
         payload: Mapping[str, Any] | None,
         sequence: int | None,
+        identity_payload: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         conn = self._require_connection()
         payload_value = _as_json_value(dict(payload or {}))
         _reject_secret_keys(payload_value)
         if not isinstance(payload_value, dict):
             raise AgentRuntimeRepositoryError("runtime event payload must be an object")
-        event_identity = {
-            "operation_id": operation_id,
-            "event_type": event_type,
-            "payload": payload_value,
-        }
+        event_identity = _as_json_value(
+            dict(
+                identity_payload
+                or {
+                    "operation_id": operation_id,
+                    "event_type": event_type,
+                    "payload": payload_value,
+                }
+            )
+        )
+        if not isinstance(event_identity, dict):
+            raise AgentRuntimeRepositoryError("runtime event identity must be an object")
+        _reject_secret_keys(event_identity)
         digest = payload_digest(event_identity)
         existing = self._journal_row_by_frame(conn, session_id, frame_id)
         if existing is not None:
@@ -238,12 +273,22 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
     def _write_session_status(self, session_id: str, status: str) -> None:
         conn = self._require_connection()
         self._session_exists(conn, session_id)
-        changed = conn.execute(
-            "UPDATE agent_sessions SET status = ?, updated_at = ? WHERE id = ?",
-            (str(status), utc_now(), session_id),
-        ).rowcount
-        if changed != 1:
-            raise AgentRuntimeRepositoryError("session status update did not affect one row")
+        state_machine = AgentSessionStateMachine(_ConnectionBoundSessionRepository(conn))
+        normalized = str(status).strip()
+        if normalized == "running":
+            state_machine.mark_running(session_id)
+        elif normalized == "waiting_approval":
+            state_machine.mark_waiting_approval(session_id)
+        elif normalized == "completed":
+            state_machine.mark_completed(session_id)
+        elif normalized in {"failed", "needs_manual_review"}:
+            state_machine.mark_failed(session_id, status=normalized)
+        elif normalized == "interrupted":
+            state_machine.mark_interrupted(session_id)
+        else:
+            raise AgentRuntimeRepositoryError(
+                f"unsupported atomic session status transition: {normalized or '<empty>'}"
+            )
 
     def _write_model_request(
         self,
@@ -712,11 +757,12 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         if not event_type:
             raise AgentRuntimeRepositoryError("public event requires event_type")
         message = str(public_event.get("message") or event_type)
+        safe_message = _sanitize_public_message(message)
         payload = sanitize_public_payload(public_event.get("payload") or {})
         if not isinstance(payload, dict):
             payload = {}
         event_digest = payload_digest(
-            {"event_type": event_type, "message": message, "payload": payload}
+            {"event_type": event_type, "message": safe_message, "payload": payload}
         )
         existing = conn.execute(
             "SELECT * FROM agent_runtime_public_outbox WHERE session_id = ? AND sequence = ?",
@@ -725,25 +771,25 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         if existing is not None:
             if existing["payload_digest"] != event_digest:
                 raise RuntimeIdentityConflict("public outbox sequence payload conflict")
-            row = dict(existing)
-            _decode_payload(row)
-            return row
+            return _decode_outbox(existing)
         now = utc_now()
         outbox_id = f"arpo_{uuid.uuid4().hex}"
         conn.execute(
             """
             INSERT INTO agent_runtime_public_outbox
                 (id, session_id, sequence, event_type, message, payload_json,
-                 projection_sequence, status, attempts, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                 payload_digest, projection_sequence, status, attempts,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
             """,
             (
                 outbox_id,
                 session_id,
                 sequence,
                 event_type,
-                _sanitize_public_message(message),
+                safe_message,
                 canonical_json(payload),
+                event_digest,
                 sequence,
                 now,
                 now,
@@ -755,8 +801,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         ).fetchone()
         if row is None:
             raise RuntimeError("outbox insert did not produce a row")
-        result = dict(row)
-        _decode_payload(result)
+        result = _decode_outbox(row)
         self._outbox_ids.append(outbox_id)
         return result
 
@@ -1030,6 +1075,19 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
     ) -> RuntimeWriteResult:
         conn = self._require_connection()
         self._session_exists(conn, session_id)
+        event_identity = {
+            "operation_id": operation_id,
+            "event_type": event_type,
+            "payload": _as_json_value(dict(payload or {})),
+            "session_status": session_status,
+            "invocation": _as_json_value(dict(invocation)) if invocation else None,
+            "approval": _as_json_value(dict(approval)) if approval else None,
+            "queue": _as_json_value(dict(queue)) if queue else None,
+            "workbench_projection": _as_json_value(dict(workbench_projection))
+            if workbench_projection
+            else None,
+            "public_event": sanitize_public_payload(public_event) if public_event else None,
+        }
         journal, duplicate = self._append_journal(
             session_id=session_id,
             frame_id=frame_id,
@@ -1037,6 +1095,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             event_type=event_type,
             payload=payload,
             sequence=sequence,
+            identity_payload=event_identity,
         )
         self._fail_after("journal")
         if duplicate:
@@ -1199,7 +1258,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         sequence = int(sequence)
         if sequence < 0:
             raise RuntimeSnapshotConflict("snapshot sequence must be non-negative")
-        value = sanitize_public_payload(dict(state))
+        value = _as_json_value(dict(state))
         if not isinstance(value, dict):
             raise RuntimeSnapshotConflict("snapshot state must be an object")
         _reject_secret_keys(value)
@@ -1210,6 +1269,31 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             raise RuntimeSnapshotConflict("snapshot schema version is unsupported")
         if value.get("session_id") != session_id or int(value.get("sequence", -2)) != sequence:
             raise RuntimeSnapshotConflict("snapshot session or sequence does not match state")
+        rows = conn.execute(
+            """
+            SELECT journal_id, frame_id AS event_id, session_id, sequence,
+                   frame_id, operation_id, event_type, payload_json,
+                   payload_digest, occurred_at
+            FROM agent_runtime_journal
+            WHERE session_id = ? AND sequence <= ?
+            ORDER BY sequence ASC
+            """,
+            (session_id, sequence),
+        ).fetchall()
+        journal_prefix: list[dict[str, Any]] = []
+        for raw in rows:
+            event = dict(raw)
+            _decode_payload(event)
+            journal_prefix.append(event)
+        if len(journal_prefix) != sequence + 1:
+            raise RuntimeSnapshotConflict(
+                "snapshot sequence is not backed by a complete journal prefix"
+            )
+        authoritative_state = replay_events(journal_prefix, session_id=session_id)
+        if state_digest(authoritative_state) != state_digest(value):
+            raise RuntimeSnapshotConflict(
+                "snapshot state does not match the authoritative journal prefix"
+            )
         digest = state_digest(value)
         existing = conn.execute(
             "SELECT * FROM agent_runtime_snapshots WHERE snapshot_id = ? OR (session_id = ? AND sequence = ?)",
