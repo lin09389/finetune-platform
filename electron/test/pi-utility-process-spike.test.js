@@ -1,4 +1,7 @@
 const test = require('node:test');
+
+// Historical Task 0 evidence only. Product acceptance is owned by
+// pi-utility-process-baseline.test.js and must never load experiments/.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -155,7 +158,7 @@ function assertProbe(result, token) {
   return probe;
 }
 
-test('Windows Electron utility process runs pinned Pi Agent, checks Node engines, exits, restarts, and hardens renderer access', async (t) => {
+test('historical isolated Spike: Windows Electron utility process runs pinned Pi Agent', async (t) => {
   if (process.platform !== 'win32') {
     t.skip('Task 0 desktop proof is Windows-specific.');
     return;

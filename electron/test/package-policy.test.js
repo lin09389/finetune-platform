@@ -12,19 +12,29 @@ function pathToFileURL(filePath) {
   return require('node:url').pathToFileURL(filePath);
 }
 
+const PRODUCT_FILES = [
+  'electron/main.js',
+  'electron/preload.js',
+  'client/dist/index.html',
+  'server/main.py',
+  'package.json',
+  'node_modules/@earendil-works/pi-agent-core/dist/index.js',
+  'node_modules/@earendil-works/pi-agent-core/package.json',
+  'node_modules/@earendil-works/pi-ai/dist/index.js',
+  'node_modules/@earendil-works/pi-ai/package.json',
+];
+
 test('package policy accepts the desktop application code and runtime metadata', async () => {
   const { inspectPackageFiles } = await inspectorPromise;
-  const result = inspectPackageFiles([
-    'electron/main.js',
-    'electron/preload.js',
-    'client/dist/index.html',
-    'server/main.py',
-    'package.json',
-  ]);
+  const result = inspectPackageFiles(PRODUCT_FILES);
   assert.deepEqual(result.files, [
     'client/dist/index.html',
     'electron/main.js',
     'electron/preload.js',
+    'node_modules/@earendil-works/pi-agent-core/dist/index.js',
+    'node_modules/@earendil-works/pi-agent-core/package.json',
+    'node_modules/@earendil-works/pi-ai/dist/index.js',
+    'node_modules/@earendil-works/pi-ai/package.json',
     'package.json',
     'server/main.py',
   ]);
@@ -43,14 +53,38 @@ test('package policy rejects mutable data and developer material', async () => {
     'server/modelscope_cache/index.json',
     'server/logs/runtime.log',
     'electron/test/main.test.js',
+    'experiments/pi-runtime-spike/node_modules/@earendil-works/pi-agent-core/dist/index.js',
+    'pi/packages/agent/src/agent-loop.ts',
     '.venv/Scripts/python.exe',
   ]) {
     assert.throws(
-      () => inspectPackageFiles(['electron/main.js', 'electron/preload.js', 'client/dist/index.html', 'server/main.py', 'package.json', filePath]),
+      () => inspectPackageFiles([...PRODUCT_FILES, filePath]),
       (error) => error.code === 'PACKAGE_POLICY_FORBIDDEN_FILE',
       filePath,
     );
   }
+});
+
+test('package policy requires the root production Pi dependencies', async () => {
+  const { inspectPackageFiles } = await inspectorPromise;
+  for (const requiredPiFile of PRODUCT_FILES.filter((filePath) => filePath.startsWith('node_modules/@earendil-works/'))) {
+    assert.throws(
+      () => inspectPackageFiles(PRODUCT_FILES.filter((filePath) => filePath !== requiredPiFile)),
+      (error) => error.code === 'PACKAGE_POLICY_REQUIRED_FILE_MISSING',
+      requiredPiFile,
+    );
+  }
+});
+
+test('package policy treats production dependency source directories as code', async () => {
+  const { inspectPackageFiles } = await inspectorPromise;
+  const result = inspectPackageFiles([
+    ...PRODUCT_FILES,
+    'node_modules/@aws-sdk/client-bedrock-runtime/dist-cjs/models/BedrockRuntimeServiceException.js',
+    'node_modules/@earendil-works/pi-ai/dist/auth/credential-store.d.ts.map',
+  ]);
+  assert.ok(result.files.includes('node_modules/@aws-sdk/client-bedrock-runtime/dist-cjs/models/BedrockRuntimeServiceException.js'));
+  assert.ok(result.files.includes('node_modules/@earendil-works/pi-ai/dist/auth/credential-store.d.ts.map'));
 });
 
 test('package policy reports missing application components', async () => {
@@ -65,11 +99,11 @@ test('package inspector can collect a supplied unpacked directory', async (t) =>
   const { collectPackageFiles, inspectPackageFiles } = await inspectorPromise;
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'finetune-package-policy-test-'));
   t.after(async () => fs.rm(root, { recursive: true, force: true }));
-  for (const filePath of ['electron/main.js', 'electron/preload.js', 'client/dist/index.html', 'server/main.py', 'package.json']) {
+  for (const filePath of PRODUCT_FILES) {
     const absolute = path.join(root, filePath);
     await fs.mkdir(path.dirname(absolute), { recursive: true });
     await fs.writeFile(absolute, 'fixture');
   }
   const result = inspectPackageFiles(await collectPackageFiles(root));
-  assert.equal(result.files.length, 5);
+  assert.equal(result.files.length, PRODUCT_FILES.length);
 });

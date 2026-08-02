@@ -21,11 +21,13 @@
     "start": "electron ."
   },
   "dependencies": {
+    "@earendil-works/pi-agent-core": "0.83.0",
+    "@earendil-works/pi-ai": "0.83.0",
     "concurrently": "^8.2.2",
     "wait-on": "^7.2.0"
   },
   "devDependencies": {
-    "electron": "^28.1.0",
+    "electron": "39.1.0",
     "electron-builder": "^24.9.1"
   },
   "build": {

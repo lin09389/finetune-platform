@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { listPackage } = require('@electron/asar');
 
 const REQUIRED_PATHS = Object.freeze([
   'electron/main.js',
@@ -8,12 +12,19 @@ const REQUIRED_PATHS = Object.freeze([
   'client/dist/index.html',
   'server/main.py',
   'package.json',
+  'node_modules/@earendil-works/pi-agent-core/dist/index.js',
+  'node_modules/@earendil-works/pi-agent-core/package.json',
+  'node_modules/@earendil-works/pi-ai/dist/index.js',
+  'node_modules/@earendil-works/pi-ai/package.json',
 ]);
 const MUTABLE_SEGMENTS = new Set([
   'data', 'models', 'datasets', 'outputs', 'workspaces', 'cache', 'caches', 'logs', 'uploads', 'backups',
   'modelscope_cache', 'chroma', 'chromadb',
 ]);
-const DEVELOPER_SEGMENTS = new Set(['.git', '.venv', 'venv', 'env', '.vscode', '.idea', '.pytest_cache', 'test', 'tests', '__pycache__']);
+const DEVELOPER_SEGMENTS = new Set([
+  '.git', '.venv', 'venv', 'env', '.vscode', '.idea', '.pytest_cache', 'test', 'tests', '__pycache__',
+  'experiments', 'pi',
+]);
 
 function policyError(code, message) {
   return Object.assign(new Error(message), { code });
@@ -38,12 +49,15 @@ function isForbidden(filePath) {
   const lower = filePath.toLowerCase();
   const parts = lower.split('/');
   const filename = parts.at(-1);
-  return (!isDatasetPackageMarker(filePath) && parts.some((part) => MUTABLE_SEGMENTS.has(part)))
-    || parts.some((part) => DEVELOPER_SEGMENTS.has(part))
-    || filename === '.env'
-    || filename.startsWith('.env.')
-    || /\.(db|db-shm|db-wal|sqlite|sqlite3|safetensors|ckpt|h5|bin|pt|pth|gguf|onnx)$/i.test(filename)
-    || /(^|[-_.])(secret|credential|private|api[-_.]?key)([-_.]|$)/i.test(filename);
+  const isProductionDependency = parts[0] === 'node_modules';
+  return (!isDatasetPackageMarker(filePath) && !isProductionDependency && parts.some((part) => MUTABLE_SEGMENTS.has(part)))
+    || (!isProductionDependency && parts.some((part) => DEVELOPER_SEGMENTS.has(part)))
+    || (!isProductionDependency && (
+      filename === '.env'
+      || filename.startsWith('.env.')
+      || /\.(db|db-shm|db-wal|sqlite|sqlite3|safetensors|ckpt|h5|bin|pt|pth|gguf|onnx)$/i.test(filename)
+      || /(^|[-_.])(secret|credential|private|api[-_.]?key)([-_.]|$)/i.test(filename)
+    ));
 }
 
 function sortPaths(left, right) {
@@ -78,6 +92,31 @@ export async function collectPackageFiles(root) {
   return files;
 }
 
+function normalizeArchivePath(value) {
+  const normalized = value.replaceAll('\\', '/');
+  return normalized.startsWith('/') ? normalized.slice(1) : normalized;
+}
+
+export async function collectPackagedApplicationFiles(root) {
+  const absoluteRoot = path.resolve(root);
+  const archivePath = path.join(absoluteRoot, 'resources', 'app.asar');
+  try {
+    await fs.access(archivePath);
+  } catch (_error) {
+    return collectPackageFiles(absoluteRoot);
+  }
+
+  const archivedFiles = listPackage(archivePath).map(normalizeArchivePath);
+  const serverRoot = path.join(absoluteRoot, 'resources', 'server');
+  let serverFiles = [];
+  try {
+    serverFiles = await collectPackageFiles(serverRoot);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  return [...archivedFiles, ...serverFiles.map((filePath) => `server/${filePath}`)];
+}
+
 function parseArgs(argv) {
   if (argv.length !== 2 || !['--file-list', '--unpacked-dir'].includes(argv[0])) {
     throw new Error('Usage: node scripts/desktop/inspect-package.mjs --file-list <json-file> | --unpacked-dir <directory>');
@@ -89,7 +128,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const files = args.mode === '--file-list'
     ? JSON.parse(await fs.readFile(path.resolve(args.value), 'utf8'))
-    : await collectPackageFiles(args.value);
+    : await collectPackagedApplicationFiles(args.value);
   const result = inspectPackageFiles(files);
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 }
