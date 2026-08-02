@@ -121,7 +121,7 @@ git commit -m "feat(agent): define pi runtime contracts"
 - Create: `server/agent_runtime/repository.py`
 - Create: `server/agent_runtime/unit_of_work.py`
 - Create: `server/agent_runtime/reducer.py`
-- Create: `server/core/migrations/015_agent_runtime_journal.sql`
+- Create: `server/core/migrations/017_agent_runtime_journal.sql` (015 and 016 are already occupied by training migrations.)
 - Modify: `server/agent_session/repository.py`
 - Modify: `server/agent_session/services/event_broadcast.py`
 - Test: `server/tests/test_agent_runtime_repository.py`
@@ -149,7 +149,7 @@ Snapshots are accelerators. Corrupt snapshots are discarded; replay starts stric
 **Step 5: Commit**
 
 ```powershell
-git add server/agent_runtime server/core/migrations/015_agent_runtime_journal.sql server/agent_session/repository.py server/agent_session/services/event_broadcast.py server/tests/test_agent_runtime_repository.py server/tests/test_agent_runtime_unit_of_work.py server/tests/test_agent_runtime_recovery.py
+git add server/agent_runtime server/core/migrations/017_agent_runtime_journal.sql server/agent_session/repository.py server/agent_session/services/event_broadcast.py server/tests/test_agent_runtime_repository.py server/tests/test_agent_runtime_unit_of_work.py server/tests/test_agent_runtime_recovery.py
 git commit -m "feat(agent): add atomic pi runtime journal"
 ```
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from agent_session.events import TASK_CONTEXT_INITIALIZED_EVENT, canonicalize_work_unit_event
@@ -26,6 +27,68 @@ class EventBroadcastService:
 
     def unsubscribe_global_events(self, queue: Any) -> None:
         self.service._event_bus.unsubscribe_global(queue)
+
+    def publish_committed_runtime_outbox(
+        self, outbox: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Publish one already-committed runtime outbox row.
+
+        The runtime journal/UoW owns the durable fact.  This bridge only fans
+        out a leased row and deliberately does not call the legacy event
+        persistence path.
+        """
+        if str(outbox.get("status") or "") != "leased":
+            raise ValueError("runtime outbox row must be leased before publication")
+        outbox_id = str(outbox.get("id") or "").strip()
+        session_id = str(outbox.get("session_id") or "").strip()
+        event_type = str(outbox.get("event_type") or "").strip()
+        if not outbox_id or not session_id or not event_type:
+            raise ValueError("runtime outbox row is missing publication identity")
+        event = {
+            "id": outbox_id,
+            "session_id": session_id,
+            "event_type": event_type,
+            "message": str(outbox.get("message") or event_type),
+            "payload": dict(outbox.get("payload") or {}),
+            "created_at": outbox.get("created_at"),
+            "runtime_outbox_id": outbox_id,
+            "journal_sequence": outbox.get("sequence"),
+            "public_projection_sequence": outbox.get("projection_sequence"),
+            "committed": True,
+        }
+        self.service._event_bus.notify(session_id, event)
+        return event
+
+    def drain_committed_runtime_outbox(
+        self,
+        repository: Any,
+        *,
+        consumer_id: str,
+        session_id: str | None = None,
+        limit: int = 100,
+        lease_seconds: int = 30,
+    ) -> int:
+        """Claim, publish, and acknowledge committed runtime outbox rows."""
+        rows = repository.claim_public_outbox(
+            consumer_id=consumer_id,
+            session_id=session_id,
+            limit=limit,
+            lease_seconds=lease_seconds,
+        )
+        delivered = 0
+        for row in rows:
+            try:
+                self.publish_committed_runtime_outbox(row)
+            except Exception as exc:
+                repository.mark_public_outbox_failed(
+                    row["id"], consumer_id=consumer_id, error=str(exc)
+                )
+                continue
+            if repository.mark_public_outbox_delivered(
+                row["id"], consumer_id=consumer_id
+            ):
+                delivered += 1
+        return delivered
 
     def _notify_event(self, session_id: str, event: dict[str, Any]) -> None:
         event = canonicalize_work_unit_event(event, parent_session_id=session_id)

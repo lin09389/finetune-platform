@@ -1,0 +1,1296 @@
+"""Atomic SQLite Unit of Work for accepted Pi runtime commands and events."""
+
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
+from types import TracebackType
+from typing import Any, Self
+
+from core.db_manager import get_db_pool
+
+from .reducer import SNAPSHOT_SCHEMA_VERSION, classify_recovery, state_digest
+from .repository import (
+    AgentRuntimeRepository,
+    AgentRuntimeRepositoryError,
+    RuntimeIdentityConflict,
+    RuntimeSequenceConflict,
+    RuntimeSnapshotConflict,
+    RuntimeWriteResult,
+    _as_json_value,
+    _decode_payload,
+    _reject_secret_keys,
+    canonical_json,
+    load_json,
+    payload_digest,
+    sanitize_public_payload,
+    utc_now,
+)
+
+
+class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
+    """Hold one physical pooled connection for one atomic runtime operation.
+
+    ``DatabaseConnectionPool.get_connection`` starts ``BEGIN IMMEDIATE`` and
+    commits or rolls back the same connection.  Every write below executes on
+    ``self.connection`` directly; no legacy repository public method is called.
+    Post-commit callbacks run only after the pool context reports a successful
+    commit, so a rollback or commit failure cannot publish an event.
+    """
+
+    def __init__(
+        self,
+        repository: AgentRuntimeRepository,
+        *,
+        on_commit: Callable[[list[dict[str, Any]]], None] | None = None,
+        failure_injector: Callable[[str], None] | None = None,
+    ) -> None:
+        self.repository = repository
+        self.on_commit = on_commit
+        self.failure_injector = failure_injector
+        self.connection: sqlite3.Connection | None = None
+        self.committed = False
+        self._connection_context: Any | None = None
+        self._entered = False
+        self._closed = False
+        self._outbox_ids: list[str] = []
+
+    def __enter__(self) -> Self:
+        if self._entered:
+            raise RuntimeError("AgentRuntimeUnitOfWork cannot be entered twice")
+        self._entered = True
+        self._connection_context = get_db_pool(self.repository.db_path).get_connection()
+        self.connection = self._connection_context.__enter__()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        if self._closed:
+            return None
+        if self._connection_context is None:
+            raise RuntimeError("AgentRuntimeUnitOfWork was not entered")
+        try:
+            result = self._connection_context.__exit__(exc_type, exc_value, traceback)
+        except BaseException:
+            self.committed = False
+            raise
+        else:
+            if exc_type is None:
+                self.committed = True
+                if self.on_commit is not None and self._outbox_ids:
+                    rows = [
+                        row
+                        for row in self.repository.list_public_outbox()
+                        if row.get("id") in set(self._outbox_ids)
+                    ]
+                    self.on_commit(rows)
+            return result
+        finally:
+            self._closed = True
+            self.connection = None
+
+    def _require_connection(self) -> sqlite3.Connection:
+        if self.connection is None or self._closed:
+            raise RuntimeError("runtime UnitOfWork is not active")
+        return self.connection
+
+    def _fail_after(self, step: str) -> None:
+        if self.failure_injector is not None:
+            self.failure_injector(step)
+
+    @staticmethod
+    def _session_exists(conn: sqlite3.Connection, session_id: str) -> None:
+        row = conn.execute(
+            "SELECT id FROM agent_sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            raise AgentRuntimeRepositoryError(f"Agent session not found: {session_id}")
+
+    @staticmethod
+    def _operation_row(
+        conn: sqlite3.Connection, session_id: str, operation_id: str
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_operations WHERE session_id = ? AND operation_id = ?",
+            (session_id, operation_id),
+        ).fetchone()
+        data = dict(row) if row is not None else None
+        if data is not None:
+            _decode_payload(data)
+            data["result"] = load_json(data.pop("result_json", None), {})
+        return data
+
+    @staticmethod
+    def _journal_row_by_frame(
+        conn: sqlite3.Connection,
+        session_id: str,
+        frame_id: str,
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            """
+            SELECT journal_id, frame_id AS event_id, session_id, sequence,
+                   frame_id, operation_id, event_type, payload_json,
+                   payload_digest, occurred_at
+            FROM agent_runtime_journal
+            WHERE session_id = ? AND frame_id = ?
+            """,
+            (session_id, frame_id),
+        ).fetchone()
+        data = dict(row) if row is not None else None
+        if data is not None:
+            _decode_payload(data)
+        return data
+
+    @staticmethod
+    def _outbox_for_sequence(
+        conn: sqlite3.Connection,
+        session_id: str,
+        sequence: int,
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_public_outbox WHERE session_id = ? AND sequence = ?",
+            (session_id, sequence),
+        ).fetchone()
+        data = dict(row) if row is not None else None
+        if data is not None:
+            _decode_payload(data)
+        return data
+
+    def _next_sequence(self, conn: sqlite3.Connection, session_id: str) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 AS next_sequence FROM agent_runtime_journal WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row["next_sequence"])
+
+    def _append_journal(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        event_type: str,
+        payload: Mapping[str, Any] | None,
+        sequence: int | None,
+    ) -> tuple[dict[str, Any], bool]:
+        conn = self._require_connection()
+        payload_value = _as_json_value(dict(payload or {}))
+        _reject_secret_keys(payload_value)
+        if not isinstance(payload_value, dict):
+            raise AgentRuntimeRepositoryError("runtime event payload must be an object")
+        event_identity = {
+            "operation_id": operation_id,
+            "event_type": event_type,
+            "payload": payload_value,
+        }
+        digest = payload_digest(event_identity)
+        existing = self._journal_row_by_frame(conn, session_id, frame_id)
+        if existing is not None:
+            if sequence is not None and int(sequence) != int(existing["sequence"]):
+                raise RuntimeSequenceConflict(
+                    f"frame_id {frame_id} is bound to sequence {existing['sequence']}"
+                )
+            if (
+                existing.get("operation_id") != operation_id
+                or existing.get("event_type") != event_type
+                or existing.get("payload_digest") != digest
+                or existing.get("payload") != payload_value
+            ):
+                raise RuntimeIdentityConflict(
+                    f"frame_id {frame_id} is already bound to different journal content"
+                )
+            return existing, True
+        expected = self._next_sequence(conn, session_id)
+        actual = expected if sequence is None else int(sequence)
+        if actual != expected:
+            raise RuntimeSequenceConflict(f"journal sequence must be {expected}, received {actual}")
+        occurred_at = utc_now()
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_journal
+                (session_id, sequence, frame_id, operation_id, event_type,
+                 payload_json, payload_digest, occurred_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                actual,
+                frame_id,
+                operation_id,
+                event_type,
+                canonical_json(payload_value),
+                digest,
+                occurred_at,
+            ),
+        )
+        row = self._journal_row_by_frame(conn, session_id, frame_id)
+        if row is None:
+            raise RuntimeError("journal insert did not produce a row")
+        return row, False
+
+    def _write_session_status(self, session_id: str, status: str) -> None:
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        changed = conn.execute(
+            "UPDATE agent_sessions SET status = ?, updated_at = ? WHERE id = ?",
+            (str(status), utc_now(), session_id),
+        ).rowcount
+        if changed != 1:
+            raise AgentRuntimeRepositoryError("session status update did not affect one row")
+
+    def _write_model_request(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+        journal_sequence: int,
+        request: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        request_value = _as_json_value(dict(request))
+        if not isinstance(request_value, dict):
+            raise AgentRuntimeRepositoryError("model request must be an object")
+        _reject_secret_keys(request_value)
+        request_id = str(request_value.get("request_id") or "").strip()
+        turn_id = str(request_value.get("turn_id") or "").strip()
+        model_ref = str(request_value.get("model_ref") or "").strip()
+        if not request_id or not turn_id or not model_ref:
+            raise AgentRuntimeRepositoryError(
+                "model request requires request_id, turn_id, and model_ref"
+            )
+        messages = request_value.get("messages")
+        tools = request_value.get("tools", [])
+        if not isinstance(messages, list) or not isinstance(tools, list):
+            raise AgentRuntimeRepositoryError("model request messages/tools must be lists")
+        idempotency_key = str(request_value.get("idempotency_key") or request_id)
+        digest = payload_digest(request_value)
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_model_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["session_id"] != session_id
+                or existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(f"model request {request_id} payload conflict")
+            row = dict(existing)
+            row["messages"] = load_json(row.pop("messages_json", None), [])
+            row["tools"] = load_json(row.pop("tools_json", None), [])
+            return row
+        existing = conn.execute(
+            """
+            SELECT * FROM agent_runtime_model_requests
+            WHERE session_id = ? AND idempotency_key = ?
+            """,
+            (session_id, idempotency_key),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(
+                    f"model request idempotency key {idempotency_key} payload conflict"
+                )
+            row = dict(existing)
+            row["messages"] = load_json(row.pop("messages_json", None), [])
+            row["tools"] = load_json(row.pop("tools_json", None), [])
+            return row
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_model_requests
+                (request_id, session_id, operation_id, turn_id, model_ref,
+                 messages_json, tools_json, idempotency_key, sequence, attempt,
+                 payload_digest, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?)
+            """,
+            (
+                request_id,
+                session_id,
+                operation_id,
+                turn_id,
+                model_ref,
+                canonical_json(messages),
+                canonical_json(tools),
+                idempotency_key,
+                int(request_value.get("sequence", journal_sequence)),
+                max(1, int(request_value.get("attempt", 1))),
+                digest,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_model_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("model request insert did not produce a row")
+        result = dict(row)
+        result["messages"] = load_json(result.pop("messages_json", None), [])
+        result["tools"] = load_json(result.pop("tools_json", None), [])
+        return result
+
+    def _write_queue(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+        journal_sequence: int,
+        queue: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        value = _as_json_value(dict(queue))
+        if not isinstance(value, dict):
+            raise AgentRuntimeRepositoryError("queue fact must be an object")
+        _reject_secret_keys(value)
+        queue_id = str(value.get("queue_entry_id") or "").strip()
+        command_id = str(value.get("command_id") or queue_id).strip()
+        kind = str(value.get("kind") or "").strip()
+        text = str(value.get("text") or "")
+        if not queue_id or not command_id or kind not in {"steering", "followup"} or not text:
+            raise AgentRuntimeRepositoryError("queue fact has invalid identity or kind")
+        idempotency_key = str(value.get("idempotency_key") or command_id)
+        digest = payload_digest(value)
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_queue WHERE queue_entry_id = ?",
+            (queue_id,),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["session_id"] != session_id
+                or existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(f"queue entry {queue_id} payload conflict")
+            row = dict(existing)
+            _decode_payload(row)
+            return row
+        existing = conn.execute(
+            """
+            SELECT * FROM agent_runtime_queue
+            WHERE session_id = ? AND idempotency_key = ?
+            """,
+            (session_id, idempotency_key),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(
+                    f"queue idempotency key {idempotency_key} payload conflict"
+                )
+            row = dict(existing)
+            _decode_payload(row)
+            return row
+        existing = conn.execute(
+            """
+            SELECT * FROM agent_runtime_queue
+            WHERE session_id = ? AND command_id = ?
+            """,
+            (session_id, command_id),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(f"queue command {command_id} payload conflict")
+            row = dict(existing)
+            _decode_payload(row)
+            return row
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_queue
+                (queue_entry_id, session_id, operation_id, command_id,
+                 idempotency_key, kind, text, state, accepted_sequence,
+                 consumed_sequence, payload_json, payload_digest, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'accepted', ?, NULL, ?, ?, ?)
+            """,
+            (
+                queue_id,
+                session_id,
+                operation_id,
+                command_id,
+                idempotency_key,
+                kind,
+                text,
+                journal_sequence,
+                canonical_json(value),
+                digest,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_queue WHERE queue_entry_id = ?",
+            (queue_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("queue insert did not produce a row")
+        result = dict(row)
+        _decode_payload(result)
+        return result
+
+    def _write_invocation(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+        journal_sequence: int,
+        invocation: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        value = _as_json_value(dict(invocation))
+        if not isinstance(value, dict):
+            raise AgentRuntimeRepositoryError("invocation fact must be an object")
+        _reject_secret_keys(value)
+        invocation_id = str(value.get("invocation_id") or "").strip()
+        tool_call_id = str(value.get("tool_call_id") or "").strip()
+        turn_id = str(value.get("turn_id") or "").strip()
+        tool_name = str(value.get("canonical_tool_name") or "").strip()
+        if not invocation_id or not tool_call_id or not turn_id or not tool_name:
+            raise AgentRuntimeRepositoryError("invocation fact has incomplete identity")
+        arguments = value.get("arguments", {})
+        if not isinstance(arguments, dict):
+            raise AgentRuntimeRepositoryError("invocation arguments must be an object")
+        idempotency_key = str(value.get("idempotency_key") or invocation_id)
+        status = str(value.get("status") or "requested")
+        allowed_statuses = {
+            "requested",
+            "pending_approval",
+            "running",
+            "success",
+            "error",
+            "cancelled",
+            "unknown",
+        }
+        if status not in allowed_statuses:
+            raise AgentRuntimeRepositoryError(f"invalid invocation status: {status}")
+        digest = payload_digest(value)
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_invocations WHERE invocation_id = ?",
+            (invocation_id,),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["session_id"] != session_id
+                or existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(f"invocation {invocation_id} payload conflict")
+            row = dict(existing)
+            row["arguments"] = load_json(row.pop("arguments_json", None), {})
+            _decode_payload(row)
+            return row
+        existing = conn.execute(
+            """
+            SELECT * FROM agent_runtime_invocations
+            WHERE session_id = ? AND idempotency_key = ?
+            """,
+            (session_id, idempotency_key),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(
+                    f"invocation idempotency key {idempotency_key} payload conflict"
+                )
+            row = dict(existing)
+            row["arguments"] = load_json(row.pop("arguments_json", None), {})
+            _decode_payload(row)
+            return row
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_invocations
+                (invocation_id, session_id, operation_id, turn_id, tool_call_id,
+                 canonical_tool_name, arguments_json, idempotency_key, sequence,
+                 attempt, status, recovery_class, retry_attempts,
+                 max_retry_attempts, payload_json, payload_digest, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                invocation_id,
+                session_id,
+                operation_id,
+                turn_id,
+                tool_call_id,
+                tool_name,
+                canonical_json(arguments),
+                idempotency_key,
+                int(value.get("sequence", journal_sequence)),
+                max(1, int(value.get("attempt", 1))),
+                status,
+                value.get("recovery_class"),
+                max(0, int(value.get("retry_attempts", 0))),
+                max(0, int(value.get("max_retry_attempts", 1))),
+                canonical_json(value),
+                digest,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_invocations WHERE invocation_id = ?",
+            (invocation_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("invocation insert did not produce a row")
+        result = dict(row)
+        result["arguments"] = load_json(result.pop("arguments_json", None), {})
+        _decode_payload(result)
+        return result
+
+    def _write_approval(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+        approval: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        value = _as_json_value(dict(approval))
+        if not isinstance(value, dict):
+            raise AgentRuntimeRepositoryError("approval fact must be an object")
+        _reject_secret_keys(value)
+        approval_id = str(value.get("approval_id") or "").strip()
+        invocation_id = str(value.get("invocation_id") or "").strip()
+        tool_call_id = str(value.get("tool_call_id") or "").strip()
+        decision = str(value.get("decision") or "pending")
+        if not approval_id or not invocation_id or not tool_call_id:
+            raise AgentRuntimeRepositoryError("approval fact has incomplete identity")
+        if decision not in {"pending", "approve", "reject"}:
+            raise AgentRuntimeRepositoryError("invalid approval decision")
+        invocation = conn.execute(
+            "SELECT session_id FROM agent_runtime_invocations WHERE invocation_id = ?",
+            (invocation_id,),
+        ).fetchone()
+        if invocation is None or invocation["session_id"] != session_id:
+            raise AgentRuntimeRepositoryError(
+                "approval invocation is not durably bound to this session"
+            )
+        digest = payload_digest(value)
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["session_id"] != session_id
+                or existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(f"approval {approval_id} payload conflict")
+            row = dict(existing)
+            _decode_payload(row)
+            return row
+        existing = conn.execute(
+            """
+            SELECT * FROM agent_runtime_approvals
+            WHERE session_id = ? AND invocation_id = ?
+            """,
+            (session_id, invocation_id),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["operation_id"] != operation_id
+                or existing["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict(
+                    f"approval invocation {invocation_id} payload conflict"
+                )
+            row = dict(existing)
+            _decode_payload(row)
+            return row
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_approvals
+                (approval_id, session_id, operation_id, invocation_id,
+                 tool_call_id, decision, payload_json, payload_digest, created_at,
+                 resolved_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                approval_id,
+                session_id,
+                operation_id,
+                invocation_id,
+                tool_call_id,
+                decision,
+                canonical_json(value),
+                digest,
+                now,
+                now if decision != "pending" else None,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("approval insert did not produce a row")
+        result = dict(row)
+        _decode_payload(result)
+        return result
+
+    def _write_projection(
+        self,
+        *,
+        session_id: str,
+        sequence: int,
+        state: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        value = sanitize_public_payload(dict(state))
+        if not isinstance(value, dict):
+            raise AgentRuntimeRepositoryError("Workbench projection must be an object")
+        digest = state_digest(value)
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_workbench_projection WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if existing is not None:
+            if int(existing["sequence"]) > sequence:
+                raise RuntimeSequenceConflict("Workbench projection cannot move backwards")
+            if int(existing["sequence"]) == sequence:
+                if existing["state_digest"] != digest:
+                    raise RuntimeIdentityConflict("Workbench projection sequence payload conflict")
+                row = dict(existing)
+                row["state"] = load_json(row.pop("state_json", None), {})
+                return row
+            conn.execute(
+                """
+                UPDATE agent_runtime_workbench_projection
+                SET sequence = ?, state_json = ?, state_digest = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (sequence, canonical_json(value), digest, utc_now(), session_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO agent_runtime_workbench_projection
+                    (session_id, schema_version, sequence, state_json, state_digest, updated_at)
+                VALUES (?, 'agent.pi.workbench.projection.v1', ?, ?, ?, ?)
+                """,
+                (session_id, sequence, canonical_json(value), digest, utc_now()),
+            )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_workbench_projection WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("projection write did not produce a row")
+        result = dict(row)
+        result["state"] = load_json(result.pop("state_json", None), {})
+        return result
+
+    def _write_outbox(
+        self,
+        *,
+        session_id: str,
+        sequence: int,
+        public_event: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        event_type = str(public_event.get("event_type") or public_event.get("type") or "").strip()
+        if not event_type:
+            raise AgentRuntimeRepositoryError("public event requires event_type")
+        message = str(public_event.get("message") or event_type)
+        payload = sanitize_public_payload(public_event.get("payload") or {})
+        if not isinstance(payload, dict):
+            payload = {}
+        event_digest = payload_digest(
+            {"event_type": event_type, "message": message, "payload": payload}
+        )
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_public_outbox WHERE session_id = ? AND sequence = ?",
+            (session_id, sequence),
+        ).fetchone()
+        if existing is not None:
+            if existing["payload_digest"] != event_digest:
+                raise RuntimeIdentityConflict("public outbox sequence payload conflict")
+            row = dict(existing)
+            _decode_payload(row)
+            return row
+        now = utc_now()
+        outbox_id = f"arpo_{uuid.uuid4().hex}"
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_public_outbox
+                (id, session_id, sequence, event_type, message, payload_json,
+                 projection_sequence, status, attempts, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+            """,
+            (
+                outbox_id,
+                session_id,
+                sequence,
+                event_type,
+                _sanitize_public_message(message),
+                canonical_json(payload),
+                sequence,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_public_outbox WHERE id = ?",
+            (outbox_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("outbox insert did not produce a row")
+        result = dict(row)
+        _decode_payload(result)
+        self._outbox_ids.append(outbox_id)
+        return result
+
+    def _existing_result(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+    ) -> RuntimeWriteResult:
+        conn = self._require_connection()
+        operation = self._operation_row(conn, session_id, operation_id)
+        if operation is None:
+            raise RuntimeError("existing runtime operation disappeared")
+        journal_row = conn.execute(
+            """
+            SELECT journal_id, frame_id AS event_id, session_id, sequence,
+                   frame_id, operation_id, event_type, payload_json,
+                   payload_digest, occurred_at
+            FROM agent_runtime_journal
+            WHERE session_id = ? AND operation_id = ?
+            ORDER BY sequence ASC LIMIT 1
+            """,
+            (session_id, operation_id),
+        ).fetchone()
+        if journal_row is None:
+            raise RuntimeError("existing runtime operation has no journal fact")
+        journal = dict(journal_row)
+        _decode_payload(journal)
+        outbox = self._outbox_for_sequence(conn, session_id, int(journal["sequence"]))
+        return RuntimeWriteResult(
+            operation=operation, journal=journal, outbox=outbox, duplicate=True
+        )
+
+    @staticmethod
+    def _command_identity_payload(
+        *,
+        operation_type: str,
+        payload: Mapping[str, Any],
+        session_status: str | None,
+        model_request: Mapping[str, Any] | None,
+        queue: Mapping[str, Any] | None,
+        invocation: Mapping[str, Any] | None,
+        approval: Mapping[str, Any] | None,
+        workbench_projection: Mapping[str, Any] | None,
+        public_event: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        return {
+            "operation_type": operation_type,
+            "payload": _as_json_value(dict(payload)),
+            "session_status": session_status,
+            "model_request": _as_json_value(dict(model_request)) if model_request else None,
+            "queue": _as_json_value(dict(queue)) if queue else None,
+            "invocation": _as_json_value(dict(invocation)) if invocation else None,
+            "approval": _as_json_value(dict(approval)) if approval else None,
+            "workbench_projection": _as_json_value(dict(workbench_projection))
+            if workbench_projection
+            else None,
+            "public_event": sanitize_public_payload(public_event) if public_event else None,
+        }
+
+    def _find_existing_operation(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+        frame_id: str,
+        idempotency_key: str,
+        digest: str,
+    ) -> dict[str, Any] | None:
+        conn = self._require_connection()
+        rows = conn.execute(
+            """
+            SELECT * FROM agent_runtime_operations
+            WHERE session_id = ? AND
+                  (operation_id = ? OR frame_id = ? OR idempotency_key = ?)
+            """,
+            (session_id, operation_id, frame_id, idempotency_key),
+        ).fetchall()
+        if not rows:
+            return None
+        for row in rows:
+            if (
+                row["operation_id"] != operation_id
+                or row["frame_id"] != frame_id
+                or row["idempotency_key"] != idempotency_key
+                or row["payload_digest"] != digest
+            ):
+                raise RuntimeIdentityConflict("runtime operation identity or payload conflict")
+        return self._operation_row(conn, session_id, operation_id)
+
+    def accept_command(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        idempotency_key: str,
+        operation_type: str,
+        payload: Mapping[str, Any],
+        sequence: int | None = None,
+        session_status: str | None = None,
+        model_request: Mapping[str, Any] | None = None,
+        queue: Mapping[str, Any] | None = None,
+        invocation: Mapping[str, Any] | None = None,
+        approval: Mapping[str, Any] | None = None,
+        workbench_projection: Mapping[str, Any] | None = None,
+        public_event: Mapping[str, Any] | None = None,
+    ) -> RuntimeWriteResult:
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        for name, value in (
+            ("session_id", session_id),
+            ("frame_id", frame_id),
+            ("operation_id", operation_id),
+            ("idempotency_key", idempotency_key),
+            ("operation_type", operation_type),
+        ):
+            if not str(value).strip():
+                raise AgentRuntimeRepositoryError(f"{name} is required")
+        payload_value = _as_json_value(dict(payload))
+        if not isinstance(payload_value, dict):
+            raise AgentRuntimeRepositoryError("command payload must be an object")
+        _reject_secret_keys(payload_value)
+        identity_payload = self._command_identity_payload(
+            operation_type=operation_type,
+            payload=payload_value,
+            session_status=session_status,
+            model_request=model_request,
+            queue=queue,
+            invocation=invocation,
+            approval=approval,
+            workbench_projection=workbench_projection,
+            public_event=public_event,
+        )
+        identity_digest = payload_digest(identity_payload)
+        existing = self._find_existing_operation(
+            session_id=session_id,
+            operation_id=operation_id,
+            frame_id=frame_id,
+            idempotency_key=idempotency_key,
+            digest=identity_digest,
+        )
+        if existing is not None:
+            result = self._existing_result(session_id=session_id, operation_id=operation_id)
+            if sequence is not None and int(sequence) != int(result.journal["sequence"]):
+                raise RuntimeSequenceConflict(
+                    f"operation {operation_id} is bound to sequence {result.journal['sequence']}"
+                )
+            return result
+
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_operations
+                (session_id, operation_id, frame_id, idempotency_key,
+                 operation_type, payload_json, payload_digest, status,
+                 result_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'accepted', '{}', ?, ?)
+            """,
+            (
+                session_id,
+                operation_id,
+                frame_id,
+                idempotency_key,
+                operation_type,
+                canonical_json(payload_value),
+                identity_digest,
+                now,
+                now,
+            ),
+        )
+        operation = self._operation_row(conn, session_id, operation_id)
+        if operation is None:
+            raise RuntimeError("operation insert did not produce a row")
+        self._fail_after("operation")
+
+        journal_payload = {
+            "operation_type": operation_type,
+            "payload": payload_value,
+        }
+        journal, duplicate = self._append_journal(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type="runtime.command.accepted",
+            payload=journal_payload,
+            sequence=sequence,
+        )
+        if duplicate:
+            raise RuntimeIdentityConflict("new operation unexpectedly reused a journal frame")
+        self._fail_after("journal")
+
+        journal_sequence = int(journal["sequence"])
+        if model_request is not None:
+            self._write_model_request(
+                session_id=session_id,
+                operation_id=operation_id,
+                journal_sequence=journal_sequence,
+                request=model_request,
+            )
+            self._fail_after("model_request")
+        if session_status is not None:
+            self._write_session_status(session_id, session_status)
+            self._fail_after("session_status")
+        if queue is not None:
+            self._write_queue(
+                session_id=session_id,
+                operation_id=operation_id,
+                journal_sequence=journal_sequence,
+                queue=queue,
+            )
+            self._fail_after("queue")
+        if invocation is not None:
+            self._write_invocation(
+                session_id=session_id,
+                operation_id=operation_id,
+                journal_sequence=journal_sequence,
+                invocation=invocation,
+            )
+            self._fail_after("invocation")
+        if approval is not None:
+            self._write_approval(
+                session_id=session_id,
+                operation_id=operation_id,
+                approval=approval,
+            )
+            self._fail_after("approval")
+
+        projection_state = workbench_projection
+        if projection_state is None and (public_event is not None or session_status is not None):
+            projection_state = {
+                "status": session_status,
+                "last_event_type": (public_event or {}).get("event_type"),
+                "payload": (public_event or {}).get("payload") or {},
+            }
+        if projection_state is not None:
+            self._write_projection(
+                session_id=session_id,
+                sequence=journal_sequence,
+                state=projection_state,
+            )
+            self._fail_after("projection")
+
+        outbox = None
+        if public_event is not None:
+            outbox = self._write_outbox(
+                session_id=session_id,
+                sequence=journal_sequence,
+                public_event=public_event,
+            )
+            self._fail_after("outbox")
+        return RuntimeWriteResult(
+            operation=operation, journal=journal, outbox=outbox, duplicate=False
+        )
+
+    def append_runtime_event(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+        sequence: int | None = None,
+        session_status: str | None = None,
+        invocation: Mapping[str, Any] | None = None,
+        approval: Mapping[str, Any] | None = None,
+        queue: Mapping[str, Any] | None = None,
+        workbench_projection: Mapping[str, Any] | None = None,
+        public_event: Mapping[str, Any] | None = None,
+    ) -> RuntimeWriteResult:
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        journal, duplicate = self._append_journal(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type=event_type,
+            payload=payload,
+            sequence=sequence,
+        )
+        self._fail_after("journal")
+        if duplicate:
+            operation = self._operation_row(conn, session_id, operation_id) or {
+                "session_id": session_id,
+                "operation_id": operation_id,
+            }
+            return RuntimeWriteResult(
+                operation=operation,
+                journal=journal,
+                outbox=self._outbox_for_sequence(
+                    conn,
+                    session_id,
+                    int(journal["sequence"]),
+                ),
+                duplicate=True,
+            )
+        journal_sequence = int(journal["sequence"])
+        if session_status is not None:
+            self._write_session_status(session_id, session_status)
+            self._fail_after("session_status")
+        if queue is not None:
+            self._write_queue(
+                session_id=session_id,
+                operation_id=operation_id,
+                journal_sequence=journal_sequence,
+                queue=queue,
+            )
+            self._fail_after("queue")
+        if invocation is not None:
+            self._write_invocation(
+                session_id=session_id,
+                operation_id=operation_id,
+                journal_sequence=journal_sequence,
+                invocation=invocation,
+            )
+            self._fail_after("invocation")
+        if approval is not None:
+            self._write_approval(
+                session_id=session_id,
+                operation_id=operation_id,
+                approval=approval,
+            )
+            self._fail_after("approval")
+        projection_state = workbench_projection
+        if projection_state is None and (public_event is not None or session_status is not None):
+            projection_state = {
+                "status": session_status,
+                "last_event_type": (public_event or {}).get("event_type"),
+                "payload": (public_event or {}).get("payload") or {},
+            }
+        if projection_state is not None:
+            self._write_projection(
+                session_id=session_id,
+                sequence=journal_sequence,
+                state=projection_state,
+            )
+            self._fail_after("projection")
+        outbox = None
+        if public_event is not None:
+            outbox = self._write_outbox(
+                session_id=session_id,
+                sequence=journal_sequence,
+                public_event=public_event,
+            )
+            self._fail_after("outbox")
+        operation = self._operation_row(conn, session_id, operation_id) or {
+            "session_id": session_id,
+            "operation_id": operation_id,
+        }
+        return RuntimeWriteResult(
+            operation=operation, journal=journal, outbox=outbox, duplicate=False
+        )
+
+    def bind_runtime(
+        self,
+        *,
+        session_id: str,
+        binding_id: str,
+        runtime_version: str,
+        instance_id: str,
+        process_binding_id: str,
+        capabilities: Mapping[str, Any] | None = None,
+        bound_at: str | None = None,
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        value = {
+            "binding_id": binding_id,
+            "session_id": session_id,
+            "runtime_name": "pi",
+            "runtime_version": runtime_version,
+            "instance_id": instance_id,
+            "process_binding_id": process_binding_id,
+            "protocol_version": "agent.pi.runtime.v1",
+            "task_mode": "build",
+            "capabilities": _as_json_value(dict(capabilities or {})),
+            "bound_at": bound_at or utc_now(),
+        }
+        _reject_secret_keys(value)
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_bindings WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        digest = payload_digest(value)
+        if existing is not None:
+            existing_value = dict(existing)
+            existing_value["capabilities"] = load_json(
+                existing_value.pop("capabilities_json", None), {}
+            )
+            if payload_digest(existing_value) != digest:
+                raise RuntimeIdentityConflict(
+                    "runtime binding is already bound to different identity"
+                )
+            return existing_value
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_bindings WHERE binding_id = ? OR process_binding_id = ?",
+            (binding_id, process_binding_id),
+        ).fetchone()
+        if existing is not None:
+            raise RuntimeIdentityConflict("runtime binding identity is already in use")
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_bindings
+                (binding_id, session_id, runtime_name, runtime_version, instance_id,
+                 process_binding_id, protocol_version, task_mode, capabilities_json, bound_at)
+            VALUES (?, ?, 'pi', ?, ?, ?, 'agent.pi.runtime.v1', 'build', ?, ?)
+            """,
+            (
+                binding_id,
+                session_id,
+                runtime_version,
+                instance_id,
+                process_binding_id,
+                canonical_json(value["capabilities"]),
+                value["bound_at"],
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_bindings WHERE binding_id = ?",
+            (binding_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("runtime binding insert did not produce a row")
+        result = dict(row)
+        result["capabilities"] = load_json(result.pop("capabilities_json", None), {})
+        return result
+
+    def save_snapshot(
+        self,
+        *,
+        session_id: str,
+        snapshot_id: str,
+        sequence: int,
+        state: Mapping[str, Any],
+        schema_version: str = SNAPSHOT_SCHEMA_VERSION,
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        sequence = int(sequence)
+        if sequence < 0:
+            raise RuntimeSnapshotConflict("snapshot sequence must be non-negative")
+        value = sanitize_public_payload(dict(state))
+        if not isinstance(value, dict):
+            raise RuntimeSnapshotConflict("snapshot state must be an object")
+        _reject_secret_keys(value)
+        if (
+            schema_version != SNAPSHOT_SCHEMA_VERSION
+            or value.get("schema_version") != SNAPSHOT_SCHEMA_VERSION
+        ):
+            raise RuntimeSnapshotConflict("snapshot schema version is unsupported")
+        if value.get("session_id") != session_id or int(value.get("sequence", -2)) != sequence:
+            raise RuntimeSnapshotConflict("snapshot session or sequence does not match state")
+        digest = state_digest(value)
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_snapshots WHERE snapshot_id = ? OR (session_id = ? AND sequence = ?)",
+            (snapshot_id, session_id, sequence),
+        ).fetchall()
+        if existing:
+            for row in existing:
+                if row["state_digest"] != digest or row["snapshot_id"] != snapshot_id:
+                    raise RuntimeSnapshotConflict("snapshot identity or sequence is already bound")
+            row = dict(existing[0])
+            row["state"] = load_json(row.pop("state_json", None), {})
+            return row
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_snapshots
+                (snapshot_id, session_id, schema_version, sequence, state_json, state_digest, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (snapshot_id, session_id, schema_version, sequence, canonical_json(value), digest, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_snapshots WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("snapshot insert did not produce a row")
+        result = dict(row)
+        result["state"] = load_json(result.pop("state_json", None), {})
+        return result
+
+    def record_recovery_classification(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        classification_facts: Mapping[str, Any],
+        sequence: int | None = None,
+        public_event: Mapping[str, Any] | None = None,
+    ) -> RuntimeWriteResult:
+        facts = _as_json_value(dict(classification_facts))
+        if not isinstance(facts, dict):
+            raise AgentRuntimeRepositoryError("recovery facts must be an object")
+        if not facts.get("classification"):
+            raise AgentRuntimeRepositoryError("recovery facts require classification")
+        return self.append_runtime_event(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type="recovery.classified",
+            payload=facts,
+            sequence=sequence,
+            public_event=public_event,
+        )
+
+    def classify_and_record_recovery(self, **kwargs: Any) -> RuntimeWriteResult:
+        facts_kwargs = {
+            key: kwargs.pop(key)
+            for key in list(kwargs)
+            if key
+            in {
+                "provider_stream_interrupted",
+                "assistant_message_stored",
+                "invocation_id",
+                "invocation_kind",
+                "invocation_outcome",
+                "pending_approval",
+                "steering_id",
+                "steering_state",
+            }
+        }
+        return self.record_recovery_classification(
+            classification_facts=classify_recovery(**facts_kwargs),
+            **kwargs,
+        )
+
+
+def _sanitize_public_message(message: str) -> str:
+    value = sanitize_public_payload(message)
+    return str(value)[:10_000]
+
+
+__all__ = ["AgentRuntimeUnitOfWork"]
