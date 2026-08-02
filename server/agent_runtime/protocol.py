@@ -39,6 +39,38 @@ from .contracts import (
 
 MAX_CONTROL_FRAME_BYTES: Final[int] = 1_048_576
 
+# Protocol-owned DTO object keys that must carry an explicit contract_kind on the wire.
+_WIRE_DTO_KEYS_REQUIRING_CONTRACT_KIND: Final[frozenset[str]] = frozenset(
+    {
+        "turn",
+        "cancel",
+        "steering",
+        "followup",
+        "resolution",
+        "delta",
+        "completion",
+        "error",
+        "result",
+        "ack",
+        "request",
+        "invocation",
+        "snapshot",
+        "heartbeat",
+    }
+)
+
+# Opaque JSON bags owned by tools/models — correlation must not recurse into them.
+OPAQUE_CORRELATION_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "arguments",
+        "output",
+        "messages",
+        "tools",
+        "usage",
+        "assistant_message",
+    }
+)
+
 
 class ProtocolError(ValueError):
     """Fail-closed protocol boundary error without secret leakage."""
@@ -113,7 +145,7 @@ class RestorePayload(RuntimeDomainModel):
 
 
 class CloseSessionPayload(RuntimeDomainModel):
-    reason: Annotated[str, Field(min_length=1, max_length=200)] = "closed"
+    reason: Annotated[str, Field(min_length=1, max_length=200)]
 
 
 class ModelDeltaPayload(RuntimeDomainModel):
@@ -388,6 +420,7 @@ def decode_frame(raw: bytes | bytearray | memoryview) -> RuntimeFrame:
     frame_type = parsed.get("type")
     if not isinstance(frame_type, str) or frame_type not in FRAME_TYPES:
         raise ProtocolError(f"unknown frame type: {frame_type!r}")
+    assert_wire_required_fields(parsed)
     try:
         frame = _FRAME_ADAPTER.validate_python(parsed)
     except ValidationError as exc:
@@ -421,8 +454,22 @@ def _assert_no_forbidden_secret_fields(value: Any, *, path: str = "$") -> None:
             _assert_no_forbidden_secret_fields(nested, path=f"{path}[{index}]")
 
 
+def assert_wire_required_fields(parsed: dict[str, Any]) -> None:
+    """Reject wire frames that omit fields TS treats as required (no Python defaults)."""
+
+    payload = parsed.get("payload")
+    if not isinstance(payload, dict):
+        raise ProtocolError("payload must be an object")
+    if parsed.get("type") == FrameType.RUNTIME_CLOSE_SESSION.value and "reason" not in payload:
+        raise ProtocolError("payload.reason is required")
+    for key in _WIRE_DTO_KEYS_REQUIRING_CONTRACT_KIND:
+        nested = payload.get(key)
+        if isinstance(nested, dict) and "contract_kind" not in nested:
+            raise ProtocolError(f"payload.{key}.contract_kind is required")
+
+
 def assert_envelope_correlation(frame: RuntimeFrame) -> None:
-    """Ensure nested session/operation IDs match the envelope (fail closed)."""
+    """Ensure protocol-owned session/operation IDs match the envelope (fail closed)."""
 
     payload = frame.payload.model_dump(mode="python")
     _correlate_ids(
@@ -442,6 +489,8 @@ def _correlate_ids(value: Any, *, session_id: str, operation_id: str, path: str)
         if nested_operation is not None and nested_operation != operation_id:
             raise ProtocolError(f"{path}.operation_id does not match envelope.operation_id")
         for key, nested in value.items():
+            if key in OPAQUE_CORRELATION_KEYS:
+                continue
             _correlate_ids(nested, session_id=session_id, operation_id=operation_id, path=f"{path}.{key}")
     elif isinstance(value, list | tuple):
         for index, nested in enumerate(value):

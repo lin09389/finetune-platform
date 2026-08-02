@@ -9,6 +9,17 @@
 export const SCHEMA_VERSION = "agent.pi.runtime.v1" as const;
 export const MAX_CONTROL_FRAME_BYTES = 1_048_576;
 export const MAX_INLINE_TEXT_BYTES = 65_536;
+export const MAX_SAFE_WIRE_INTEGER = Number.MAX_SAFE_INTEGER;
+
+/** Opaque JSON bags — correlation must not recurse into these. */
+export const OPAQUE_CORRELATION_KEYS = new Set([
+  "arguments",
+  "output",
+  "messages",
+  "tools",
+  "usage",
+  "assistant_message",
+]);
 
 export const FRAME_TYPES = [
   "runtime.start_turn",
@@ -149,18 +160,25 @@ function requireOptionalString(value: unknown, path: string, maxChars = 200): st
   return requireString(value, path, maxChars);
 }
 
-function requireSequence(value: unknown, path: string): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || !Number.isFinite(value)) {
-    throw new ProtocolError(`${path} must be a non-negative integer`);
+function requireWireInteger(value: unknown, path: string, min: number): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > MAX_SAFE_WIRE_INTEGER
+  ) {
+    throw new ProtocolError(`${path} must be an integer in ${min}..${MAX_SAFE_WIRE_INTEGER}`);
   }
   return value;
 }
 
+function requireSequence(value: unknown, path: string): number {
+  return requireWireInteger(value, path, 0);
+}
+
 function requireAttempt(value: unknown, path: string): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || !Number.isFinite(value)) {
-    throw new ProtocolError(`${path} must be a positive integer`);
-  }
-  return value;
+  return requireWireInteger(value, path, 1);
 }
 
 function requireBoolean(value: unknown, path: string): boolean {
@@ -286,13 +304,10 @@ function requireResultRef(value: unknown, path: string): JsonObject {
   if (!["tool_output", "model_output", "snapshot"].includes(artifactKind)) {
     throw new ProtocolError(`${path}.artifact_kind is invalid`);
   }
-  if (typeof value.byte_length !== "number" || !Number.isInteger(value.byte_length) || value.byte_length < 0) {
-    throw new ProtocolError(`${path}.byte_length must be a non-negative integer`);
-  }
   return asJsonObject({
     ref_id: requireString(value.ref_id, `${path}.ref_id`),
     artifact_kind: artifactKind,
-    byte_length: value.byte_length,
+    byte_length: requireWireInteger(value.byte_length, `${path}.byte_length`, 0),
     content_type: requireString(value.content_type, `${path}.content_type`),
     digest_sha256: requireHexDigest(value.digest_sha256, `${path}.digest_sha256`),
   });
@@ -962,6 +977,9 @@ function correlateEnvelope(frame: RuntimeFrame): void {
       throw new ProtocolError(`${path}.operation_id does not match envelope.operation_id`);
     }
     for (const [key, nested] of Object.entries(value)) {
+      if (OPAQUE_CORRELATION_KEYS.has(key)) {
+        continue;
+      }
       walk(nested as JsonValue, `${path}.${key}`);
     }
   };
@@ -1021,18 +1039,35 @@ export function decodeFrame(raw: Uint8Array | Buffer | string): RuntimeFrame {
     throw new ProtocolError("control frame is not valid UTF-8");
   }
 
-  if (/\bNaN\b|\bInfinity\b|\b-Infinity\b/.test(text)) {
-    throw new ProtocolError("non-standard JSON constant rejected");
-  }
+  assertSafeIntegerFieldLiterals(text);
 
   let parsed: unknown;
   try {
+    // JSON.parse already rejects bare NaN/Infinity constants. Do not regex-scan
+    // the raw text — legitimate prompts may mention "NaN" or "Infinity".
     parsed = JSON.parse(text);
   } catch {
     throw new ProtocolError("control frame is not valid JSON");
   }
 
   return validateRuntimeFrame(parsed);
+}
+
+/**
+ * Reject oversized integer literals before JSON.parse can silently round them.
+ * Only protocol integer fields are scanned; string content is ignored.
+ */
+function assertSafeIntegerFieldLiterals(text: string): void {
+  const pattern = /"(sequence|attempt|restore_sequence|byte_length)"\s*:\s*(-?\d+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const field = match[1];
+    const literal = match[2];
+    const value = BigInt(literal);
+    if (value < 0n || value > BigInt(MAX_SAFE_WIRE_INTEGER)) {
+      throw new ProtocolError(`${field} must be an integer in 0..${MAX_SAFE_WIRE_INTEGER}`);
+    }
+  }
 }
 
 export function encodeFrame(frame: RuntimeFrame | Record<string, unknown>): Buffer {

@@ -165,7 +165,7 @@ def _all_frames() -> list[object]:
         session_id="sess-1",
         turn_id="turn-1",
         canonical_tool_name="workspace.read_file",
-        arguments=freeze_json_object({"path": "a.py"}),
+        arguments=freeze_json_object({"path": "a.py", "operation_id": "domain-operation"}),
         idempotency_key="idem-7",
         sequence=5,
         requested_at=UTC_NOW,
@@ -611,6 +611,194 @@ def test_golden_fixture_covers_all_frame_types() -> None:
     accepted_types = {frame["type"] for frame in fixture["accepted_frames"]}
     assert accepted_types == FRAME_TYPES
     assert len(fixture["accepted_frames"]) == 26
+
+
+def test_nan_text_in_prompt_is_accepted() -> None:
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    start = next(frame for frame in fixture["accepted_frames"] if frame["type"] == "runtime.start_turn")
+    assert "NaN" in start["payload"]["turn"]["prompt_text"]
+    assert "Infinity" in start["payload"]["turn"]["prompt_text"]
+    decode_frame(json.dumps(start, separators=(",", ":")).encode("utf-8"))
+
+
+def test_missing_contract_kind_and_close_reason_rejected_on_wire() -> None:
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    start = next(frame for frame in fixture["accepted_frames"] if frame["type"] == "runtime.start_turn")
+    close = next(frame for frame in fixture["accepted_frames"] if frame["type"] == "runtime.close_session")
+    missing_kind = json.loads(json.dumps(start))
+    del missing_kind["payload"]["turn"]["contract_kind"]
+    with pytest.raises(ProtocolError, match="contract_kind"):
+        decode_frame(json.dumps(missing_kind, separators=(",", ":")).encode("utf-8"))
+    missing_reason = json.loads(json.dumps(close))
+    del missing_reason["payload"]["reason"]
+    with pytest.raises(ProtocolError, match="reason"):
+        decode_frame(json.dumps(missing_reason, separators=(",", ":")).encode("utf-8"))
+
+
+def test_unsafe_wire_integer_rejected() -> None:
+    from agent_runtime.contracts import MAX_SAFE_WIRE_INTEGER
+
+    payload = _envelope(sequence=MAX_SAFE_WIRE_INTEGER + 2)
+    with pytest.raises(ProtocolError):
+        decode_frame(json.dumps(payload).encode("utf-8"))
+
+
+def test_opaque_tool_arguments_operation_id_is_not_correlated() -> None:
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    invoke = next(frame for frame in fixture["accepted_frames"] if frame["type"] == "tool.invoke")
+    assert invoke["payload"]["invocation"]["arguments"]["operation_id"] == "domain-operation"
+    decode_frame(json.dumps(invoke, separators=(",", ":")).encode("utf-8"))
+
+
+def test_field_deletion_parity_with_typescript() -> None:
+    """Every single-field deletion must accept/reject identically in Python and TS."""
+
+    import os
+    import tempfile
+
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    repo_root = Path(__file__).resolve().parents[2]
+    tsc_js = repo_root / "client" / "node_modules" / "typescript" / "lib" / "tsc.js"
+    protocol_ts = repo_root / "electron" / "pi-runtime" / "protocol.ts"
+
+    opaque = {"arguments", "output", "messages", "tools", "usage", "assistant_message"}
+
+    def walk(value: object, path: str) -> list[str]:
+        paths: list[str] = []
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                child = f"{path}.{key}" if path else key
+                paths.append(child)
+                if key in opaque:
+                    continue
+                paths.extend(walk(nested, child))
+        elif isinstance(value, list):
+            for index, nested in enumerate(value):
+                paths.extend(walk(nested, f"{path}[{index}]"))
+        return paths
+
+    def delete_path(root: dict, dotted: str) -> dict:
+        clone = json.loads(json.dumps(root))
+        parts: list[str | int] = []
+        token = ""
+        i = 0
+        while i < len(dotted):
+            ch = dotted[i]
+            if ch == ".":
+                parts.append(token)
+                token = ""
+            elif ch == "[":
+                if token:
+                    parts.append(token)
+                    token = ""
+                end = dotted.index("]", i)
+                parts.append(int(dotted[i + 1 : end]))
+                i = end
+            else:
+                token += ch
+            i += 1
+        if token:
+            parts.append(token)
+        cursor: object = clone
+        for part in parts[:-1]:
+            cursor = cursor[part]  # type: ignore[index]
+        del cursor[parts[-1]]  # type: ignore[index]
+        return clone
+
+    mutants: list[dict[str, object]] = []
+    for frame_index, frame in enumerate(fixture["accepted_frames"]):
+        for dotted in walk(frame, ""):
+            mutant = delete_path(frame, dotted)
+            try:
+                decode_frame(json.dumps(mutant, separators=(",", ":")).encode("utf-8"))
+                python_accepted = True
+            except ProtocolError:
+                python_accepted = False
+            mutants.append(
+                {
+                    "frame_index": frame_index,
+                    "path": dotted,
+                    "python_accepted": python_accepted,
+                    "frame": mutant,
+                }
+            )
+
+    with tempfile.TemporaryDirectory(prefix="pi-runtime-parity-") as temp:
+        temp_path = Path(temp)
+        src = temp_path / "src"
+        out = temp_path / "out"
+        src.mkdir()
+        out.mkdir()
+        (src / "protocol.ts").write_text(protocol_ts.read_text(encoding="utf-8"), encoding="utf-8")
+        (temp_path / "tsconfig.json").write_text(
+            json.dumps(
+                {
+                    "compilerOptions": {
+                        "target": "ES2020",
+                        "module": "CommonJS",
+                        "moduleResolution": "node",
+                        "strict": True,
+                        "esModuleInterop": True,
+                        "skipLibCheck": True,
+                        "rootDir": "src",
+                        "outDir": "out",
+                        "types": ["node"],
+                        "typeRoots": [str(repo_root / "client" / "node_modules" / "@types")],
+                    },
+                    "include": ["src/protocol.ts"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        compiled = subprocess.run(
+            ["node", str(tsc_js), "-p", str(temp_path / "tsconfig.json")],
+            cwd=temp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+        mutants_path = temp_path / "mutants.json"
+        mutants_path.write_text(json.dumps([{"path": m["path"], "frame": m["frame"]} for m in mutants]), encoding="utf-8")
+        runner = temp_path / "run.js"
+        runner.write_text(
+            "\n".join(
+                [
+                    "const fs = require('fs');",
+                    "const protocol = require('./out/protocol.js');",
+                    "const mutants = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));",
+                    "const results = mutants.map((item) => {",
+                    "  try { protocol.decodeFrame(Buffer.from(JSON.stringify(item.frame), 'utf8')); return { path: item.path, ts_accepted: true }; }",
+                    "  catch (error) { return { path: item.path, ts_accepted: false }; }",
+                    "});",
+                    "process.stdout.write(JSON.stringify(results));",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        node = subprocess.run(
+            ["node", str(runner), str(mutants_path)],
+            cwd=temp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=os.environ.copy(),
+        )
+        assert node.returncode == 0, node.stdout + node.stderr
+        ts_results = json.loads(node.stdout)
+
+    mismatches = []
+    for python_case, ts_case in zip(mutants, ts_results, strict=True):
+        if python_case["python_accepted"] != ts_case["ts_accepted"]:
+            mismatches.append(
+                {
+                    "path": python_case["path"],
+                    "frame_index": python_case["frame_index"],
+                    "python_accepted": python_case["python_accepted"],
+                    "ts_accepted": ts_case["ts_accepted"],
+                }
+            )
+    assert not mismatches, f"Python/TS field-deletion drift: {mismatches[:20]}"
 
 
 def test_protocol_import_guard_subprocess() -> None:

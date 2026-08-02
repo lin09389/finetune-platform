@@ -32,6 +32,8 @@ from pydantic.functional_validators import BeforeValidator
 
 SCHEMA_VERSION: Final[Literal["agent.pi.runtime.v1"]] = "agent.pi.runtime.v1"
 MAX_INLINE_TEXT_BYTES: Final[int] = 65_536
+# Match ECMAScript Number.MAX_SAFE_INTEGER so Python/TS wire integers cannot drift.
+MAX_SAFE_WIRE_INTEGER: Final[int] = 9_007_199_254_740_991
 TOOL_EXECUTION_MODE: Final[Literal["sequential"]] = "sequential"
 
 # Exact credential field names only. Do not substring-match "token"/"secret".
@@ -201,8 +203,9 @@ class RuntimeDomainModel(BaseModel):
 
 UtcDateTime = Annotated[datetime, BeforeValidator(_parse_utc_timestamp)]
 NonEmptyId = Annotated[str, Field(min_length=1, max_length=200)]
-NonNegativeSequence = Annotated[int, Field(ge=0)]
-PositiveAttempt = Annotated[int, Field(ge=1)]
+NonNegativeSequence = Annotated[int, Field(ge=0, le=MAX_SAFE_WIRE_INTEGER)]
+PositiveAttempt = Annotated[int, Field(ge=1, le=MAX_SAFE_WIRE_INTEGER)]
+NonNegativeWireInt = Annotated[int, Field(ge=0, le=MAX_SAFE_WIRE_INTEGER)]
 JsonObjectTuple = Annotated[tuple[FrozenJsonObject, ...], BeforeValidator(_coerce_tuple)]
 InlineText = Annotated[str, AfterValidator(_limit_utf8_bytes(MAX_INLINE_TEXT_BYTES, field_name="inline text"))]
 BoundedPromptText = Annotated[
@@ -215,6 +218,8 @@ BoundedCommandText = Annotated[
     Field(min_length=1),
     AfterValidator(_limit_utf8_bytes(MAX_INLINE_TEXT_BYTES, field_name="text")),
 ]
+
+
 def _optional_inline_text(value: str | None) -> str | None:
     if value is None:
         return None
@@ -284,7 +289,7 @@ class ResultRef(RuntimeDomainModel):
 
     ref_id: NonEmptyId
     artifact_kind: ResultArtifactKindValue
-    byte_length: int = Field(ge=0)
+    byte_length: NonNegativeWireInt
     content_type: Annotated[str, Field(min_length=1, max_length=200)]
     digest_sha256: Annotated[str, Field(min_length=64, max_length=64)] | None = None
 

@@ -115,9 +115,17 @@ test('TypeScript agent.pi.runtime.v1 decoder executes with Python golden parity'
 
     const startTurn = golden.accepted_frames.find((frame) => frame.type === 'runtime.start_turn');
     assert.ok(startTurn);
+    assert.match(startTurn.payload.turn.prompt_text, /NaN/);
+    assert.match(startTurn.payload.turn.prompt_text, /Infinity/);
     assert.match(startTurn.payload.turn.prompt_text, /Authorization: Bearer/);
+    protocol.decodeFrame(Buffer.from(JSON.stringify(startTurn), 'utf8'));
+
     const usageFrame = golden.accepted_frames.find((frame) => frame.type === 'model.delta');
     assert.equal(usageFrame.payload.delta.usage.completion_tokens, 2);
+
+    const invoke = golden.accepted_frames.find((frame) => frame.type === 'tool.invoke');
+    assert.equal(invoke.payload.invocation.arguments.operation_id, 'domain-operation');
+    protocol.decodeFrame(Buffer.from(JSON.stringify(invoke), 'utf8'));
 
     // Incomplete nested payloads rejected by both decode and encode.
     assert.throws(
@@ -128,6 +136,19 @@ test('TypeScript agent.pi.runtime.v1 decoder executes with Python golden parity'
       () => protocol.decodeFrame(Buffer.from(JSON.stringify({ ...startTurn, payload: { turn: {} } }), 'utf8')),
       /missing required field|payload\.turn/i,
     );
+
+    const missingKind = JSON.parse(JSON.stringify(startTurn));
+    delete missingKind.payload.turn.contract_kind;
+    assert.throws(() => protocol.decodeFrame(Buffer.from(JSON.stringify(missingKind), 'utf8')), /contract_kind/i);
+
+    const close = golden.accepted_frames.find((frame) => frame.type === 'runtime.close_session');
+    const missingReason = JSON.parse(JSON.stringify(close));
+    delete missingReason.payload.reason;
+    assert.throws(() => protocol.decodeFrame(Buffer.from(JSON.stringify(missingReason), 'utf8')), /reason/i);
+
+    const unsafe = JSON.parse(JSON.stringify(close));
+    unsafe.sequence = Number.MAX_SAFE_INTEGER + 2;
+    assert.throws(() => protocol.decodeFrame(Buffer.from(JSON.stringify(unsafe), 'utf8')), /MAX_SAFE_INTEGER|integer/i);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

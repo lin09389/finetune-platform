@@ -28,6 +28,7 @@
     "turn.failed",
     "turn.started"
   ],
+  "max_safe_wire_integer": 9007199254740991,
   "accepted_frames": [
     {
       "correlation_id": "corr-1",
@@ -39,7 +40,7 @@
           "contract_kind": "command",
           "idempotency_key": "idem-1",
           "operation_id": "op-1",
-          "prompt_text": "Authorization: Bearer example is documentation text",
+          "prompt_text": "Explain NaN and Infinity in numeric code; Authorization: Bearer is only documentation.",
           "requested_at": "2026-08-02T04:00:00Z",
           "sequence": 0,
           "session_id": "sess-1",
@@ -371,6 +372,7 @@
       "payload": {
         "invocation": {
           "arguments": {
+            "operation_id": "domain-operation",
             "path": "a.py"
           },
           "attempt": 1,
@@ -601,7 +603,7 @@
             "contract_kind": "command",
             "idempotency_key": "idem-1",
             "operation_id": "op-1",
-            "prompt_text": "Authorization: Bearer example is documentation text",
+            "prompt_text": "Explain NaN and Infinity in numeric code; Authorization: Bearer is only documentation.",
             "requested_at": "2026-08-02T04:00:00Z",
             "sequence": 0,
             "session_id": "sess-1",
@@ -712,7 +714,7 @@
             "contract_kind": "command",
             "idempotency_key": "idem-1",
             "operation_id": "op-1",
-            "prompt_text": "Authorization: Bearer example is documentation text",
+            "prompt_text": "Explain NaN and Infinity in numeric code; Authorization: Bearer is only documentation.",
             "requested_at": "2026-08-02T04:00:00Z",
             "sequence": 0,
             "session_id": "other-sess",
@@ -736,6 +738,7 @@
         "payload": {
           "invocation": {
             "arguments": {
+              "operation_id": "domain-operation",
               "path": "a.py"
             },
             "attempt": 1,
@@ -803,6 +806,64 @@
         "sequence": 0,
         "session_id": "sess-1",
         "type": "turn.started"
+      }
+    },
+    {
+      "name": "missing_contract_kind",
+      "reason_contains": "contract_kind",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "turn": {
+            "attempt": 1,
+            "idempotency_key": "idem-1",
+            "operation_id": "op-1",
+            "prompt_text": "Explain NaN and Infinity in numeric code; Authorization: Bearer is only documentation.",
+            "requested_at": "2026-08-02T04:00:00Z",
+            "sequence": 0,
+            "session_id": "sess-1",
+            "turn_id": "turn-1"
+          }
+        },
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.start_turn"
+      }
+    },
+    {
+      "name": "missing_close_reason",
+      "reason_contains": "reason",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {},
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 0,
+        "session_id": "sess-1",
+        "type": "runtime.close_session"
+      }
+    },
+    {
+      "name": "unsafe_sequence_integer",
+      "reason_contains": "",
+      "frame": {
+        "correlation_id": "corr-1",
+        "frame_id": "frm-1",
+        "operation_id": "op-1",
+        "payload": {
+          "reason": "closed"
+        },
+        "schema_version": "agent.pi.runtime.v1",
+        "sent_at": "2026-08-02T04:00:00Z",
+        "sequence": 9007199254740993,
+        "session_id": "sess-1",
+        "type": "runtime.close_session"
       }
     }
   ]
