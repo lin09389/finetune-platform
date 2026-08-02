@@ -25,6 +25,9 @@ const DEVELOPER_SEGMENTS = new Set([
   '.git', '.venv', 'venv', 'env', '.vscode', '.idea', '.pytest_cache', 'test', 'tests', '__pycache__',
   'experiments', 'pi',
 ]);
+const SENSITIVE_VALUE_EXTENSION = /\.(db|db-shm|db-wal|sqlite|sqlite3|safetensors|ckpt|h5|bin|pt|pth|gguf|onnx|pem|key|p12|pfx)$/i;
+const SENSITIVE_NAME = /(^|[-_.])(secret|credential|private|api[-_.]?key)([-_.]|$)/i;
+const DEPENDENCY_SOURCE_EXTENSION = /\.(?:[cm]?js|[cm]?ts|tsx|map)$/i;
 
 function policyError(code, message) {
   return Object.assign(new Error(message), { code });
@@ -50,14 +53,15 @@ function isForbidden(filePath) {
   const parts = lower.split('/');
   const filename = parts.at(-1);
   const isProductionDependency = parts[0] === 'node_modules';
+  const isSensitiveValue = filename === '.env'
+    || filename.startsWith('.env.')
+    || SENSITIVE_VALUE_EXTENSION.test(filename)
+    || (SENSITIVE_NAME.test(filename)
+      && !(isProductionDependency && DEPENDENCY_SOURCE_EXTENSION.test(filename))
+      && !(isProductionDependency && !filename.includes('.')));
   return (!isDatasetPackageMarker(filePath) && !isProductionDependency && parts.some((part) => MUTABLE_SEGMENTS.has(part)))
     || (!isProductionDependency && parts.some((part) => DEVELOPER_SEGMENTS.has(part)))
-    || (!isProductionDependency && (
-      filename === '.env'
-      || filename.startsWith('.env.')
-      || /\.(db|db-shm|db-wal|sqlite|sqlite3|safetensors|ckpt|h5|bin|pt|pth|gguf|onnx)$/i.test(filename)
-      || /(^|[-_.])(secret|credential|private|api[-_.]?key)([-_.]|$)/i.test(filename)
-    ));
+    || isSensitiveValue;
 }
 
 function sortPaths(left, right) {

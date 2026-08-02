@@ -87,6 +87,23 @@ test('package policy treats production dependency source directories as code', a
   assert.ok(result.files.includes('node_modules/@earendil-works/pi-ai/dist/auth/credential-store.d.ts.map'));
 });
 
+test('package policy still rejects secret and mutable value files inside production dependencies', async () => {
+  const { inspectPackageFiles } = await inspectorPromise;
+  for (const filePath of [
+    'node_modules/vendor/.env',
+    'node_modules/vendor/private.key',
+    'node_modules/vendor/cache.sqlite',
+    'node_modules/vendor/model.safetensors',
+    'node_modules/vendor/client-secret.json',
+  ]) {
+    assert.throws(
+      () => inspectPackageFiles([...PRODUCT_FILES, filePath]),
+      (error) => error.code === 'PACKAGE_POLICY_FORBIDDEN_FILE',
+      filePath,
+    );
+  }
+});
+
 test('package policy reports missing application components', async () => {
   const { inspectPackageFiles } = await inspectorPromise;
   assert.throws(
