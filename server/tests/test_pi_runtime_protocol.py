@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from agent_runtime.contracts import (
@@ -47,6 +50,57 @@ from pydantic import ValidationError
 UTC_NOW = datetime(2026, 8, 2, 4, 0, 0, tzinfo=UTC)
 DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 FIXTURE_PATH = Path(__file__).resolve().parents[1] / "agent_runtime" / "fixtures" / "agent.pi.runtime.v1.golden.json"
+
+
+def _json_path_parts(path: str) -> list[str | int]:
+    parts: list[str | int] = []
+    token = ""
+    index = 0
+    while index < len(path):
+        char = path[index]
+        if char == ".":
+            if token:
+                parts.append(token)
+                token = ""
+        elif char == "[":
+            if token:
+                parts.append(token)
+                token = ""
+            end = path.index("]", index)
+            parts.append(int(path[index + 1 : end]))
+            index = end
+        else:
+            token += char
+        index += 1
+    if token:
+        parts.append(token)
+    return parts
+
+
+def _set_json_path(root: dict[str, Any], path: str, value: Any) -> None:
+    parts = _json_path_parts(path)
+    cursor: Any = root
+    for part in parts[:-1]:
+        cursor = cursor[part]
+    cursor[parts[-1]] = deepcopy(value)
+
+
+def _get_json_path(root: dict[str, Any], path: str) -> Any:
+    cursor: Any = root
+    for part in _json_path_parts(path):
+        cursor = cursor[part]
+    return cursor
+
+
+def _value_parity_frames() -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    by_type = {frame["type"]: frame for frame in fixture["accepted_frames"]}
+    cases: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for case in fixture["value_parity_cases"]:
+        frame = deepcopy(by_type[case["base_type"]])
+        _set_json_path(frame, case["path"], case["value"])
+        cases.append((case, frame))
+    return cases
 
 
 def _envelope(**overrides: object) -> dict[str, object]:
@@ -386,6 +440,41 @@ def test_non_utc_and_naive_timestamps_rejected() -> None:
         )
 
 
+def test_value_domain_parity_cases_match_python_contract() -> None:
+    for case, frame in _value_parity_frames():
+        try:
+            decoded = decode_frame(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            accepted = True
+        except ProtocolError:
+            decoded = None
+            accepted = False
+        assert accepted is case["accepted"], case["name"]
+        if accepted:
+            normalized = json.loads(encode_frame(decoded).decode("utf-8"))
+            if "expected_value" in case:
+                assert _get_json_path(normalized, case["path"]) == case["expected_value"], case["name"]
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    [
+        ("a" * 200, True),
+        ("你" * 200, True),
+        ("😀" * 101, True),
+        ("a" * 201, False),
+        ("你" * 201, False),
+        ("😀" * 201, False),
+    ],
+)
+def test_wire_id_limits_use_unicode_code_points(value: str, accepted: bool) -> None:
+    raw = json.dumps(_envelope(frame_id=value), ensure_ascii=False).encode("utf-8")
+    if accepted:
+        assert decode_frame(raw).frame_id == value
+    else:
+        with pytest.raises(ProtocolError):
+            decode_frame(raw)
+
+
 def test_inline_large_result_rejected_result_ref_ok() -> None:
     huge = "x" * 70_000
     bad = {
@@ -650,16 +739,24 @@ def test_opaque_tool_arguments_operation_id_is_not_correlated() -> None:
     decode_frame(json.dumps(invoke, separators=(",", ":")).encode("utf-8"))
 
 
+@pytest.mark.cross_language
 def test_field_deletion_parity_with_typescript() -> None:
-    """Every single-field deletion must accept/reject identically in Python and TS."""
+    """Field deletion and value-domain cases must match Python and TypeScript."""
 
-    import os
     import tempfile
 
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     repo_root = Path(__file__).resolve().parents[2]
-    tsc_js = repo_root / "client" / "node_modules" / "typescript" / "lib" / "tsc.js"
+    node_modules_root = Path(
+        os.environ.get("PI_RUNTIME_NODE_MODULES", str(repo_root / "client" / "node_modules"))
+    )
+    tsc_js = node_modules_root / "typescript" / "lib" / "tsc.js"
     protocol_ts = repo_root / "electron" / "pi-runtime" / "protocol.ts"
+    if not tsc_js.is_file():
+        message = f"TypeScript compiler missing at {tsc_js}; run the dedicated Pi parity job"
+        if os.environ.get("PI_RUNTIME_REQUIRE_TYPESCRIPT") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
 
     opaque = {"arguments", "output", "messages", "tools", "usage", "assistant_message"}
 
@@ -723,6 +820,26 @@ def test_field_deletion_parity_with_typescript() -> None:
                 }
             )
 
+    value_cases: list[dict[str, Any]] = []
+    for case, frame in _value_parity_frames():
+        try:
+            decoded = decode_frame(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            python_accepted = True
+            python_normalized = json.loads(encode_frame(decoded).decode("utf-8"))
+        except ProtocolError:
+            python_accepted = False
+            python_normalized = None
+        value_cases.append(
+            {
+                "name": case["name"],
+                "path": case["path"],
+                "expected_value": case.get("expected_value"),
+                "python_accepted": python_accepted,
+                "python_normalized": python_normalized,
+                "frame": frame,
+            }
+        )
+
     with tempfile.TemporaryDirectory(prefix="pi-runtime-parity-") as temp:
         temp_path = Path(temp)
         src = temp_path / "src"
@@ -743,7 +860,7 @@ def test_field_deletion_parity_with_typescript() -> None:
                         "rootDir": "src",
                         "outDir": "out",
                         "types": ["node"],
-                        "typeRoots": [str(repo_root / "client" / "node_modules" / "@types")],
+                        "typeRoots": [str(node_modules_root / "@types")],
                     },
                     "include": ["src/protocol.ts"],
                 }
@@ -759,19 +876,44 @@ def test_field_deletion_parity_with_typescript() -> None:
         )
         assert compiled.returncode == 0, compiled.stdout + compiled.stderr
         mutants_path = temp_path / "mutants.json"
-        mutants_path.write_text(json.dumps([{"path": m["path"], "frame": m["frame"]} for m in mutants]), encoding="utf-8")
+        mutants_path.write_text(
+            json.dumps(
+                {
+                    "deletions": [{"path": m["path"], "frame": m["frame"]} for m in mutants],
+                    "values": [
+                        {
+                            "name": item["name"],
+                            "path": item["path"],
+                            "expected_value": item["expected_value"],
+                            "frame": item["frame"],
+                        }
+                        for item in value_cases
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
         runner = temp_path / "run.js"
         runner.write_text(
             "\n".join(
                 [
                     "const fs = require('fs');",
                     "const protocol = require('./out/protocol.js');",
-                    "const mutants = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));",
-                    "const results = mutants.map((item) => {",
+                    "const cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));",
+                    "const deletionResults = cases.deletions.map((item) => {",
                     "  try { protocol.decodeFrame(Buffer.from(JSON.stringify(item.frame), 'utf8')); return { path: item.path, ts_accepted: true }; }",
                     "  catch (error) { return { path: item.path, ts_accepted: false }; }",
                     "});",
-                    "process.stdout.write(JSON.stringify(results));",
+                    "const valueResults = cases.values.map((item) => {",
+                    "  try {",
+                    "    const decoded = protocol.decodeFrame(Buffer.from(JSON.stringify(item.frame), 'utf8'));",
+                    "    return { name: item.name, ts_accepted: true, ts_normalized: JSON.parse(protocol.encodeFrame(decoded).toString('utf8')) };",
+                    "  } catch (error) {",
+                    "    return { name: item.name, ts_accepted: false, ts_normalized: null };",
+                    "  }",
+                    "});",
+                    "process.stdout.write(JSON.stringify({ deletions: deletionResults, values: valueResults }));",
                 ]
             ),
             encoding="utf-8",
@@ -788,7 +930,8 @@ def test_field_deletion_parity_with_typescript() -> None:
         ts_results = json.loads(node.stdout)
 
     mismatches = []
-    for python_case, ts_case in zip(mutants, ts_results, strict=True):
+    deletion_results = ts_results["deletions"]
+    for python_case, ts_case in zip(mutants, deletion_results, strict=True):
         if python_case["python_accepted"] != ts_case["ts_accepted"]:
             mismatches.append(
                 {
@@ -799,6 +942,28 @@ def test_field_deletion_parity_with_typescript() -> None:
                 }
             )
     assert not mismatches, f"Python/TS field-deletion drift: {mismatches[:20]}"
+
+    value_mismatches = []
+    for python_case, ts_case in zip(value_cases, ts_results["values"], strict=True):
+        if python_case["python_accepted"] != ts_case["ts_accepted"]:
+            value_mismatches.append(
+                {
+                    "name": python_case["name"],
+                    "python_accepted": python_case["python_accepted"],
+                    "ts_accepted": ts_case["ts_accepted"],
+                }
+            )
+            continue
+        if python_case["python_accepted"] and python_case["python_normalized"] != ts_case["ts_normalized"]:
+            value_mismatches.append(
+                {
+                    "name": python_case["name"],
+                    "reason": "normalized frame differs",
+                    "python_normalized": python_case["python_normalized"],
+                    "ts_normalized": ts_case["ts_normalized"],
+                }
+            )
+    assert not value_mismatches, f"Python/TS value-domain drift: {value_mismatches[:20]}"
 
 
 def test_protocol_import_guard_subprocess() -> None:

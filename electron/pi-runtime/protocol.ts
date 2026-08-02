@@ -146,8 +146,12 @@ function assertExactKeys(
   }
 }
 
+function codePointLength(value: string): number {
+  return Array.from(value).length;
+}
+
 function requireString(value: unknown, path: string, maxChars = 200): string {
-  if (typeof value !== "string" || value.length < 1 || value.length > maxChars) {
+  if (typeof value !== "string" || codePointLength(value) < 1 || codePointLength(value) > maxChars) {
     throw new ProtocolError(`${path} must be a non-empty string <= ${maxChars} chars`);
   }
   return value;
@@ -192,14 +196,42 @@ function requireUtcTimestamp(value: unknown, path: string): string {
   if (typeof value !== "string") {
     throw new ProtocolError(`${path} must be a UTC timestamp string`);
   }
-  if (!/(Z|[+]00:00)$/.test(value)) {
-    throw new ProtocolError(`${path} must be UTC`);
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+]00:00)$/.exec(
+    value,
+  );
+  if (!match) {
+    throw new ProtocolError(`${path} must be RFC3339 UTC with Z or +00:00`);
   }
-  const parsed = Date.parse(value);
-  if (Number.isNaN(parsed)) {
-    throw new ProtocolError(`${path} is not a valid timestamp`);
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    year < 1 ||
+    year > 9999 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInMonth(year, month) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    throw new ProtocolError(`${path} is not a valid RFC3339 calendar timestamp`);
   }
-  return value.endsWith("+00:00") ? `${value.slice(0, -6)}Z` : value;
+  const paddedFraction = match[7]?.padEnd(6, "0");
+  const fraction = paddedFraction && !/^0+$/.test(paddedFraction) ? paddedFraction : "";
+  return `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${fraction ? `.${fraction}` : ""}Z`;
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    return leap ? 29 : 28;
+  }
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
 }
 
 function utf8ByteLength(value: string): number {
@@ -230,12 +262,34 @@ function requireJsonObject(value: unknown, path: string): JsonObject {
   if (!isObject(value)) {
     throw new ProtocolError(`${path} must be an object`);
   }
+  assertSafeJsonNumbers(value, path);
   assertNoForbiddenSecretFields(value, path);
   const size = jsonUtf8ByteLength(value as JsonObject);
   if (size > MAX_INLINE_TEXT_BYTES) {
     throw new ProtocolError(`${path} exceeds inline bound; use result_ref`);
   }
   return freezeJson(value as JsonObject) as JsonObject;
+}
+
+function assertSafeJsonNumbers(value: unknown, path: string): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => assertSafeJsonNumbers(item, `${path}[${index}]`));
+    return;
+  }
+  if (isObject(value)) {
+    for (const [key, nested] of Object.entries(value)) {
+      assertSafeJsonNumbers(nested, `${path}.${key}`);
+    }
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new ProtocolError(`${path} contains a non-standard JSON number`);
+    }
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new ProtocolError(`${path} integer exceeds Number.MAX_SAFE_INTEGER`);
+    }
+  }
 }
 
 function requireOptionalJsonObject(value: unknown, path: string): JsonObject | null {
@@ -995,6 +1049,7 @@ export function validateRuntimeFrame(value: unknown): RuntimeFrame {
   if (!isObject(value)) {
     throw new ProtocolError("control frame must be a JSON object");
   }
+  assertSafeJsonNumbers(value, "envelope");
   assertExactKeys(value, ENVELOPE_KEYS, "envelope");
   assertNoForbiddenSecretFields(value, "envelope");
   if (value.schema_version !== SCHEMA_VERSION) {
@@ -1039,8 +1094,6 @@ export function decodeFrame(raw: Uint8Array | Buffer | string): RuntimeFrame {
     throw new ProtocolError("control frame is not valid UTF-8");
   }
 
-  assertSafeIntegerFieldLiterals(text);
-
   let parsed: unknown;
   try {
     // JSON.parse already rejects bare NaN/Infinity constants. Do not regex-scan
@@ -1051,23 +1104,6 @@ export function decodeFrame(raw: Uint8Array | Buffer | string): RuntimeFrame {
   }
 
   return validateRuntimeFrame(parsed);
-}
-
-/**
- * Reject oversized integer literals before JSON.parse can silently round them.
- * Only protocol integer fields are scanned; string content is ignored.
- */
-function assertSafeIntegerFieldLiterals(text: string): void {
-  const pattern = /"(sequence|attempt|restore_sequence|byte_length)"\s*:\s*(-?\d+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
-    const field = match[1];
-    const literal = match[2];
-    const value = BigInt(literal);
-    if (value < 0n || value > BigInt(MAX_SAFE_WIRE_INTEGER)) {
-      throw new ProtocolError(`${field} must be an integer in 0..${MAX_SAFE_WIRE_INTEGER}`);
-    }
-  }
 }
 
 export function encodeFrame(frame: RuntimeFrame | Record<string, unknown>): Buffer {

@@ -13,6 +13,7 @@ from types import MappingProxyType
 import pytest
 from agent_runtime.contracts import (
     DOMAIN_MODEL_TYPES,
+    MAX_SAFE_WIRE_INTEGER,
     SCHEMA_VERSION,
     ApprovalDecision,
     ApprovalResolutionRef,
@@ -295,6 +296,95 @@ def test_stable_ids_sequence_attempt_idempotency_and_utc() -> None:
                 "requested_at": datetime(2026, 8, 2, 12, 0, 0, tzinfo=timezone(timedelta(hours=8))).isoformat(),
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "normalized"),
+    [
+        ("2026-08-02T04:00:00Z", "2026-08-02T04:00:00Z"),
+        ("2026-08-02T04:00:00+00:00", "2026-08-02T04:00:00Z"),
+        ("2024-02-29T04:00:00.123Z", "2024-02-29T04:00:00.123000Z"),
+        ("2024-02-29T04:00:00.123456+00:00", "2024-02-29T04:00:00.123456Z"),
+    ],
+)
+def test_rfc3339_utc_subset_accepts_valid_calendar_values(timestamp: str, normalized: str) -> None:
+    turn = TurnRequest(
+        operation_id="op-1",
+        turn_id="turn-1",
+        session_id="sess-1",
+        prompt_text="go",
+        idempotency_key="idem-1",
+        sequence=0,
+        requested_at=timestamp,
+    )
+    assert json.loads(turn.model_dump_json())["requested_at"] == normalized
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        "2026-02-30T04:00:00Z",
+        "2026-08-02T04:00:00+08:00",
+        "2026-08-02T04:00:00",
+        "2026-08-02T04:00:00.1234567Z",
+    ],
+)
+def test_rfc3339_utc_subset_rejects_invalid_calendar_or_timezone_values(timestamp: str) -> None:
+    with pytest.raises(ValidationError):
+        TurnRequest(
+            operation_id="op-1",
+            turn_id="turn-1",
+            session_id="sess-1",
+            prompt_text="go",
+            idempotency_key="idem-1",
+            sequence=0,
+            requested_at=timestamp,
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"sequence": MAX_SAFE_WIRE_INTEGER, "count": -MAX_SAFE_WIRE_INTEGER, "custom": "9007199254740993"},
+        {"nested": [{"custom": MAX_SAFE_WIRE_INTEGER}]},
+    ],
+)
+def test_opaque_json_integer_boundaries_are_recursive(value: dict[str, object]) -> None:
+    frozen = freeze_json_object(value)
+    assert "custom" in frozen or "nested" in frozen
+
+    with pytest.raises(ValueError, match="MAX_SAFE_INTEGER"):
+        freeze_json_object({"nested": [{"custom": MAX_SAFE_WIRE_INTEGER + 1}]})
+    with pytest.raises(ValueError, match="MAX_SAFE_INTEGER"):
+        freeze_json_object({"count": -MAX_SAFE_WIRE_INTEGER - 1})
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    [
+        ("a" * 200, True),
+        ("你" * 200, True),
+        ("😀" * 101, True),
+        ("a" * 201, False),
+        ("你" * 201, False),
+        ("😀" * 201, False),
+    ],
+)
+def test_id_limits_use_unicode_code_points(value: str, accepted: bool) -> None:
+    data = {
+        "operation_id": value,
+        "turn_id": "turn-1",
+        "session_id": "sess-1",
+        "prompt_text": "go",
+        "idempotency_key": "idem-1",
+        "sequence": 0,
+        "requested_at": UTC_NOW,
+    }
+    if accepted:
+        assert TurnRequest(**data).operation_id == value
+    else:
+        with pytest.raises(ValidationError):
+            TurnRequest(**data)
 
 
 def test_result_ref_and_nested_immutability() -> None:

@@ -376,8 +376,6 @@ def _normalize_json(value: Any) -> Any:
         return {str(key): _normalize_json(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_normalize_json(item) for item in value]
-    if isinstance(value, str) and value.endswith("+00:00"):
-        return value[:-6] + "Z"
     return value
 
 

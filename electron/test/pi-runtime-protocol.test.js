@@ -8,7 +8,53 @@ const { spawnSync } = require('node:child_process');
 const repoRoot = path.resolve(__dirname, '..', '..');
 const protocolTs = path.join(repoRoot, 'electron', 'pi-runtime', 'protocol.ts');
 const goldenPath = path.join(repoRoot, 'server', 'agent_runtime', 'fixtures', 'agent.pi.runtime.v1.golden.json');
-const tscJs = path.join(repoRoot, 'client', 'node_modules', 'typescript', 'lib', 'tsc.js');
+const nodeModulesRoot = process.env.PI_RUNTIME_NODE_MODULES || path.join(repoRoot, 'client', 'node_modules');
+const tscJs = path.join(nodeModulesRoot, 'typescript', 'lib', 'tsc.js');
+
+function jsonPathParts(pathText) {
+  const parts = [];
+  let token = '';
+  for (let index = 0; index < pathText.length; index += 1) {
+    const char = pathText[index];
+    if (char === '.') {
+      if (token) {
+        parts.push(token);
+        token = '';
+      }
+    } else if (char === '[') {
+      if (token) {
+        parts.push(token);
+        token = '';
+      }
+      const end = pathText.indexOf(']', index);
+      parts.push(Number(pathText.slice(index + 1, end)));
+      index = end;
+    } else {
+      token += char;
+    }
+  }
+  if (token) {
+    parts.push(token);
+  }
+  return parts;
+}
+
+function setJsonPath(root, pathText, value) {
+  const parts = jsonPathParts(pathText);
+  let cursor = root;
+  for (const part of parts.slice(0, -1)) {
+    cursor = cursor[part];
+  }
+  cursor[parts.at(-1)] = value;
+}
+
+function getJsonPath(root, pathText) {
+  let cursor = root;
+  for (const part of jsonPathParts(pathText)) {
+    cursor = cursor[part];
+  }
+  return cursor;
+}
 
 function compileProtocolModule() {
   assert.ok(fs.existsSync(tscJs), `TypeScript compiler missing at ${tscJs}`);
@@ -19,7 +65,7 @@ function compileProtocolModule() {
   fs.mkdirSync(srcDir, { recursive: true });
   fs.copyFileSync(protocolTs, path.join(srcDir, 'protocol.ts'));
   const tsconfigPath = path.join(tempRoot, 'tsconfig.json');
-  const typeRoots = path.join(repoRoot, 'client', 'node_modules', '@types');
+  const typeRoots = path.join(nodeModulesRoot, '@types');
   fs.writeFileSync(
     tsconfigPath,
     JSON.stringify(
@@ -149,6 +195,42 @@ test('TypeScript agent.pi.runtime.v1 decoder executes with Python golden parity'
     const unsafe = JSON.parse(JSON.stringify(close));
     unsafe.sequence = Number.MAX_SAFE_INTEGER + 2;
     assert.throws(() => protocol.decodeFrame(Buffer.from(JSON.stringify(unsafe), 'utf8')), /MAX_SAFE_INTEGER|integer/i);
+
+    const acceptedByType = new Map(golden.accepted_frames.map((frame) => [frame.type, frame]));
+    for (const caseItem of golden.value_parity_cases) {
+      const frame = JSON.parse(JSON.stringify(acceptedByType.get(caseItem.base_type)));
+      setJsonPath(frame, caseItem.path, caseItem.value);
+      let decoded;
+      let accepted = true;
+      try {
+        decoded = protocol.decodeFrame(Buffer.from(JSON.stringify(frame), 'utf8'));
+      } catch {
+        accepted = false;
+      }
+      assert.equal(accepted, caseItem.accepted, caseItem.name);
+      if (accepted) {
+        const normalized = JSON.parse(protocol.encodeFrame(decoded).toString('utf8'));
+        if (Object.hasOwn(caseItem, 'expected_value')) {
+          assert.deepEqual(getJsonPath(normalized, caseItem.path), caseItem.expected_value, caseItem.name);
+        }
+      }
+    }
+
+    for (const [value, accepted] of [
+      ['a'.repeat(200), true],
+      ['你'.repeat(200), true],
+      ['😀'.repeat(101), true],
+      ['a'.repeat(201), false],
+      ['你'.repeat(201), false],
+      ['😀'.repeat(201), false],
+    ]) {
+      const frame = { ...close, frame_id: value };
+      if (accepted) {
+        assert.equal(protocol.decodeFrame(Buffer.from(JSON.stringify(frame), 'utf8')).frame_id, value);
+      } else {
+        assert.throws(() => protocol.decodeFrame(Buffer.from(JSON.stringify(frame), 'utf8')), /chars|string/i);
+      }
+    }
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

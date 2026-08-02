@@ -589,6 +589,200 @@
       "type": "queue.consumed"
     }
   ],
+  "value_parity_cases": [
+    {
+      "name": "utc_offset_normalizes",
+      "base_type": "runtime.close_session",
+      "path": "sent_at",
+      "value": "2026-08-02T04:00:00+00:00",
+      "accepted": true,
+      "expected_value": "2026-08-02T04:00:00Z"
+    },
+    {
+      "name": "valid_leap_day_fractional_seconds",
+      "base_type": "runtime.close_session",
+      "path": "sent_at",
+      "value": "2024-02-29T04:00:00.123Z",
+      "accepted": true,
+      "expected_value": "2024-02-29T04:00:00.123000Z"
+    },
+    {
+      "name": "valid_fractional_seconds_with_utc_offset",
+      "base_type": "runtime.close_session",
+      "path": "sent_at",
+      "value": "2024-02-29T04:00:00.123456+00:00",
+      "accepted": true,
+      "expected_value": "2024-02-29T04:00:00.123456Z"
+    },
+    {
+      "name": "safe_integer_boundaries_and_strings_in_arguments",
+      "base_type": "tool.invoke",
+      "path": "payload.invocation.arguments",
+      "value": {
+        "sequence": 9007199254740991,
+        "count": -9007199254740991,
+        "custom": 0,
+        "numeric_text": "9007199254740993",
+        "timestamp_text": "2026-08-02T04:00:00+00:00",
+        "nested": [
+          {
+            "custom": 9007199254740991
+          }
+        ]
+      },
+      "accepted": true
+    },
+    {
+      "name": "safe_integer_in_messages",
+      "base_type": "model.sample",
+      "path": "payload.request.messages",
+      "value": [
+        {
+          "sequence": 9007199254740991,
+          "count": -9007199254740991,
+          "numeric_text": "9007199254740993"
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "safe_integer_in_tools",
+      "base_type": "model.sample",
+      "path": "payload.request.tools",
+      "value": [
+        {
+          "custom": -9007199254740991
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "safe_integer_in_usage",
+      "base_type": "model.delta",
+      "path": "payload.delta.usage",
+      "value": {
+        "sequence": 9007199254740991,
+        "count": -9007199254740991,
+        "custom": "9007199254740993"
+      },
+      "accepted": true
+    },
+    {
+      "name": "safe_integer_in_assistant_message",
+      "base_type": "model.completion",
+      "path": "payload.completion.assistant_message",
+      "value": {
+        "sequence": 9007199254740991,
+        "count": -9007199254740991,
+        "custom": 0
+      },
+      "accepted": true
+    },
+    {
+      "name": "safe_integer_in_output",
+      "base_type": "tool.result",
+      "path": "payload.result.output",
+      "value": {
+        "sequence": 9007199254740991,
+        "count": -9007199254740991,
+        "custom": 0
+      },
+      "accepted": true
+    },
+    {
+      "name": "safe_envelope_sequence_boundary",
+      "base_type": "runtime.close_session",
+      "path": "sequence",
+      "value": 9007199254740991,
+      "accepted": true
+    },
+    {
+      "name": "invalid_calendar_date_rejected",
+      "base_type": "runtime.close_session",
+      "path": "sent_at",
+      "value": "2026-02-30T04:00:00Z",
+      "accepted": false
+    },
+    {
+      "name": "non_utc_timestamp_rejected",
+      "base_type": "runtime.close_session",
+      "path": "sent_at",
+      "value": "2026-08-02T04:00:00+08:00",
+      "accepted": false
+    },
+    {
+      "name": "unsafe_positive_integer_in_arguments_rejected",
+      "base_type": "tool.invoke",
+      "path": "payload.invocation.arguments",
+      "value": {
+        "sequence": 9007199254740992
+      },
+      "accepted": false
+    },
+    {
+      "name": "unsafe_negative_integer_in_output_rejected",
+      "base_type": "tool.result",
+      "path": "payload.result.output",
+      "value": {
+        "count": -9007199254740992
+      },
+      "accepted": false
+    },
+    {
+      "name": "unsafe_integer_in_messages_rejected",
+      "base_type": "model.sample",
+      "path": "payload.request.messages",
+      "value": [
+        {
+          "custom": 9007199254740992
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "unsafe_integer_in_tools_rejected",
+      "base_type": "model.sample",
+      "path": "payload.request.tools",
+      "value": [
+        {
+          "custom": 9007199254740992
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "unsafe_integer_in_usage_rejected",
+      "base_type": "model.delta",
+      "path": "payload.delta.usage",
+      "value": {
+        "custom": 9007199254740992
+      },
+      "accepted": false
+    },
+    {
+      "name": "unsafe_integer_in_assistant_message_rejected",
+      "base_type": "model.completion",
+      "path": "payload.completion.assistant_message",
+      "value": {
+        "custom": 9007199254740992
+      },
+      "accepted": false
+    },
+    {
+      "name": "unsafe_envelope_integer_rejected",
+      "base_type": "runtime.close_session",
+      "path": "sequence",
+      "value": 9007199254740992,
+      "accepted": false
+    },
+    {
+      "name": "negative_envelope_sequence_rejected",
+      "base_type": "runtime.close_session",
+      "path": "sequence",
+      "value": -1,
+      "accepted": false
+    }
+  ],
   "rejected_cases": [
     {
       "name": "unknown_schema_version",

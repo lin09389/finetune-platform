@@ -12,6 +12,8 @@ usage counters such as ``completion_tokens`` are allowed.
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -35,6 +37,11 @@ MAX_INLINE_TEXT_BYTES: Final[int] = 65_536
 # Match ECMAScript Number.MAX_SAFE_INTEGER so Python/TS wire integers cannot drift.
 MAX_SAFE_WIRE_INTEGER: Final[int] = 9_007_199_254_740_991
 TOOL_EXECUTION_MODE: Final[Literal["sequential"]] = "sequential"
+_RFC3339_UTC_TIMESTAMP_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})T"
+    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?:\.(?P<fraction>\d{1,6}))?(?:Z|\+00:00)$"
+)
 
 # Exact credential field names only. Do not substring-match "token"/"secret".
 FORBIDDEN_SECRET_FIELD_NAMES: Final[frozenset[str]] = frozenset(
@@ -66,16 +73,18 @@ def require_utc_timestamp(value: datetime) -> datetime:
 
 
 def _parse_utc_timestamp(value: object) -> datetime:
-    """Parse JSON/ISO timestamps while still rejecting naive and non-UTC values."""
+    """Parse the frozen RFC3339 UTC wire subset with calendar validation."""
 
     if isinstance(value, datetime):
         return require_utc_timestamp(value)
     if isinstance(value, str):
+        if _RFC3339_UTC_TIMESTAMP_RE.fullmatch(value) is None:
+            raise ValueError("timestamp must be RFC3339 UTC with Z or +00:00")
         text = value[:-1] + "+00:00" if value.endswith("Z") else value
         try:
             parsed = datetime.fromisoformat(text)
         except ValueError as exc:
-            raise ValueError("timestamp must be timezone-aware UTC") from exc
+            raise ValueError("timestamp must be a valid RFC3339 calendar timestamp") from exc
         return require_utc_timestamp(parsed)
     raise ValueError("timestamp must be timezone-aware UTC")
 
@@ -132,9 +141,7 @@ def _freeze_json(value: JsonValue) -> JsonValue:
 
 
 def freeze_json_object(value: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    if not isinstance(value, Mapping):
-        raise ValueError("expected a JSON object")
-    return _freeze_json(dict(value))  # type: ignore[return-value]
+    return _freeze_json(_prepare_json_object(value))  # type: ignore[return-value]
 
 
 def thaw_json(value: object) -> JsonValue:
@@ -151,7 +158,32 @@ def _prepare_json_object(value: object) -> dict[str, JsonValue]:
     prepared = thaw_json(value)
     if not isinstance(prepared, dict):
         raise ValueError("expected a JSON object")
+    _validate_wire_json_numbers(prepared)
     return prepared
+
+
+def _validate_wire_json_numbers(value: object, *, path: str = "$") -> None:
+    """Keep every JSON integer exactly representable by ECMAScript Number."""
+
+    if isinstance(value, Mapping):
+        for key, nested in value.items():
+            _validate_wire_json_numbers(nested, path=f"{path}.{key}")
+        return
+    if isinstance(value, list | tuple):
+        for index, nested in enumerate(value):
+            _validate_wire_json_numbers(nested, path=f"{path}[{index}]")
+        return
+    if value is None or isinstance(value, bool | str):
+        return
+    if isinstance(value, int):
+        if abs(value) > MAX_SAFE_WIRE_INTEGER:
+            raise ValueError(f"{path} integer exceeds Number.MAX_SAFE_INTEGER")
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} contains a non-standard JSON number")
+        if value.is_integer() and abs(value) > MAX_SAFE_WIRE_INTEGER:
+            raise ValueError(f"{path} integer exceeds Number.MAX_SAFE_INTEGER")
 
 
 def jsonable(value: object) -> JsonValue:
