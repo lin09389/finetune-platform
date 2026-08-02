@@ -26,7 +26,8 @@ from starlette.websockets import WebSocketDisconnect
 from core.config import settings
 
 from .contracts import RuntimeCapabilities, RuntimeIdentity
-from .protocol import MAX_CONTROL_FRAME_BYTES, ProtocolError
+from .model_broker import ModelBroker
+from .protocol import MAX_CONTROL_FRAME_BYTES, FrameType, ProtocolError, decode_frame
 from .repository import AgentRuntimeRepository
 from .worker_registry import (
     PI_RUNTIME_VERSION,
@@ -271,11 +272,18 @@ def register_runtime_routes(
     *,
     registry: WorkerRegistry | None = None,
     internal_service_key: str | None = None,
+    model_broker: ModelBroker | None = None,
 ) -> WorkerRegistry:
     """Install private runtime routes and return the app-owned live registry."""
 
     live_registry = registry or WorkerRegistry(
         repository=AgentRuntimeRepository(auto_migrate=False),
+    )
+    runtime_repository = live_registry.repository or AgentRuntimeRepository(auto_migrate=False)
+    live_registry.repository = runtime_repository
+    live_model_broker = model_broker or ModelBroker(
+        repository=runtime_repository,
+        worker_registry=live_registry,
     )
     expected_key = _configured_internal_key(internal_service_key)
     router = APIRouter()
@@ -368,6 +376,7 @@ def register_runtime_routes(
 
         await websocket.accept()
         registration = None
+        model_tasks: set[asyncio.Task[None]] = set()
         try:
             try:
                 message = await websocket.receive()
@@ -432,11 +441,27 @@ def register_runtime_routes(
                         if len(raw) > MAX_CONTROL_FRAME_BYTES:
                             await _close(websocket, CLOSE_TOO_LARGE)
                             break
+                        incoming = decode_frame(raw)
                         live_registry.enqueue_inbound(
                             runtime_instance_id,
                             raw,
                             connection_id=registration.connection_id,
+                            deliver_to_application=incoming.type is not FrameType.MODEL_SAMPLE,
                         )
+                        if incoming.type is FrameType.MODEL_SAMPLE:
+                            task = asyncio.create_task(
+                                live_model_broker.handle_model_sample(
+                                    incoming,
+                                    runtime_instance_id=runtime_instance_id,
+                                )
+                            )
+                            model_tasks.add(task)
+                            def _finish_model_task(done_task: asyncio.Task[None]) -> None:
+                                model_tasks.discard(done_task)
+                                with suppress(asyncio.CancelledError, Exception):
+                                    done_task.result()
+
+                            task.add_done_callback(_finish_model_task)
                     except WorkerBackpressureError:
                         await _close(websocket, CLOSE_BACKPRESSURE)
                         break
@@ -453,6 +478,10 @@ def register_runtime_routes(
                 outbound_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await outbound_task
+                for task in model_tasks:
+                    task.cancel()
+                if model_tasks:
+                    await asyncio.gather(*model_tasks, return_exceptions=True)
         except WebSocketDisconnect:
             pass
         finally:
@@ -461,6 +490,7 @@ def register_runtime_routes(
 
     app.include_router(router)
     app.state.pi_worker_registry = live_registry
+    app.state.pi_model_broker = live_model_broker
     app.state.pi_runtime_bootstrap_path = BOOTSTRAP_PATH
     app.state.pi_runtime_websocket_path_template = WEBSOCKET_PATH_TEMPLATE
     return live_registry

@@ -17,6 +17,7 @@ const REQUIRED_PATHS = Object.freeze([
   'node_modules/@earendil-works/pi-ai/dist/index.js',
   'node_modules/@earendil-works/pi-ai/package.json',
   'electron/pi-runtime/dist/protocol.js',
+  'electron/pi-runtime/dist/session-runner.js',
   'electron/pi-runtime/dist/worker.js',
   'node_modules/ws/index.js',
   'node_modules/ws/package.json',
@@ -34,6 +35,7 @@ const SENSITIVE_NAME = /(^|[-_.])(secret|credential|private|api[-_.]?key)([-_.]|
 const DEPENDENCY_SOURCE_EXTENSION = /\.(?:[cm]?js|[cm]?ts|tsx|map)$/i;
 const SOURCE_ONLY_PATHS = new Set([
   'electron/pi-runtime/protocol.ts',
+  'electron/pi-runtime/session-runner.ts',
   'electron/pi-runtime/worker.ts',
   'electron/pi-runtime/ws.d.ts',
   'electron/pi-runtime/tsconfig.json',

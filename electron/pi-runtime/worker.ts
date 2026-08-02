@@ -29,7 +29,7 @@ const CLOSE_PROTOCOL_ERROR = 4406;
 const CLOSE_NOT_READY = 4408;
 const CLOSE_TOO_LARGE = 4409;
 const CLOSE_BACKPRESSURE = 4429;
-const UNSUPPORTED_TYPES = new Set(["runtime.start_turn", "model.sample", "tool.invoke"]);
+const UNSUPPORTED_TYPES = new Set(["runtime.start_turn", "tool.invoke"]);
 const PI_TO_PYTHON_TYPES = new Set([
   "model.sample",
   "tool.invoke",

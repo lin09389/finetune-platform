@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import UTC, datetime
 
 import pytest
-from agent_runtime.contracts import Heartbeat, RuntimeAcknowledgement, RuntimeCapabilities
+from agent_runtime.contracts import (
+    Heartbeat,
+    ModelRequest,
+    RuntimeAcknowledgement,
+    RuntimeCapabilities,
+)
 from agent_runtime.protocol import (
     HeartbeatFrame,
     HeartbeatPayload,
+    ModelSampleFrame,
     RuntimeAckFrame,
     RuntimeAckPayload,
     encode_frame,
@@ -29,9 +36,13 @@ NOW = datetime(2026, 8, 2, 4, 0, tzinfo=UTC)
 INTERNAL_KEY = "internal-service-test-key"
 
 
-def make_app() -> tuple[FastAPI, object]:
+def make_app(model_broker: object | None = None) -> tuple[FastAPI, object]:
     app = FastAPI()
-    registry = register_runtime_routes(app, internal_service_key=INTERNAL_KEY)
+    registry = register_runtime_routes(
+        app,
+        internal_service_key=INTERNAL_KEY,
+        model_broker=model_broker,
+    )
     return app, registry
 
 
@@ -121,6 +132,30 @@ def ack_frame() -> RuntimeAckFrame:
     )
 
 
+def model_sample_frame() -> ModelSampleFrame:
+    request = ModelRequest(
+        request_id="request-1",
+        operation_id="operation-1",
+        session_id="session-1",
+        turn_id="turn-1",
+        model_ref="pi-must-not-select-provider",
+        messages=({"role": "user", "content": "hello"},),
+        tools=(),
+        idempotency_key="request-key-1",
+        sequence=0,
+        requested_at=NOW,
+    )
+    return ModelSampleFrame(
+        frame_id="sample-frame-1",
+        correlation_id="request-1",
+        session_id="session-1",
+        operation_id="operation-1",
+        sequence=0,
+        sent_at=NOW,
+        payload={"request": request},
+    )
+
+
 def test_bootstrap_requires_loopback_internal_key_and_is_not_public_schema() -> None:
     app, _ = make_app()
     with TestClient(LoopbackClientApp(app)) as client:
@@ -187,6 +222,34 @@ def test_real_websocket_authentication_negotiation_heartbeat_and_bidirectional_f
 
             websocket.send_bytes(heartbeat_frame())
             assert registry.get("runtime-1").last_heartbeat_at is not None
+
+
+def test_websocket_dispatches_model_sample_to_broker_without_inbound_queue() -> None:
+    class RecordingBroker:
+        def __init__(self) -> None:
+            self.frames: list[tuple[object, str]] = []
+            self.done = threading.Event()
+
+        async def handle_model_sample(self, frame: object, *, runtime_instance_id: str) -> None:
+            self.frames.append((frame, runtime_instance_id))
+            self.done.set()
+
+    broker = RecordingBroker()
+    app, registry = make_app(broker)
+    with TestClient(LoopbackClientApp(app)) as client:
+        response = bootstrap(client)
+        ws_path = response["websocket_url"].split("127.0.0.1:8010", 1)[-1]
+        with client.websocket_connect(
+            ws_path,
+            headers={"Authorization": f"Bearer {response['token']}"},
+        ) as websocket:
+            websocket.send_json(handshake("runtime-1", "process-1"))
+            websocket.receive_json()
+            websocket.send_bytes(encode_frame(model_sample_frame()))
+            assert broker.done.wait(1.0)
+            assert registry.get("runtime-1").connection.inbound.qsize() == 0
+    assert len(broker.frames) == 1
+    assert broker.frames[0][1] == "runtime-1"
 
 
 def test_bad_token_is_rejected_before_websocket_accept() -> None:

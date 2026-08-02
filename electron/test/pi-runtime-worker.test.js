@@ -135,6 +135,35 @@ function heartbeatMessage(sequence = 0) {
   };
 }
 
+function modelSampleMessage() {
+  return {
+    schema_version: 'agent.pi.runtime.v1',
+    frame_id: 'sample-frame-1',
+    correlation_id: 'request-1',
+    session_id: 'session-1',
+    operation_id: 'operation-1',
+    sequence: 0,
+    type: 'model.sample',
+    sent_at: '2026-08-02T04:00:00Z',
+    payload: {
+      request: {
+        contract_kind: 'request',
+        request_id: 'request-1',
+        operation_id: 'operation-1',
+        session_id: 'session-1',
+        turn_id: 'turn-1',
+        model_ref: 'pi-model-ref-is-not-authority',
+        messages: [{ role: 'user', content: 'hello' }],
+        tools: [],
+        idempotency_key: 'idempotency-1',
+        sequence: 0,
+        attempt: 1,
+        requested_at: '2026-08-02T04:00:00Z',
+      },
+    },
+  };
+}
+
 test('compiled Pi worker registers, heartbeats, reconnects, and closes without token leakage', async (t) => {
   let connectionCount = 0;
   let heartbeatCount = 0;
@@ -193,8 +222,9 @@ test('compiled Pi worker registers, heartbeats, reconnects, and closes without t
   assert.doesNotMatch(output.errorOutput, new RegExp(TOKEN));
 });
 
-test('compiled worker explicitly rejects model/tool work and malformed frames', async (t) => {
+test('compiled worker keeps turn/tool execution gated while accepting the model bridge direction', async (t) => {
   let socketRef;
+  let modelSampleReceived = false;
   const { server, url } = await localServer((socket) => {
     socketRef = socket;
     socket.once('message', () => {
@@ -214,38 +244,59 @@ test('compiled worker explicitly rejects model/tool work and malformed frames', 
         },
       }));
     });
+    socket.on('message', (message) => {
+      try {
+        if (JSON.parse(message.toString()).type === 'model.sample') modelSampleReceived = true;
+      } catch (_error) {
+        // Handshake and model frames are validated by the worker under test.
+      }
+    });
   });
   t.after(() => server.close());
   const child = spawnWorker(url);
   t.after(() => { if (!child.killed) child.kill(); });
   await child.__status((status) => status.type === 'ready');
 
-  socketRef.send(JSON.stringify({
+  child.stdin.write(JSON.stringify({ type: 'send-frame', frame: modelSampleMessage() }) + '\n');
+  await new Promise((resolve, reject) => {
+    const deadline = Date.now() + 1_000;
+    const poll = () => {
+      if (modelSampleReceived) {
+        resolve();
+        return;
+      }
+      if (Date.now() >= deadline) {
+        reject(new Error('worker did not send model.sample'));
+        return;
+      }
+      setTimeout(poll, 10);
+    };
+    poll();
+  });
+
+  child.stdin.write(JSON.stringify({ type: 'send-frame', frame: {
     schema_version: 'agent.pi.runtime.v1',
     frame_id: 'unsupported-frame',
     correlation_id: 'unsupported-correlation',
     session_id: 'session-1',
     operation_id: 'operation-1',
     sequence: 0,
-    type: 'model.sample',
+    type: 'runtime.start_turn',
     sent_at: '2026-08-02T04:00:00Z',
     payload: {
-      request: {
-        contract_kind: 'request',
-        request_id: 'request-1',
+      turn: {
+        contract_kind: 'command',
         operation_id: 'operation-1',
         session_id: 'session-1',
         turn_id: 'turn-1',
-        model_ref: 'model-1',
-        messages: [],
-        tools: [],
         idempotency_key: 'idempotency-1',
+        prompt_text: 'not ready',
         sequence: 0,
         attempt: 1,
         requested_at: '2026-08-02T04:00:00Z',
       },
     },
-  }));
+  } }) + '\n');
   const rejected = await child.__status((status) => status.type === 'rejected');
   assert.equal(rejected.code, 'PI_RUNTIME_NOT_READY');
   await once(child, 'exit');

@@ -39,7 +39,6 @@ WORKER_REPLACED_CLOSE_CODE: Final[int] = 4410
 UNIMPLEMENTED_FRAME_TYPES: Final[frozenset[FrameType]] = frozenset(
     {
         FrameType.RUNTIME_START_TURN,
-        FrameType.MODEL_SAMPLE,
         FrameType.TOOL_INVOKE,
     }
 )
@@ -489,6 +488,7 @@ class WorkerRegistry:
         raw: bytes | bytearray | memoryview,
         *,
         connection_id: str | None = None,
+        deliver_to_application: bool = True,
     ) -> RuntimeFrame:
         try:
             frame = decode_frame(raw)
@@ -518,7 +518,8 @@ class WorkerRegistry:
                 # must not fill the application event queue while no turn
                 # executor is present in Task 3B.
                 return decoded
-            registration.connection.put_inbound(encoded)
+            if deliver_to_application:
+                registration.connection.put_inbound(encoded)
         return decoded
 
     def enqueue_outbound(self, runtime_instance_id: str, frame: RuntimeFrame) -> RuntimeFrame:

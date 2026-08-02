@@ -386,6 +386,194 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         result["tools"] = load_json(result.pop("tools_json", None), [])
         return result
 
+    @staticmethod
+    def _model_request_row(
+        conn: sqlite3.Connection,
+        request_id: str,
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_model_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["messages"] = load_json(result.pop("messages_json", None), [])
+        result["tools"] = load_json(result.pop("tools_json", None), [])
+        return result
+
+    def _update_model_request_status(
+        self,
+        *,
+        request_id: str,
+        session_id: str,
+        operation_id: str,
+        status: str,
+    ) -> dict[str, Any]:
+        conn = self._require_connection()
+        row = self._model_request_row(conn, request_id)
+        if row is None:
+            raise AgentRuntimeRepositoryError("model request fact is missing")
+        if row["session_id"] != session_id or row["operation_id"] != operation_id:
+            raise RuntimeIdentityConflict("model request correlation conflict")
+        normalized = str(status).strip()
+        if normalized not in {"requested", "completed", "failed", "interrupted"}:
+            raise AgentRuntimeRepositoryError("unsupported model request status")
+        current = str(row["status"])
+        if current != normalized:
+            if current != "requested" or normalized not in {"completed", "failed", "interrupted"}:
+                raise RuntimeIdentityConflict(
+                    f"model request {request_id} status cannot transition from {current} to {normalized}"
+                )
+            now = utc_now()
+            conn.execute(
+                "UPDATE agent_runtime_model_requests SET status = ?, updated_at = ? WHERE request_id = ?",
+                (normalized, now, request_id),
+            )
+            row = self._model_request_row(conn, request_id)
+            if row is None:
+                raise RuntimeError("model request disappeared after status update")
+        return row
+
+    def append_model_request(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        request: Mapping[str, Any],
+        sequence: int | None = None,
+    ) -> RuntimeWriteResult:
+        """Persist a model request before any provider/model call is started."""
+
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        request_value = _as_json_value(dict(request))
+        if not isinstance(request_value, dict):
+            raise AgentRuntimeRepositoryError("model request must be an object")
+        _reject_secret_keys(request_value)
+        request_id = str(request_value.get("request_id") or "").strip()
+        request_operation_id = str(request_value.get("operation_id") or operation_id).strip()
+        request_session_id = str(request_value.get("session_id") or session_id).strip()
+        if (
+            not request_id
+            or not str(frame_id).strip()
+            or request_operation_id != operation_id
+            or request_session_id != session_id
+        ):
+            raise AgentRuntimeRepositoryError("model request correlation fields are invalid")
+        journal_payload = {"request": request_value}
+        journal, duplicate = self._append_journal(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type="model.requested",
+            payload=journal_payload,
+            sequence=sequence,
+        )
+        self._fail_after("journal")
+        if not duplicate:
+            model_request = self._write_model_request(
+                session_id=session_id,
+                operation_id=operation_id,
+                journal_sequence=int(journal["sequence"]),
+                request=request_value,
+            )
+            if model_request.get("request_id") != request_id:
+                raise RuntimeIdentityConflict("model request idempotency identity conflict")
+            self._fail_after("model_request")
+        model_request = self._model_request_row(conn, request_id)
+        if model_request is None:
+            raise RuntimeIdentityConflict("model request journal has no model request fact")
+        return RuntimeWriteResult(
+            operation={
+                "session_id": session_id,
+                "operation_id": operation_id,
+                "operation_type": "model.sample",
+                "status": "accepted",
+                "frame_id": frame_id,
+            },
+            journal=journal,
+            duplicate=duplicate,
+        )
+
+    def append_model_event(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        request_id: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+        status: str | None = None,
+        sequence: int | None = None,
+    ) -> RuntimeWriteResult:
+        """Persist a model response fact and status transition in one transaction."""
+
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        if event_type not in {"model.delta", "model.completion", "model.error"}:
+            raise AgentRuntimeRepositoryError("unsupported model response event type")
+        request = self._model_request_row(conn, request_id)
+        if request is None:
+            raise AgentRuntimeRepositoryError("model response has no request fact")
+        if request["session_id"] != session_id or request["operation_id"] != operation_id:
+            raise RuntimeIdentityConflict("model response correlation conflict")
+        payload_value = _as_json_value(dict(payload))
+        if not isinstance(payload_value, dict):
+            raise AgentRuntimeRepositoryError("model response payload must be an object")
+        _reject_secret_keys(payload_value)
+        journal, duplicate = self._append_journal(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type=event_type,
+            payload=payload_value,
+            sequence=sequence,
+            identity_payload={
+                "request_id": request_id,
+                "operation_id": operation_id,
+                "event_type": event_type,
+                "payload": payload_value,
+                "status": status,
+            },
+        )
+        self._fail_after("journal")
+        if duplicate:
+            return RuntimeWriteResult(
+                operation={
+                    "session_id": session_id,
+                    "operation_id": operation_id,
+                    "operation_type": "model.sample",
+                    "status": request["status"],
+                    "frame_id": frame_id,
+                },
+                journal=journal,
+                duplicate=True,
+            )
+        if request["status"] != "requested":
+            raise RuntimeIdentityConflict("model response cannot follow a terminal request")
+        if status is not None:
+            request = self._update_model_request_status(
+                request_id=request_id,
+                session_id=session_id,
+                operation_id=operation_id,
+                status=status,
+            )
+            self._fail_after("model_request_status")
+        return RuntimeWriteResult(
+            operation={
+                "session_id": session_id,
+                "operation_id": operation_id,
+                "operation_type": "model.sample",
+                "status": request["status"],
+                "frame_id": frame_id,
+            },
+            journal=journal,
+            duplicate=False,
+        )
+
     def _write_queue(
         self,
         *,

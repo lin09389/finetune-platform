@@ -205,6 +205,20 @@ class AgentRuntimeRepository:
             result = uow.accept_command(**kwargs)
         return result
 
+    def append_model_request(self, **kwargs: Any) -> RuntimeWriteResult:
+        """Atomically persist one provider-neutral ``model.sample`` request."""
+
+        with self.unit_of_work() as uow:
+            result = uow.append_model_request(**kwargs)
+        return result
+
+    def append_model_event(self, **kwargs: Any) -> RuntimeWriteResult:
+        """Atomically persist one model response fact and optional terminal status."""
+
+        with self.unit_of_work() as uow:
+            result = uow.append_model_event(**kwargs)
+        return result
+
     def append_runtime_event(self, **kwargs: Any) -> RuntimeWriteResult:
         with self.unit_of_work() as uow:
             result = uow.append_runtime_event(**kwargs)
@@ -296,6 +310,19 @@ class AgentRuntimeRepository:
             data["tools"] = load_json(data.pop("tools_json", None), [])
             result.append(data)
         return result
+
+    def get_model_request(self, request_id: str) -> dict[str, Any] | None:
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_runtime_model_requests WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        data = _row_to_dict(row) or {}
+        data["messages"] = load_json(data.pop("messages_json", None), [])
+        data["tools"] = load_json(data.pop("tools_json", None), [])
+        return data
 
     def list_queue(self, session_id: str) -> list[dict[str, Any]]:
         with get_db_pool(self.db_path).get_readonly_connection() as conn:
