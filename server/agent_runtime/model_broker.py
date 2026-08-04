@@ -15,6 +15,7 @@ import json
 import re
 import threading
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -49,7 +50,9 @@ _LOCAL_PATH = re.compile(
 )
 _URL = re.compile(r"\bhttps?://\S+", re.IGNORECASE)
 _QUERY_ASSIGNMENT = re.compile(r"\?[^\s]+=")
-_REQUEST_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+_REQUEST_LOCKS: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
 _REQUEST_LOCKS_GUARD = threading.Lock()
 
 
@@ -371,7 +374,9 @@ class ModelBroker:
             raise ModelBrokerConflict("model request identity conflict")
         lock = await self._lock_for(request.request_id)
         async with lock:
-            existing = self.repository.get_model_request(request.request_id)
+            existing = await asyncio.to_thread(
+                self.repository.get_model_request, request.request_id
+            )
             request_payload = request.model_dump(mode="json")
             if existing is not None:
                 if (
@@ -381,6 +386,7 @@ class ModelBroker:
                 ):
                     raise ModelBrokerConflict("model request identity conflict")
                 if existing.get("status") != "requested":
+                    await self._replay_committed_responses(request, runtime_instance_id)
                     return
                 # A second broker/worker must never replay an in-flight request
                 # whose owner is unknown after a reconnect. Mark that stale
@@ -397,7 +403,8 @@ class ModelBroker:
                     return
 
             try:
-                self.repository.append_model_request(
+                await asyncio.to_thread(
+                    self.repository.append_model_request,
                     session_id=request.session_id,
                     frame_id=frame.frame_id,
                     operation_id=request.operation_id,
@@ -423,7 +430,9 @@ class ModelBroker:
         runtime_instance_id: str,
         state: _RequestState,
     ) -> None:
-        session = self.session_repository.get_session(request.session_id)
+        session = await asyncio.to_thread(
+            self.session_repository.get_session, request.session_id
+        )
         if not session:
             await self._emit_error(
                 request,
@@ -806,7 +815,8 @@ class ModelBroker:
     ) -> RuntimeFrame:
         frame_id = f"model-{uuid.uuid4().hex}"
         try:
-            result = self.repository.append_model_event(
+            result = await asyncio.to_thread(
+                self.repository.append_model_event,
                 session_id=request.session_id,
                 frame_id=frame_id,
                 operation_id=request.operation_id,
@@ -821,6 +831,49 @@ class ModelBroker:
             raise ModelBrokerError("model response could not be persisted") from exc
         sequence = int(result.journal["sequence"])
         return builder(sequence, frame_id)
+
+    async def _replay_committed_responses(
+        self,
+        request: ModelRequest,
+        runtime_instance_id: str,
+    ) -> None:
+        """Replay durable response facts after a post-commit transport loss."""
+
+        events = await asyncio.to_thread(
+            self.repository.list_model_events,
+            request.session_id,
+            request.request_id,
+        )
+        for event in events:
+            event_type = str(event.get("event_type") or "")
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                raise ModelBrokerError("model response journal is invalid")
+            sequence = int(event["sequence"])
+            replay_payload = dict(payload)
+            if event_type == "model.delta":
+                nested = replay_payload.get("delta")
+                if isinstance(nested, dict):
+                    replay_payload["delta"] = {**nested, "sequence": sequence}
+                frame_type: Any = ModelDeltaFrame
+            elif event_type == "model.completion":
+                frame_type = ModelCompletionFrame
+            elif event_type == "model.error":
+                frame_type = ModelErrorFrame
+            else:
+                continue
+            frame = frame_type.model_validate(
+                {
+                    "frame_id": event["frame_id"],
+                    "correlation_id": request.request_id,
+                    "session_id": request.session_id,
+                    "operation_id": request.operation_id,
+                    "sequence": sequence,
+                    "sent_at": event["occurred_at"],
+                    "payload": replay_payload,
+                }
+            )
+            await self._send(runtime_instance_id, frame)
 
     async def _send(self, runtime_instance_id: str, frame: RuntimeFrame) -> None:
         if self.worker_registry is not None:

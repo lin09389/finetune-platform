@@ -324,6 +324,34 @@ class AgentRuntimeRepository:
         data["tools"] = load_json(data.pop("tools_json", None), [])
         return data
 
+    def list_model_events(self, session_id: str, request_id: str) -> list[dict[str, Any]]:
+        """Return committed model response facts for one request in journal order."""
+
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT journal_id, frame_id AS event_id, session_id, sequence,
+                       frame_id, operation_id, event_type, payload_json,
+                       payload_digest, occurred_at
+                FROM agent_runtime_journal
+                WHERE session_id = ?
+                  AND event_type IN ('model.delta', 'model.completion', 'model.error')
+                ORDER BY sequence ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            data = _row_to_dict(row) or {}
+            _decode_payload(data)
+            payload = data.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            nested = next((value for value in payload.values() if isinstance(value, dict)), None)
+            if nested is not None and nested.get("request_id") == request_id:
+                result.append(data)
+        return result
+
     def list_queue(self, session_id: str) -> list[dict[str, Any]]:
         with get_db_pool(self.db_path).get_readonly_connection() as conn:
             rows = conn.execute(

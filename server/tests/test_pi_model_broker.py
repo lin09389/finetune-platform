@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from agent_runtime.model_broker import ModelBroker, ModelBrokerConflict
+from agent_runtime.model_broker import ModelBroker, ModelBrokerConflict, ModelBrokerError
 from agent_runtime.protocol import (
     ModelSampleFrame,
     decode_frame,
@@ -266,6 +266,39 @@ async def test_model_broker_persists_each_response_before_enqueueing_it(
     broker = ModelBroker(repository=repository, send_frame=send)
     await broker.handle_model_sample(_frame(), runtime_instance_id="runtime-1")
     assert sent
+
+
+@pytest.mark.asyncio
+async def test_terminal_duplicate_replays_committed_frames_after_transport_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sessions, repository = _session(tmp_path)
+    model = FakeStreamingModel()
+    monkeypatch.setattr("agent_runtime.model_broker.get_chat_model", lambda _context: model)
+
+    def fail_after_commit(_runtime_id: str, _frame_value: object) -> None:
+        raise RuntimeError("transport disconnected")
+
+    first = ModelBroker(repository=repository, send_frame=fail_after_commit)
+    with pytest.raises(ModelBrokerError, match="model response could not be persisted"):
+        await first.handle_model_sample(_frame(), runtime_instance_id="runtime-1")
+
+    assert model.calls == 1
+    assert repository.list_model_requests("session-1")[0]["status"] == "completed"
+    committed = repository.list_model_events("session-1", "request-1")
+    assert [event["event_type"] for event in committed] == ["model.completion"]
+
+    replayed: list[object] = []
+    second = ModelBroker(
+        repository=repository,
+        send_frame=lambda _runtime_id, frame: replayed.append(frame),
+    )
+    await second.handle_model_sample(_frame(), runtime_instance_id="runtime-1")
+
+    assert model.calls == 1
+    assert [frame.type.value for frame in replayed] == ["model.completion"]
+    assert replayed[0].frame_id == committed[0]["frame_id"]
+    assert replayed[0].sequence == committed[0]["sequence"]
 
 
 @pytest.mark.asyncio
