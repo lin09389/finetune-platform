@@ -219,11 +219,23 @@ async def test_tool_invoke_is_committed_before_gateway_and_replayed_without_reex
 @pytest.mark.asyncio
 async def test_cancel_and_api_restart_recover_only_durable_pi_state(tmp_path: Path) -> None:
     repository, registry = _runtime(tmp_path)
-    provider = PiRuntimeProvider(registry=registry, repository=repository)
+    cancelled_sessions: list[str] = []
+
+    class RecordingModelBroker:
+        def cancel_session(self, session_id: str) -> int:
+            cancelled_sessions.append(session_id)
+            return 1
+
+    provider = PiRuntimeProvider(
+        registry=registry,
+        repository=repository,
+        model_broker=RecordingModelBroker(),
+    )
     handle = await provider.start_turn("session-1", "Wait for cancellation.")
     registry.require("runtime-1").connection.pop_outbound(0.1)
 
     await provider.cancel_turn("session-1")
+    assert cancelled_sessions == ["session-1"]
     cancel_wire = registry.require("runtime-1").connection.pop_outbound(0.1)
     assert b"runtime.cancel" in cancel_wire
     assert repository.list_journal("session-1")[1]["event_type"] == "runtime.command.accepted"

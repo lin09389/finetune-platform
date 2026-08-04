@@ -101,12 +101,14 @@ class PiRuntimeProvider:
         session_repository: AgentSessionRepository | None = None,
         tool_bridge_factory: Callable[[Mapping[str, Any]], PiToolBridge] | None = None,
         event_broadcast: Callable[[str], Any] | None = None,
+        model_broker: Any | None = None,
     ) -> None:
         self.registry = registry
         self.repository = repository
         self.session_repository = session_repository or AgentSessionRepository(repository.db_path)
         self._tool_bridge_factory = tool_bridge_factory
         self._event_broadcast = event_broadcast
+        self._model_broker = model_broker
         self._bridges: dict[str, PiToolBridge] = {}
         self._turns: dict[str, PiTurnHandle] = {}
         self._completion_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -318,6 +320,12 @@ class PiRuntimeProvider:
             },
         )
         self._publish_committed(session_id)
+        if self._model_broker is not None:
+            # The session control plane intentionally does not know the
+            # worker-generated model request id.  Cancel all in-flight model
+            # samples for this Pi session before asking Node to abort its loop.
+            with suppress(Exception):
+                self._model_broker.cancel_session(session_id)
         try:
             self.registry.send_command(worker.identity.instance_id, frame)
         except Exception as exc:  # noqa: BLE001 - durable interruption already exists

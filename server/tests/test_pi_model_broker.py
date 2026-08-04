@@ -409,7 +409,8 @@ async def test_provider_timeout_and_abort_are_distinct_and_restart_does_not_repl
     broker2 = ModelBroker(repository=repository2, send_frame=lambda _runtime, frame: sent2.append(frame), timeout_seconds=10)
     task = asyncio.create_task(broker2.handle_model_sample(_frame(), runtime_instance_id="runtime-1"))
     await blocking.started.wait()
-    assert broker2.cancel("request-1") is True
+    assert broker2.cancel_session("unrelated-session") == 0
+    assert await asyncio.to_thread(broker2.cancel_session, "session-1") == 1
     await task
     assert sent2[-1].payload.error.code == "MODEL_REQUEST_ABORTED"
     assert repository2.list_model_requests("session-1")[0]["status"] == "interrupted"

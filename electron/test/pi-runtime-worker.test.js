@@ -227,6 +227,7 @@ test('compiled worker runs a real no-tool Pi Build turn through the model broker
   let modelSample;
   let completed = false;
   let toolInvokeCount = 0;
+  const lifecycleTypes = [];
   const { server, url } = await localServer((socket) => {
     socket.on('message', (message) => {
       const value = JSON.parse(message.toString());
@@ -302,6 +303,9 @@ test('compiled worker runs a real no-tool Pi Build turn through the model broker
         return;
       }
       if (value.type === 'tool.invoke') toolInvokeCount += 1;
+      if (value.type === 'message.started' || value.type === 'message.completed' || value.type === 'turn.completed') {
+        lifecycleTypes.push(value.type);
+      }
       if (value.type === 'turn.completed') completed = true;
     });
   });
@@ -328,6 +332,8 @@ test('compiled worker runs a real no-tool Pi Build turn through the model broker
   assert.equal(handshakeAccepted, true);
   assert.equal(modelSample.payload.request.tools.length, 0);
   assert.equal(toolInvokeCount, 0);
+  assert.ok(lifecycleTypes.indexOf('message.completed') >= 0);
+  assert.ok(lifecycleTypes.indexOf('message.completed') < lifecycleTypes.indexOf('turn.completed'));
   child.stdin.write('{"type":"close"}\n');
   await once(child, 'exit');
 });

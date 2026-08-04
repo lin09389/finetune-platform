@@ -93,6 +93,8 @@ class _ToolState:
 
 @dataclass
 class _RequestState:
+    session_id: str
+    loop: asyncio.AbstractEventLoop
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     active: bool = True
     response_sequence: int = 0
@@ -350,6 +352,7 @@ class ModelBroker:
         self.model_resolver = model_resolver or get_chat_model
         self.timeout_seconds = float(timeout_seconds)
         self._active: dict[str, _RequestState] = {}
+        self._active_guard = threading.RLock()
 
     async def _lock_for(self, request_id: str) -> asyncio.Lock:
         key = (self.repository.db_path, str(request_id))
@@ -357,10 +360,35 @@ class ModelBroker:
             return _REQUEST_LOCKS.setdefault(key, asyncio.Lock())
 
     def cancel(self, request_id: str) -> bool:
-        state = self._active.get(str(request_id))
+        with self._active_guard:
+            state = self._active.get(str(request_id))
         if state is None or not state.active:
             return False
-        state.cancel_event.set()
+        return self._signal_cancel(state)
+
+    def cancel_session(self, session_id: str) -> int:
+        """Cancel every active request owned by one Agent session.
+
+        Pi turn cancellation is initiated by the session control plane, which
+        does not receive the worker-generated model request id.  Keep that id
+        private while still terminating provider work, including when the
+        cancellation originates from a background-thread event loop.
+        """
+
+        cancelled = 0
+        with self._active_guard:
+            states = tuple(state for state in self._active.values() if state.active)
+        for state in states:
+            if state.session_id == str(session_id) and self._signal_cancel(state):
+                cancelled += 1
+        return cancelled
+
+    @staticmethod
+    def _signal_cancel(state: _RequestState) -> bool:
+        try:
+            state.loop.call_soon_threadsafe(state.cancel_event.set)
+        except RuntimeError:
+            return False
         return True
 
     async def handle_model_sample(
@@ -392,7 +420,9 @@ class ModelBroker:
                 # whose owner is unknown after a reconnect. Mark that stale
                 # provider stream interrupted and give the new worker a safe
                 # terminal result instead of silently waiting forever.
-                if self._active.get(request.request_id) is None:
+                with self._active_guard:
+                    active_state = self._active.get(request.request_id)
+                if active_state is None:
                     await self._emit_error(
                         request,
                         runtime_instance_id,
@@ -416,13 +446,18 @@ class ModelBroker:
             except AgentRuntimeRepositoryError as exc:
                 raise ModelBrokerError("model request could not be persisted") from exc
 
-            state = _RequestState()
-            self._active[request.request_id] = state
+            state = _RequestState(
+                session_id=request.session_id,
+                loop=asyncio.get_running_loop(),
+            )
+            with self._active_guard:
+                self._active[request.request_id] = state
             try:
                 await self._run_request(request, runtime_instance_id, state)
             finally:
-                state.active = False
-                self._active.pop(request.request_id, None)
+                with self._active_guard:
+                    state.active = False
+                    self._active.pop(request.request_id, None)
 
     async def _run_request(
         self,

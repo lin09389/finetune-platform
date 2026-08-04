@@ -322,6 +322,7 @@ def register_runtime_routes(
         registry=live_registry,
         repository=runtime_repository,
         event_broadcast=_broadcast_committed,
+        model_broker=live_model_broker,
     )
     set_default_pi_runtime_provider(live_runtime_provider)
     expected_key = _configured_internal_key(internal_service_key)

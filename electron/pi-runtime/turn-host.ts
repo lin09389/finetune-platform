@@ -228,6 +228,8 @@ export class PiTurnHost {
   private cancelled = false;
   private sequence = 0;
   private finished = false;
+  private eventQueue: Promise<void> = Promise.resolve();
+  private eventError: unknown = null;
 
   constructor(sendFrame: SendFrame, onFinished: () => void) {
     this.sendFrame = sendFrame;
@@ -267,9 +269,10 @@ export class PiTurnHost {
         },
       });
       this.agent = agent;
-      agent.subscribe((event) => this.handleAgentEvent(event));
+      agent.subscribe((event) => this.enqueueAgentEvent(event));
       await agent.prompt(turn.prompt_text);
       await agent.waitForIdle();
+      await this.flushAgentEvents();
       if (this.cancelled || agent.state.errorMessage) {
         await this.lifecycle("turn.failed", { turn_id: turn.turn_id, detail: this.cancelled ? "cancelled" : "Pi turn failed" });
       } else {
@@ -291,6 +294,23 @@ export class PiTurnHost {
     this.cancelled = true;
     this.agent?.abort();
     this.toolBridge?.abort();
+  }
+
+  private enqueueAgentEvent(event: AgentEvent): void {
+    // Pi's subscription callback is synchronous.  Returning an async handler
+    // would leave its promise unobserved and could let turn.completed overtake
+    // message/tool lifecycle frames.  Serialize them explicitly and surface
+    // any transport failure before the terminal turn event is emitted.
+    this.eventQueue = this.eventQueue
+      .then(() => this.handleAgentEvent(event))
+      .catch((error) => {
+        if (this.eventError === null) this.eventError = error;
+      });
+  }
+
+  private async flushAgentEvents(): Promise<void> {
+    await this.eventQueue;
+    if (this.eventError !== null) throw this.eventError;
   }
 
   private async handleAgentEvent(event: AgentEvent): Promise<void> {
