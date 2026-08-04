@@ -29,6 +29,8 @@ The rewrite replaces:
 
 Pi's low-level `@earendil-works/pi-agent-core` loop is the upstream execution kernel. Pi Coding Agent, Pi Server, Pi JSONL sessions, project extensions, and the unfinished durable AgentHarness are not adopted as product authorities.
 
+The replacement has two horizons. The first horizon replaces DeepAgents while Python remains the Agent control-plane authority. Only after that cutover and dependency removal pass acceptance does a second horizon gradually move the Agent-only session host to TypeScript. Python continues to own model/provider access, Canonical Tool Gateway execution, Workspace policy, training, inference, RAG, and GPU services. The two languages never write the authoritative Agent journal concurrently.
+
 ## 2. Confirmed product constraints
 
 - Personal/local-first product; optimize for one developer and one desktop machine.
@@ -58,7 +60,7 @@ Rejected as the final architecture. A short-lived internal fallback is allowed o
 
 ### C. Rewrite the whole Agent product in TypeScript around Pi Coding Agent
 
-Rejected. It would discard the existing Tool Gateway, approval, Workspace, training, model, and SQLite control planes. Pi Coding Agent also intentionally omits product permissions, durable HITL, platform WorkUnits, and sandbox enforcement.
+Rejected as an immediate rewrite. It would discard the existing Tool Gateway, approval, Workspace, training, model, and SQLite control planes. A later Agent-only TypeScript control-plane migration is permitted by ADR-0016, but only after the Pi replacement, through parity-tested slices and an exclusive-writer handoff.
 
 ### D. Python control plane plus a Pi Node runtime sidecar
 
@@ -76,6 +78,8 @@ Production implementation starts only after an executable Windows Spike proves a
 A failure is a design input, not permission to mock around the missing behavior. This gate passed on 2026-08-02 in commits `91ede1e` and `683d98e`; exact evidence is recorded in `docs/acceptance/pi-runtime-feasibility-spike.md`. ADR-0015 remains Proposed until the final parity gate also passes.
 
 ## 4. Target architecture
+
+The diagram below is the first cutover architecture through DeepAgents removal:
 
 ```mermaid
 flowchart TD
@@ -100,7 +104,7 @@ The Python API exposes an authenticated loopback WebSocket endpoint. The Pi runt
 
 Development may launch the same Pi worker with Node directly. The Phase 0 Spike proved Electron 39.1.0 / embedded Node 22.21.1 can load and run Pi 0.83.0 in a Windows utility process, survive stop/restart, and keep the token value outside the renderer. The current Electron 28.3.3 / Node 18.18.2 baseline is explicitly unsupported by Pi and must be upgraded before production worker integration. No renderer code can connect directly to the Pi worker.
 
-### 4.2 Authority boundaries
+### 4.2 First-cutover authority boundaries
 
 | Concern | Authority |
 |---|---|
@@ -116,6 +120,25 @@ Development may launch the same Pi worker with Node directly. The Phase 0 Spike 
 | UI projection | canonical Agent events |
 
 Pi never receives provider API keys, arbitrary host paths, executable tool handlers, or permission authority.
+
+### 4.3 Post-replacement control-plane horizon
+
+After the Pi replacement is accepted, the long-term boundary becomes:
+
+```mermaid
+flowchart TD
+    UI["Electron Workbench"] <-->|"agent.client.v2"| HOST["TypeScript Agent Host"]
+    HOST --> STORE["Agent SQLite journal · snapshots · outbox"]
+    HOST --> PI["pi-agent-core loop"]
+    HOST --> ORCH["Goal · Phase · WorkUnit reducers"]
+    HOST <-->|"agent.platform.service.v1"| PY["Python Capability Plane"]
+    PY --> MODEL["Model/provider broker"]
+    PY --> TOOL["Canonical Tool Gateway"]
+    PY --> WORKSPACE["Workspace · policy · artifacts"]
+    PY --> AI["Training · inference · RAG · GPU"]
+```
+
+This is not a second runtime running beside the Python Agent host. Migration permits read-only shadow reduction, then transfers an exclusive Agent-store writer lease. Before transfer Python writes Agent state; after transfer TypeScript writes Agent state. Python capability services remain independently validating authorities for every requested operation.
 
 ## 5. Runtime protocol
 

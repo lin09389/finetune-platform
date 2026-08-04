@@ -16,7 +16,9 @@ The local Pi repository exposes a small, tested model/tool loop with steering, f
 
 Evaluate `@earendil-works/pi-agent-core` as the Build Agent's model/tool iteration kernel, then adopt it and remove DeepAgents/LangGraph only after the feasibility and parity gates below pass.
 
-Run Pi in a supervised Node sidecar. Keep the Python platform authoritative for session lifecycle, Workspace authority, model/provider access, tool policy and execution, approvals, Goal Plan, Phase, WorkUnits, persistence, and public events.
+Run Pi in a supervised Node sidecar. For this ADR's replacement cutover, keep the Python platform authoritative for session lifecycle, Workspace authority, model/provider access, tool policy and execution, approvals, Goal Plan, Phase, WorkUnits, persistence, and public events.
+
+A later Agent-only TypeScript control-plane migration is governed separately by ADR-0016. It is not part of accepting this ADR and cannot begin before DeepAgents removal. Python remains the long-term capability plane for models, tools, Workspace policy, training, inference, RAG, and GPU work.
 
 Use two versioned bidirectional WebSocket protocols:
 
@@ -67,9 +69,9 @@ Rejected because their session, extension, permission, and transport assumptions
 
 Rejected because it creates an untracked fork of the algorithm and forfeits upstream tests and fixes.
 
-### Rewrite the whole control plane in TypeScript
+### Rewrite the whole control plane in TypeScript immediately
 
-Rejected because Tool Gateway, Workspace, training, models, and durable orchestration are mature Python capabilities.
+Rejected because it couples this runtime replacement to mature Tool Gateway, Workspace, training, model, and durability capabilities. ADR-0016 permits a later gradual migration of the Agent-only host while retaining those Python services.
 
 ## Conditional Supersession
 
@@ -92,6 +94,7 @@ Rejected because Tool Gateway, Workspace, training, models, and durable orchestr
 - Runtime events, public projections, approval/outbox facts, and session status changes commit through one platform unit of work.
 - File restoration requires a durable mutation ledger; coding-diff evidence alone is not a restore mechanism.
 - ADR-0011 remains Accepted until the final acceptance record authorizes this ADR to become Accepted.
+- ADR-0016 remains Proposed and post-cutover; accepting this ADR does not transfer Agent journal ownership to TypeScript.
 
 ## References
 
@@ -100,5 +103,6 @@ Rejected because Tool Gateway, Workspace, training, models, and durable orchestr
 - `docs/adr/0001-agent-session-as-primary-agent-runtime.md`
 - `docs/adr/0012-platform-owned-orchestration-around-deepagents.md`
 - `docs/adr/0013-use-typed-work-units-for-controlled-build-orchestration.md`
+- `docs/adr/0016-migrate-agent-control-plane-to-typescript.md`
 - `C:/Users/JHJ/Desktop/pi/packages/agent/src/agent-loop.ts`
 - `C:/Users/JHJ/Desktop/pi/packages/agent/docs/durable-harness.md`

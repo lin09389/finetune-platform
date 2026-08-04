@@ -4,7 +4,7 @@
 
 **Goal:** Replace the complete DeepAgents/LangGraph Build execution path with a Pi-based runtime only after durable recovery, security, Windows packaging, and product-parity gates are proven.
 
-**Architecture:** Python remains the authority for sessions, models, tools, approvals, orchestration, persistence, and public events. A supervised Node worker runs only the low-level Pi model/tool loop, uses sequential tool execution, and communicates through a strict internal WebSocket protocol. Workbench later moves to a separate bidirectional WebSocket protocol after the backend no-tool, read-only, mutation-ledger, and durable-HITL gates pass.
+**Architecture:** The first cutover keeps Python authoritative for sessions, models, tools, approvals, orchestration, persistence, and public events while a supervised TypeScript worker runs the Pi loop. After DeepAgents removal and its acceptance gate, a second, independent migration moves the Agent-only control plane to TypeScript by durable slice. Python remains the capability plane for model access, Tool Gateway, Workspace policy, training, inference, RAG, and GPU work. The Agent journal always has exactly one writer; Python and TypeScript never dual-write authoritative session state.
 
 **Tech Stack:** Python 3.11, FastAPI WebSocket, Pydantic v2, SQLite, TypeScript/Node, `@earendil-works/pi-agent-core` 0.83.x, Electron, React 18, pytest, Vitest.
 
@@ -17,11 +17,13 @@
 - Build only. Train/Hybrid Agent creation stays disabled during migration; standalone training remains untouched.
 - A session uses exactly one loop. Never nest or simultaneously run Pi and DeepAgents for one session.
 - Pi starts with `toolExecution: "sequential"`. Parallel execution is deferred.
-- Python is the sole runtime-token issuer/verifier and the sole durable fact source.
+- Through Task 15, Python is the sole runtime-token issuer/verifier and the sole durable fact source. Task 20 may transfer only the Agent-store writer under ADR-0016's exclusive handoff.
 - Every accepted command is committed before acknowledgement through one runtime UnitOfWork.
 - No mutating tool is enabled before the mutation ledger and durable approval resume pass.
 - No frontend protocol rewrite begins before Tasks 4–7 pass.
 - Pi stays opt-in until Task 13 acceptance. Default cutover and session clearing happen only in Task 14.
+- Tasks 16–20 are a separate post-DeepAgents migration. They do not begin before Task 15 acceptance.
+- TypeScript control-plane migration uses replay parity and an explicit exclusive-writer handoff. Shadow readers may compare state; shadow writers are forbidden.
 - Each task follows TDD, focused regression, `git diff --check`, and an atomic commit.
 - Use `C:\Users\JHJ\Desktop\pi` as a read-only upstream reference; do not copy Pi Coding Agent, Pi Server, JSONL authority, permissions, or extension execution.
 
@@ -80,6 +82,8 @@ git commit -m "test(agent): prove pi runtime feasibility"
 
 ### Task 1: Freeze provider-neutral runtime and wire contracts
 
+**Status:** Completed and hardened by `3483e2a`, `2a20c8e`, `37b9782`, and `618f68a`. Python and TypeScript share strict `agent.pi.runtime.v1` fixtures, reject unsafe integers/non-finite values/unknown fields, and keep runtime tokens outside DTOs.
+
 **Files:**
 - Create: `server/agent_runtime/__init__.py`
 - Create: `server/agent_runtime/contracts.py`
@@ -116,6 +120,8 @@ git commit -m "feat(agent): define pi runtime contracts"
 ```
 
 ### Task 2: Add one runtime UnitOfWork, journal, snapshots, and outbox
+
+**Status:** Completed and reviewed by `976ff2f` and `8e0013a`. Migration 017, atomic journal writes, snapshots, queue/invocation/approval facts, projections, and recovery guards are in place.
 
 **Files:**
 - Create: `server/agent_runtime/repository.py`
@@ -156,6 +162,8 @@ git commit -m "feat(agent): add atomic pi runtime journal"
 ## Milestone 2 — Worker, model stream, and read-only Build
 
 ### Task 3: Build and supervise the Pi worker and model broker
+
+**Status:** Completed in three reviewed slices. Task 3A/3B established the Electron 39.1.0 utility worker, authenticated loopback WebSocket, lifecycle supervision, package policy, and transport hardening (`df0184c`, `108400a`, `be80d77`, `52f5af3`). Task 3C added the Python-authoritative model broker and real Pi `AssistantMessageEventStream` bridge (`1c49a1c`), followed by journal replay after post-commit transport loss and event-loop-safe repository access (`6fbc115`). `runtime.start_turn` and `tool.invoke` remain disabled until Task 4.
 
 **Files:**
 - Modify: `package.json`
@@ -634,9 +642,45 @@ git add -A
 git commit -m "refactor(agent): remove deepagents runtime"
 ```
 
+## Milestone 6 — TypeScript Agent control plane, without dual authority
+
+This milestone begins only after Task 15 is accepted. It is not required for the Pi replacement itself. Each task has an independent rollback point and preserves Python capability services.
+
+### Task 16: Freeze service boundaries and prove cross-language replay parity
+
+Create `agent.platform.service.v1` contracts for model sampling, canonical tool execution, Workspace authorization, policy decisions, and artifact access. Port the Agent runtime reducer to TypeScript as a read-only shadow and replay the same versioned journal fixtures through Python and TypeScript. State, terminal status, queues, approvals, and public projections must be byte-equivalent after normalization. No production writer changes in this task.
+
+Acceptance: differential fixtures cover snapshots, gaps, duplicates, approval suspension, steering/follow-up, cancellation, mutation unknown-outcome, and corrupt input. Unknown fields and versions fail closed on both sides.
+
+### Task 17: Add the TypeScript durable store behind an exclusive-writer lease
+
+Implement the Agent-only SQLite journal, snapshots, outbox, idempotency keys, and migrations in TypeScript. Add a process-scoped exclusive-writer lease and startup refusal when Python owns the Agent store. Run copy/replay verification against a disposable database; do not point both implementations at the live database.
+
+Acceptance: failure injection proves command + journal + status + approval/outbox atomicity; crash recovery and duplicate commands match the Python reference; a second writer cannot start.
+
+### Task 18: Move session host, queues, and approval orchestration to TypeScript
+
+Move Build session lifecycle, runtime binding, steering/follow-up queues, cancellation, snapshot scheduling, and approval suspension/resolution to the TypeScript host. Python returns policy/tool/model decisions through strict internal service calls but does not write Agent state. Provider credentials and unrestricted host paths remain outside the TypeScript process.
+
+Acceptance: one-session-one-runtime, exact approval resume, bounded queues, restart recovery, and secret non-disclosure pass with Python Agent writes disabled.
+
+### Task 19: Port deterministic Goal/Phase/WorkUnit orchestration
+
+Port only deterministic orchestration and its versioned schemas. Goal planning model calls still use the Python model service; TypeScript owns the resulting Goal Plan, Phase, and WorkUnit state transitions. Run Python/TypeScript trace parity before switching ownership. The orchestration layer never chooses the next model tool call.
+
+Acceptance: retry budgets, phase boundaries, immutable scopes, child concurrency, terminal handling, and recovery produce the same canonical facts.
+
+### Task 20: Move `agent.client.v2` and cut over the Agent host
+
+Terminate the Workbench WebSocket in the TypeScript Agent host, retain narrow authenticated Python service protocols, back up the Agent database, acquire the TypeScript writer lease, replay/verify state, and switch atomically. Remove Python Agent-session writers only after clean-desktop restart, approval, mutation/restore, steering, and delivery smoke tests pass.
+
+Acceptance: renderer cannot access runtime/service secrets; reconnect/resync and backpressure remain correct; rollback restores the Python-host backup without mixed writers. Record the result before accepting ADR-0016.
+
 ## Final rollback policy
 
 Before Task 14, DeepAgents remains the default and Pi is opt-in. After Task 14, rollback uses the preserved Git branch and timestamped database backup; there is intentionally no mixed-runtime production mode. Task 15 starts only after a successful clean-desktop smoke run on the cutover state.
+
+Tasks 16–20 have a second rollback boundary. Before Task 20, Python remains the sole Agent-store writer. Task 20 transfers the writer lease only after backup and replay parity; rollback stops the TypeScript host before restoring Python ownership. Running both writers is never a rollback strategy.
 
 ## Deferred work
 
