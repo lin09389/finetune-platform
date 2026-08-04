@@ -27,8 +27,9 @@ if TYPE_CHECKING:
     from agent_session.service import AgentSessionService
 
 SAVED_CLOUD_PROVIDER_PRIORITY = ("deepseek", "openrouter", "openai")
-_CALLER_METADATA_KEYS = frozenset({"orchestration_mode"})
+_CALLER_METADATA_KEYS = frozenset({"orchestration_mode", "runtime_provider"})
 _ORCHESTRATION_MODES = frozenset({"legacy", "shadow", "controlled"})
+_RUNTIME_PROVIDERS = frozenset({"deepagents", "pi"})
 cloud_provider_repository = CloudProviderRepository(secure_storage)
 
 
@@ -54,13 +55,18 @@ class SessionLifecycleService:
         ``session_tool_trust`` to turn a policy ``ask`` into an allow.
         """
         raw = dict(raw_metadata or {})
+        safe: dict[str, Any] = {}
         mode = raw.get("orchestration_mode")
-        if not isinstance(mode, str):
-            return {}
-        normalized = mode.strip().lower()
-        if normalized not in _ORCHESTRATION_MODES:
-            return {}
-        return {"orchestration_mode": normalized}
+        if isinstance(mode, str):
+            normalized = mode.strip().lower()
+            if normalized in _ORCHESTRATION_MODES:
+                safe["orchestration_mode"] = normalized
+        provider = raw.get("runtime_provider")
+        if isinstance(provider, str):
+            normalized_provider = provider.strip().lower()
+            if normalized_provider in _RUNTIME_PROVIDERS:
+                safe["runtime_provider"] = normalized_provider
+        return safe
 
     def create_session(self, request: AgentSessionCreate, user_id: str | None = None) -> AgentSessionResponse:
         project_path, workspace_id = resolve_agent_workspace(

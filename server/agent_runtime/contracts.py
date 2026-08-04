@@ -391,6 +391,24 @@ class TurnRequest(RuntimeDomainModel):
     sequence: NonNegativeSequence
     attempt: PositiveAttempt = 1
     requested_at: UtcDateTime
+    # The provider-neutral command carries only the Pi-safe turn image.  It
+    # never carries provider credentials or host paths; model selection stays
+    # server-authoritative and the tool schemas are the already-projected
+    # canonical read-only catalog.
+    model_ref: NonEmptyId = "server-authoritative-model"
+    system_prompt: OptionalInlineText = None
+    tools: JsonObjectTuple = ()
+
+    @field_serializer("tools")
+    def serialize_tools(self, value: tuple[FrozenJsonObject, ...]) -> list[JsonValue]:
+        return [thaw_json(item) for item in value]
+
+    @model_validator(mode="after")
+    def reject_oversized_tool_schemas(self) -> TurnRequest:
+        for index, tool in enumerate(self.tools):
+            if json_utf8_byte_length(tool) > MAX_INLINE_TEXT_BYTES:
+                raise ValueError(f"tools[{index}] exceeds inline bound")
+        return self
 
 
 class ModelRequest(RuntimeDomainModel):

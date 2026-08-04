@@ -1,0 +1,329 @@
+"""Pi Build's bounded bridge to the canonical, Python-owned Tool Gateway.
+
+The Electron worker receives only JSON Schemas and canonical tool names.  It
+never receives a project path, a handler, or a policy decision.  Every actual
+read/search/Git-read operation therefore comes back through this module and
+the existing in-process gateway.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final
+
+from tool_platform.adapters.deepagents import DeepAgentsEnforcementCapability
+from tool_platform.builtins import platform_builtin_registry_singleton
+from tool_platform.builtins.filesystem import make_filesystem_handlers
+from tool_platform.builtins.git import make_git_handlers
+from tool_platform.gateway import ToolGateway
+from tool_platform.models import ToolInvocation, thaw_json_object
+from tool_platform.policy import ToolPolicyFacts
+from tool_platform.taxonomy import ToolKind
+
+from .contracts import (
+    MAX_INLINE_TEXT_BYTES,
+    CanonicalToolInvocation,
+    CanonicalToolResult,
+)
+from .repository import sanitize_public_payload
+
+PI_READ_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
+    "workspace.ls",
+    "workspace.read_file",
+    "workspace.glob",
+    "workspace.grep",
+    "git.status",
+    "git.diff",
+    "git.log",
+)
+_PI_READ_ONLY_TOOL_SET: Final[frozenset[str]] = frozenset(PI_READ_ONLY_TOOL_NAMES)
+_PI_MUTATING_KINDS: Final[frozenset[ToolKind]] = frozenset(
+    {
+        ToolKind.WRITE,
+        ToolKind.EDIT,
+        ToolKind.EXECUTE,
+    }
+)
+_MAX_SAFE_ERROR_BYTES: Final[int] = 2_000
+
+
+@dataclass(frozen=True, slots=True)
+class PiToolProjection:
+    """The exact tool image sent to one Pi Agent instance."""
+
+    tool_names: tuple[str, ...]
+    schemas: tuple[dict[str, Any], ...]
+    blocked: bool = False
+    reason: str | None = None
+
+
+def _metadata(session_or_metadata: Mapping[str, Any]) -> Mapping[str, Any]:
+    raw_metadata = session_or_metadata.get("metadata")
+    if isinstance(raw_metadata, Mapping):
+        return raw_metadata
+    return session_or_metadata
+
+
+def _projection_metadata(metadata: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    # A phase boundary may tighten a broader session projection; choosing it
+    # first ensures a blocked/empty phase can never be widened by stale caller
+    # metadata.
+    for key in ("phase_tool_projection", "pi_tool_projection", "tool_projection"):
+        raw = metadata.get(key)
+        if isinstance(raw, Mapping):
+            return raw
+    return None
+
+
+def _requested_names(raw: object) -> tuple[str, ...] | None:
+    if not isinstance(raw, Sequence) or isinstance(raw, str | bytes | bytearray):
+        return None
+    return tuple(str(item).strip() for item in raw if str(item).strip())
+
+
+def _schema_for(definition: Any) -> dict[str, Any]:
+    schema = definition.input_model.model_json_schema()
+    return {
+        "name": definition.meta.canonical_name,
+        "description": definition.meta.description,
+        "parameters": schema,
+    }
+
+
+def compile_pi_tool_projection(session_or_metadata: Mapping[str, Any]) -> PiToolProjection:
+    """Compile a fail-closed, read-only tool image.
+
+    An explicit blocked projection or an explicit empty allow-list is never
+    replaced by the default read-only image.  Unknown selectors are ignored,
+    which makes a malformed/foreign projection shrink rather than expand.
+    """
+
+    metadata = _metadata(session_or_metadata)
+    task_mode = str(metadata.get("task_mode") or "build").strip().lower()
+    if task_mode in {"train", "hybrid"}:
+        return PiToolProjection((), (), blocked=True, reason="pi_build_only")
+
+    raw_projection = _projection_metadata(metadata)
+    if raw_projection is not None:
+        application = str(raw_projection.get("application") or "").strip().lower()
+        if application == "blocked":
+            return PiToolProjection((), (), blocked=True, reason="projection_blocked")
+        if application == "none":
+            return PiToolProjection((), (), blocked=True, reason="projection_empty")
+        if application not in {"", "controlled", "shadow", "next_runtime_contract"}:
+            return PiToolProjection((), (), blocked=True, reason="projection_invalid")
+        if "allowed_tools" in raw_projection:
+            selectors = _requested_names(raw_projection.get("allowed_tools")) or ()
+        elif "allowed_names" in raw_projection:
+            selectors = _requested_names(raw_projection.get("allowed_names")) or ()
+        else:
+            selectors = ()
+    elif "pi_allowed_tools" in metadata:
+        # This key is intentionally explicit; generic caller metadata is not
+        # treated as authority for a Pi projection.
+        selectors = _requested_names(metadata.get("pi_allowed_tools")) or ()
+    else:
+        selectors = PI_READ_ONLY_TOOL_NAMES
+
+    registry = platform_builtin_registry_singleton()
+    selected: set[str] = set()
+    for selector in selectors:
+        definition = registry.resolve(selector)
+        if definition is None:
+            continue
+        canonical = definition.meta.canonical_name
+        if canonical not in _PI_READ_ONLY_TOOL_SET:
+            continue
+        if definition.meta.kind in _PI_MUTATING_KINDS:
+            continue
+        selected.add(canonical)
+    names = tuple(name for name in PI_READ_ONLY_TOOL_NAMES if name in selected)
+    definitions = {name: registry.resolve(name) for name in names}
+    schemas = tuple(_schema_for(definitions[name]) for name in names if definitions[name] is not None)
+    return PiToolProjection(names, schemas)
+
+
+def _bounded_output(value: Mapping[str, Any] | None) -> tuple[dict[str, Any] | None, str | None]:
+    if value is None:
+        return None, None
+    safe = sanitize_public_payload(dict(value))
+    if not isinstance(safe, dict):
+        safe = {"value": safe}
+    encoded = json.dumps(safe, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) <= MAX_INLINE_TEXT_BYTES:
+        return safe, encoded
+    # Task 4 deliberately has no result store.  Keep an explicit bounded
+    # inline envelope instead of leaking an unbounded tool result.
+    budget = MAX_INLINE_TEXT_BYTES - 128
+    text = encoded.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    bounded = {"truncated": True, "inline_text": text}
+    bounded_encoded = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+    return bounded, bounded_encoded
+
+
+def _safe_error(value: object, *, fallback: str) -> str:
+    raw = sanitize_public_payload(str(value))
+    text = raw if isinstance(raw, str) else fallback
+    encoded = text.encode("utf-8")[:_MAX_SAFE_ERROR_BYTES]
+    return encoded.decode("utf-8", errors="ignore") or fallback
+
+
+class PiToolBridge:
+    """One session-scoped canonical gateway adapter for Pi tool calls."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        projection: PiToolProjection,
+        gateway: ToolGateway,
+        facts: ToolPolicyFacts,
+    ) -> None:
+        self.session_id = session_id
+        self.projection = projection
+        self.gateway = gateway
+        self.facts = facts
+
+    @classmethod
+    def for_session(
+        cls,
+        session: Mapping[str, Any],
+        *,
+        project_root: str | Path | None = None,
+    ) -> PiToolBridge:
+        metadata = _metadata(session)
+        session_id = str(session.get("id") or session.get("session_id") or "").strip()
+        if not session_id:
+            raise ValueError("Pi tool bridge requires a session id")
+        if project_root is None:
+            workspace = metadata.get("workspace")
+            if isinstance(workspace, Mapping):
+                project_root = workspace.get("path")
+            project_root = project_root or metadata.get("project_path") or session.get("project_path")
+
+        handlers: dict[str, Any] = {}
+        if project_root:
+            try:
+                root = Path(str(project_root)).resolve()
+                if root.is_dir():
+                    handlers.update(make_filesystem_handlers(root))
+                    with suppress(OSError, ValueError):
+                        handlers.update(make_git_handlers(root))
+                    # A workspace can be readable before it is a Git checkout;
+                    # keep filesystem reads available while Git stays absent.
+            except (OSError, ValueError):
+                # The schema may still be projected, but execution will fail
+                # closed through the gateway's handler-missing path.
+                handlers = {}
+
+        projection = compile_pi_tool_projection(session)
+        facts = ToolPolicyFacts(
+            enforcement_status="controlled",
+            agent_id=str(session.get("agent_id") or "build"),
+            allowed_names=frozenset(projection.tool_names),
+            runtime_kind="agent_session",
+            # The canonical built-in catalog predates Pi and labels its
+            # required capability ``deepagents``.  This fact satisfies the
+            # catalog contract; it does not select or import the DeepAgents
+            # runtime loop.
+            enabled_capabilities=frozenset({"deepagents", "pi_runtime"}),
+        )
+        # Gateway events remain local diagnostic facts.  Public session events
+        # are emitted only by PiRuntimeProvider after a committed outbox write.
+        gateway = ToolGateway(
+            platform_builtin_registry_singleton(),
+            lambda _event: None,
+            handlers=handlers,
+        )
+        return cls(session_id=session_id, projection=projection, gateway=gateway, facts=facts)
+
+    @property
+    def schemas(self) -> tuple[dict[str, Any], ...]:
+        return self.projection.schemas
+
+    async def invoke(self, invocation: CanonicalToolInvocation) -> CanonicalToolResult:
+        completed_at = datetime.now(UTC)
+        if invocation.session_id != self.session_id:
+            return self._error_result(invocation, "session_mismatch", "tool session mismatch", completed_at)
+        if invocation.canonical_tool_name not in self.projection.tool_names:
+            return self._error_result(
+                invocation,
+                "tool_not_projected",
+                "tool is not enabled for this Pi turn",
+                completed_at,
+            )
+        try:
+            tool_invocation = ToolInvocation(
+                invocation_id=invocation.invocation_id,
+                tool_name=invocation.canonical_tool_name,
+                arguments=thaw_json_object(invocation.arguments),
+                session_id=invocation.session_id,
+                idempotency_key=invocation.idempotency_key,
+                requested_at=invocation.requested_at,
+            )
+            outcome = await self.gateway.invoke(
+                tool_invocation,
+                self.facts,
+                enforcement_capability=DeepAgentsEnforcementCapability.HIDDEN_AND_ENFORCED,
+            )
+        except Exception as exc:  # noqa: BLE001 - bridge is a safe protocol boundary
+            return self._error_result(
+                invocation,
+                "tool_bridge_error",
+                _safe_error(exc, fallback="tool execution failed"),
+                completed_at,
+            )
+
+        if outcome.status == "success" and outcome.result is not None:
+            output, inline_text = _bounded_output(outcome.result.output)
+            return CanonicalToolResult(
+                invocation_id=invocation.invocation_id,
+                tool_call_id=invocation.tool_call_id,
+                operation_id=invocation.operation_id,
+                session_id=invocation.session_id,
+                status="success",
+                inline_text=inline_text,
+                output=output,
+                completed_at=completed_at,
+            )
+        error = outcome.error
+        error_code = getattr(error, "code", None) or "tool_denied"
+        error_message = _safe_error(
+            getattr(error, "message", None) or error_code,
+            fallback="tool execution failed",
+        )
+        status = "cancelled" if outcome.status == "cancelled" else "error"
+        return self._error_result(invocation, str(error_code), error_message, completed_at, status=status)
+
+    @staticmethod
+    def _error_result(
+        invocation: CanonicalToolInvocation,
+        error_code: str,
+        error_message: str,
+        completed_at: datetime,
+        *,
+        status: str = "error",
+    ) -> CanonicalToolResult:
+        return CanonicalToolResult(
+            invocation_id=invocation.invocation_id,
+            tool_call_id=invocation.tool_call_id,
+            operation_id=invocation.operation_id,
+            session_id=invocation.session_id,
+            status=status,  # type: ignore[arg-type]
+            error_code=error_code[:200] or "tool_error",
+            error_message=error_message,
+            completed_at=completed_at,
+        )
+
+
+__all__ = [
+    "PI_READ_ONLY_TOOL_NAMES",
+    "PiToolBridge",
+    "PiToolProjection",
+    "compile_pi_tool_projection",
+]

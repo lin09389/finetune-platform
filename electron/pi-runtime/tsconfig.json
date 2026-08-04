@@ -14,5 +14,5 @@
     "sourceMap": false,
     "noEmitOnError": true
   },
-  "include": ["protocol.ts", "worker.ts", "session-runner.ts", "ws.d.ts"]
+  "include": ["protocol.ts", "worker.ts", "session-runner.ts", "turn-host.ts", "ws.d.ts"]
 }

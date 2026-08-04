@@ -52,6 +52,10 @@ class AgentSessionService:
         _ = processor
         self.repository = repository or AgentSessionRepository()
         self.model_call = model_call
+        # The app-owned Pi provider is injected by the private runtime route
+        # registration.  ``None`` is a hard-not-ready state for explicit Pi;
+        # it never selects the legacy DeepAgents runner.
+        self.pi_runtime_provider: Any | None = None
         self.agent_registry: Any = self._create_agent_registry()
         self.lifecycle = SessionLifecycleService(self)
         self.model_call_coordinator = ModelCallCoordinatorService(self)

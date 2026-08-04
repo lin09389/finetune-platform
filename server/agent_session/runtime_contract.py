@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +20,7 @@ from .work_unit import WorkUnitRunScope
 RuntimeKind = Literal["agent_session", "project_chat"]
 BackendMode = Literal["workspace", "project_chat_readonly"]
 OrchestrationMode = Literal["legacy", "shadow", "controlled"]
+RuntimeProvider = Literal["deepagents", "pi"]
 
 PLATFORM_IDENTITY_PROMPT = "你是 Finetune Platform 的代码 Agent。你需要先理解项目，再使用工具完成任务。"
 FILESYSTEM_PROMPT = (
@@ -42,6 +45,12 @@ EXECUTION_PROMPT = (
     "需要运行测试、安装依赖或调用 CLI 时，直接使用官方 sandbox execute 工具；"
     "命令本身不再走平台白名单，但高风险动作仍可能命中 HITL 人工审批。"
     "执行命令前优先说明意图，执行后根据 execute 输出继续判断。"
+)
+PI_BUILD_PROMPT = (
+    "你是 Finetune Platform 的 Pi Build Agent。"
+    "当前会话只允许使用平台投影的 canonical 只读工具（read/search/Git-read）；"
+    "不得写入文件、编辑文件、执行命令、启动进程或调用内置文件系统。"
+    "如果没有工具投影，直接基于用户消息回答。"
 )
 
 
@@ -179,6 +188,7 @@ class AgentRuntimeContract:
     phase_projection_application: Literal["none", "shadow", "next_runtime_contract", "blocked"] = "none"
     work_unit_scope: WorkUnitRunScope | None = None
     work_unit_allowed_tools: frozenset[str] | None = None
+    runtime_provider: RuntimeProvider = "deepagents"
 
     @classmethod
     def for_agent_session(
@@ -200,7 +210,10 @@ class AgentRuntimeContract:
         session_id = str(session.get("id"))
         project_path = str(session.get("project_path") or Path.cwd())
         metadata = dict(session.get("metadata") or {})
+        runtime_provider = resolve_runtime_provider(metadata)
         agent_id = str(session.get("agent_id") or "build")
+        if runtime_provider == "pi" and (agent_id != "build" or str(metadata.get("task_mode") or "build") != "build"):
+            raise ValueError("Pi runtime supports Build sessions only")
         agent = agent_registry.get(agent_id)
         validate_agent_launch(agent, agent_id, metadata)
         enabled_skill_sources = normalize_enabled_skill_sources(metadata.get("enabled_skill_sources"))
@@ -225,7 +238,7 @@ class AgentRuntimeContract:
             provider=str(session.get("provider") or ""),
             model=session.get("model"),
             runtime_kind="agent_session",
-            thread_id=f"agent_session:{session_id}:deepagents",
+            thread_id=f"agent_session:{session_id}:{runtime_provider}",
             checkpointer=True,
             agent_registry=agent_registry,
         )
@@ -250,11 +263,15 @@ class AgentRuntimeContract:
             session_id=session_id,
             project_path=project_path,
             model=model,
-            system_prompt=build_system_prompt(
-                agent_registry,
-                agent,
-                metadata=metadata,
-                model_delegation_enabled=model_delegation_enabled,
+            system_prompt=(
+                PI_BUILD_PROMPT
+                if runtime_provider == "pi"
+                else build_system_prompt(
+                    agent_registry,
+                    agent,
+                    metadata=metadata,
+                    model_delegation_enabled=model_delegation_enabled,
+                )
             ),
             memory=runtime_policy.memory_files,
             checkpointer=checkpointer,
@@ -281,6 +298,7 @@ class AgentRuntimeContract:
             phase_projection_application=phase_application,
             work_unit_scope=work_unit_scope,
             work_unit_allowed_tools=work_unit_allowed_tools,
+            runtime_provider=runtime_provider,
         )
 
     @classmethod
@@ -318,6 +336,7 @@ class AgentRuntimeContract:
             backend_mode=runtime_policy.execution_plan.backend_mode,
             graph_thread_id=runtime_policy.execution_plan.thread_id,
             runtime_policy=runtime_policy,
+            runtime_provider="deepagents",
         )
 
 
@@ -362,6 +381,23 @@ def resolve_orchestration_mode(metadata: dict[str, Any]) -> OrchestrationMode:
     except Exception:
         pass
     return "legacy"
+
+
+def resolve_runtime_provider(metadata: Mapping[str, Any] | None = None) -> RuntimeProvider:
+    """Resolve the explicit runtime opt-in without permitting fallback drift."""
+
+    values = dict(metadata or {})
+    raw = values.get("runtime_provider")
+    if raw is None:
+        raw = values.get("runtime")
+    if raw is None:
+        raw = os.environ.get("AGENT_RUNTIME_PROVIDER")
+    normalized = str(raw or "deepagents").strip().lower()
+    if normalized in {"", "deepagents"}:
+        return "deepagents"
+    if normalized == "pi":
+        return "pi"
+    raise ValueError("unknown agent runtime provider")
 
 
 def validate_agent_launch(agent: AgentDefinition | None, agent_id: str, metadata: dict[str, Any]) -> None:

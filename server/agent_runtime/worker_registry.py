@@ -36,12 +36,11 @@ DEFAULT_OUTBOUND_QUEUE_LIMIT: Final[int] = 64
 MAX_QUEUE_LIMIT: Final[int] = 4096
 WORKER_REPLACED_CLOSE_CODE: Final[int] = 4410
 
-UNIMPLEMENTED_FRAME_TYPES: Final[frozenset[FrameType]] = frozenset(
-    {
-        FrameType.RUNTIME_START_TURN,
-        FrameType.TOOL_INVOKE,
-    }
-)
+# Task 4 implements the Build turn host and the Python-owned tool bridge.  The
+# set remains exported for compatibility with Task 3C callers, but is empty:
+# unsupported future commands must fail through the direction/contract gates,
+# never by silently falling back to another runtime.
+UNIMPLEMENTED_FRAME_TYPES: Final[frozenset[FrameType]] = frozenset()
 RUNTIME_COMMAND_TYPES: Final[frozenset[FrameType]] = frozenset(
     {
         FrameType.RUNTIME_START_TURN,
@@ -436,6 +435,20 @@ class WorkerRegistry:
             raise WorkerNotReadyError("Pi worker is not schedulable")
         return registration
 
+    def require_any(self) -> WorkerRegistration:
+        """Select the sole live worker, failing closed on ambiguity."""
+
+        self.cleanup_stale()
+        with self._lock:
+            candidates = [
+                registration
+                for registration in self._registrations.values()
+                if registration.active and registration.schedulable
+            ]
+        if len(candidates) != 1:
+            raise WorkerNotReadyError("Pi runtime requires exactly one schedulable worker")
+        return candidates[0]
+
     def disconnect(self, runtime_instance_id: str, connection_id: str) -> bool:
         with self._lock:
             registration = self._registrations.get(str(runtime_instance_id))
@@ -558,9 +571,7 @@ class WorkerRegistry:
         except ValueError as exc:
             raise WorkerProtocolError("unknown runtime frame type") from exc
         if normalized in UNIMPLEMENTED_FRAME_TYPES:
-            raise WorkerNotReadyError(
-                "Task 3C/Task 4 runtime execution is not ready; frame was rejected"
-            )
+            raise WorkerNotReadyError("runtime frame is not implemented")
 
     def _require_journal_fact(self, frame: RuntimeFrame) -> None:
         repository = self.repository

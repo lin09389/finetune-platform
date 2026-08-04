@@ -224,6 +224,13 @@ class AgentRuntimeRepository:
             result = uow.append_runtime_event(**kwargs)
         return result
 
+    def append_tool_result(self, **kwargs: Any) -> RuntimeWriteResult:
+        """Atomically persist a terminal tool result and invocation status."""
+
+        with self.unit_of_work() as uow:
+            result = uow.append_tool_result(**kwargs)
+        return result
+
     def save_snapshot(
         self,
         *,

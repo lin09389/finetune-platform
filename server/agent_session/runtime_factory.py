@@ -23,6 +23,11 @@ class DeepAgentsRuntimeFactory:
     """Single bridge from Finetune Platform runtime contracts to DeepAgents."""
 
     def build(self, contract: AgentRuntimeContract) -> Any:
+        if contract.runtime_provider == "pi":
+            # Pi sessions are owned by the Python Pi provider and Electron
+            # turn host.  Refusing here prevents a stale DeepAgents caller
+            # from silently taking over an explicitly selected Pi session.
+            raise ValueError("Pi sessions must use the Pi runtime provider")
         patch_torch_pytree_for_transformers()
         from deepagents import create_deep_agent
 

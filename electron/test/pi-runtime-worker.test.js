@@ -88,7 +88,7 @@ function spawnWorker(url, extra = {}) {
     }, timeoutMs);
     listeners.push({ predicate, resolve: (value) => { clearTimeout(timeout); resolve(value); } });
   });
-  child.__output = () => ({ output, errorOutput });
+  child.__output = () => ({ output, errorOutput, statuses });
   return child;
 }
 
@@ -222,34 +222,87 @@ test('compiled Pi worker registers, heartbeats, reconnects, and closes without t
   assert.doesNotMatch(output.errorOutput, new RegExp(TOKEN));
 });
 
-test('compiled worker keeps turn/tool execution gated while accepting the model bridge direction', async (t) => {
-  let socketRef;
-  let modelSampleReceived = false;
+test('compiled worker runs a real no-tool Pi Build turn through the model broker', async (t) => {
+  let handshakeAccepted = false;
+  let modelSample;
+  let completed = false;
+  let toolInvokeCount = 0;
   const { server, url } = await localServer((socket) => {
-    socketRef = socket;
-    socket.once('message', () => {
-      socket.send(JSON.stringify({
-        type: 'runtime.handshake.accepted',
-        schema_version: 'agent.pi.runtime.handshake.v1',
-        runtime_instance_id: 'runtime-worker-test',
-        process_binding_id: 'process-worker-test',
-        protocol_version: 'agent.pi.runtime.v1',
-        capabilities: {
-          protocol_version: 'agent.pi.runtime.v1',
-          tool_execution: 'sequential',
-          supports_steering: true,
-          supports_followup: true,
-          supports_approval_resume: true,
-          supports_snapshots: true,
-        },
-      }));
-    });
     socket.on('message', (message) => {
-      try {
-        if (JSON.parse(message.toString()).type === 'model.sample') modelSampleReceived = true;
-      } catch (_error) {
-        // Handshake and model frames are validated by the worker under test.
+      const value = JSON.parse(message.toString());
+      if (value.type === 'runtime.handshake') {
+        handshakeAccepted = true;
+        socket.send(JSON.stringify({
+          type: 'runtime.handshake.accepted',
+          schema_version: 'agent.pi.runtime.handshake.v1',
+          runtime_instance_id: 'runtime-worker-test',
+          process_binding_id: 'process-worker-test',
+          protocol_version: 'agent.pi.runtime.v1',
+          capabilities: {
+            protocol_version: 'agent.pi.runtime.v1',
+            tool_execution: 'sequential',
+            supports_steering: true,
+            supports_followup: true,
+            supports_approval_resume: true,
+            supports_snapshots: true,
+          },
+        }));
+        setTimeout(() => socket.send(JSON.stringify({
+          schema_version: 'agent.pi.runtime.v1',
+          frame_id: 'start-frame-1',
+          correlation_id: 'operation-1',
+          session_id: 'session-1',
+          operation_id: 'operation-1',
+          sequence: 0,
+          type: 'runtime.start_turn',
+          sent_at: '2026-08-02T04:00:00Z',
+          payload: {
+            turn: {
+              contract_kind: 'command',
+              operation_id: 'operation-1',
+              session_id: 'session-1',
+              turn_id: 'turn-1',
+              idempotency_key: 'idempotency-1',
+              prompt_text: 'respond briefly',
+              sequence: 0,
+              attempt: 1,
+              requested_at: '2026-08-02T04:00:00Z',
+              model_ref: 'server-authoritative-model',
+              system_prompt: 'You are a bounded Build agent.',
+              tools: [],
+            },
+          },
+        })), 10);
+        return;
       }
+      if (value.type === 'model.sample') {
+        modelSample = value;
+        const request = value.payload.request;
+        socket.send(JSON.stringify({
+          schema_version: 'agent.pi.runtime.v1',
+          frame_id: 'broker-completion-1',
+          correlation_id: request.request_id,
+          session_id: request.session_id,
+          operation_id: request.operation_id,
+          sequence: 1,
+          type: 'model.completion',
+          sent_at: '2026-08-02T04:00:01Z',
+          payload: {
+            completion: {
+              contract_kind: 'result',
+              request_id: request.request_id,
+              operation_id: request.operation_id,
+              session_id: request.session_id,
+              stop_reason: 'stop',
+              assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'hello from broker' }] },
+              completed_at: '2026-08-02T04:00:01Z',
+            },
+          },
+        }));
+        return;
+      }
+      if (value.type === 'tool.invoke') toolInvokeCount += 1;
+      if (value.type === 'turn.completed') completed = true;
     });
   });
   t.after(() => server.close());
@@ -257,48 +310,203 @@ test('compiled worker keeps turn/tool execution gated while accepting the model 
   t.after(() => { if (!child.killed) child.kill(); });
   await child.__status((status) => status.type === 'ready');
 
-  child.stdin.write(JSON.stringify({ type: 'send-frame', frame: modelSampleMessage() }) + '\n');
   await new Promise((resolve, reject) => {
-    const deadline = Date.now() + 1_000;
+    const deadline = Date.now() + 3_000;
     const poll = () => {
-      if (modelSampleReceived) {
+      if (completed) {
         resolve();
         return;
       }
       if (Date.now() >= deadline) {
-        reject(new Error('worker did not send model.sample'));
+        reject(new Error(`Pi turn timeout handshake=${handshakeAccepted} sample=${JSON.stringify(modelSample)} statuses=${JSON.stringify(child.__output().statuses)} stderr=${child.__output().errorOutput}`));
         return;
       }
       setTimeout(poll, 10);
     };
     poll();
   });
+  assert.equal(handshakeAccepted, true);
+  assert.equal(modelSample.payload.request.tools.length, 0);
+  assert.equal(toolInvokeCount, 0);
+  child.stdin.write('{"type":"close"}\n');
+  await once(child, 'exit');
+});
 
-  child.stdin.write(JSON.stringify({ type: 'send-frame', frame: {
-    schema_version: 'agent.pi.runtime.v1',
-    frame_id: 'unsupported-frame',
-    correlation_id: 'unsupported-correlation',
-    session_id: 'session-1',
-    operation_id: 'operation-1',
-    sequence: 0,
-    type: 'runtime.start_turn',
-    sent_at: '2026-08-02T04:00:00Z',
-    payload: {
-      turn: {
-        contract_kind: 'command',
-        operation_id: 'operation-1',
-        session_id: 'session-1',
-        turn_id: 'turn-1',
-        idempotency_key: 'idempotency-1',
-        prompt_text: 'not ready',
-        sequence: 0,
-        attempt: 1,
-        requested_at: '2026-08-02T04:00:00Z',
-      },
-    },
-  } }) + '\n');
-  const rejected = await child.__status((status) => status.type === 'rejected');
-  assert.equal(rejected.code, 'PI_RUNTIME_NOT_READY');
+test('real Pi Agent routes a projected read tool through the Python RPC boundary', async (t) => {
+  let sampleCount = 0;
+  let invocation;
+  let completed = false;
+  const { server, url } = await localServer((socket) => {
+    socket.on('message', (message) => {
+      const value = JSON.parse(message.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify({
+          type: 'runtime.handshake.accepted',
+          schema_version: 'agent.pi.runtime.handshake.v1',
+          runtime_instance_id: 'runtime-worker-test',
+          process_binding_id: 'process-worker-test',
+          protocol_version: 'agent.pi.runtime.v1',
+          capabilities: {
+            protocol_version: 'agent.pi.runtime.v1',
+            tool_execution: 'sequential',
+            supports_steering: true,
+            supports_followup: true,
+            supports_approval_resume: true,
+            supports_snapshots: true,
+          },
+        }));
+        setTimeout(() => socket.send(JSON.stringify({
+          schema_version: 'agent.pi.runtime.v1',
+          frame_id: 'start-read-frame',
+          correlation_id: 'read-operation',
+          session_id: 'read-session',
+          operation_id: 'read-operation',
+          sequence: 0,
+          type: 'runtime.start_turn',
+          sent_at: '2026-08-02T04:00:00Z',
+          payload: {
+            turn: {
+              contract_kind: 'command',
+              operation_id: 'read-operation',
+              session_id: 'read-session',
+              turn_id: 'read-turn',
+              idempotency_key: 'read-start-key',
+              prompt_text: 'Read the README and summarize it.',
+              sequence: 0,
+              attempt: 1,
+              requested_at: '2026-08-02T04:00:00Z',
+              model_ref: 'server-authoritative-model',
+              system_prompt: 'Use only the projected canonical read tool.',
+              tools: [{
+                name: 'workspace.read_file',
+                description: 'Read one workspace file.',
+                parameters: {
+                  type: 'object',
+                  properties: { file_path: { type: 'string' } },
+                  required: ['file_path'],
+                  additionalProperties: false,
+                },
+              }],
+            },
+          },
+        })), 10);
+        return;
+      }
+      if (value.type === 'model.sample') {
+        sampleCount += 1;
+        const request = value.payload.request;
+        if (sampleCount === 1) {
+          socket.send(JSON.stringify({
+            schema_version: 'agent.pi.runtime.v1',
+            frame_id: 'read-tool-call-completion',
+            correlation_id: request.request_id,
+            session_id: request.session_id,
+            operation_id: request.operation_id,
+            sequence: 1,
+            type: 'model.completion',
+            sent_at: '2026-08-02T04:00:01Z',
+            payload: {
+              completion: {
+                contract_kind: 'result',
+                request_id: request.request_id,
+                operation_id: request.operation_id,
+                session_id: request.session_id,
+                stop_reason: 'toolUse',
+                assistant_message: {
+                  role: 'assistant',
+                  content: [{
+                    type: 'toolCall',
+                    id: 'read-call-1',
+                    name: 'workspace.read_file',
+                    arguments: { file_path: '/workspace/README.md' },
+                  }],
+                },
+                completed_at: '2026-08-02T04:00:01Z',
+              },
+            },
+          }));
+        } else {
+          socket.send(JSON.stringify({
+            schema_version: 'agent.pi.runtime.v1',
+            frame_id: 'read-final-completion',
+            correlation_id: request.request_id,
+            session_id: request.session_id,
+            operation_id: request.operation_id,
+            sequence: 1,
+            type: 'model.completion',
+            sent_at: '2026-08-02T04:00:02Z',
+            payload: {
+              completion: {
+                contract_kind: 'result',
+                request_id: request.request_id,
+                operation_id: request.operation_id,
+                session_id: request.session_id,
+                stop_reason: 'stop',
+                assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'README summary' }] },
+                completed_at: '2026-08-02T04:00:02Z',
+              },
+            },
+          }));
+        }
+        return;
+      }
+      if (value.type === 'tool.invoke') {
+        invocation = value.payload.invocation;
+        socket.send(JSON.stringify({
+          schema_version: 'agent.pi.runtime.v1',
+          frame_id: 'read-tool-result',
+          correlation_id: invocation.invocation_id,
+          session_id: invocation.session_id,
+          operation_id: invocation.operation_id,
+          sequence: 2,
+          type: 'tool.result',
+          sent_at: '2026-08-02T04:00:01Z',
+          payload: {
+            result: {
+              contract_kind: 'result',
+              invocation_id: invocation.invocation_id,
+              tool_call_id: invocation.tool_call_id,
+              operation_id: invocation.operation_id,
+              session_id: invocation.session_id,
+              status: 'success',
+              inline_text: 'README contents',
+              output: null,
+              result_ref: null,
+              error_code: null,
+              error_message: null,
+              completed_at: '2026-08-02T04:00:01Z',
+            },
+          },
+        }));
+        return;
+      }
+      if (value.type === 'turn.completed') completed = true;
+    });
+  });
+  t.after(() => server.close());
+  const child = spawnWorker(url);
+  t.after(() => { if (!child.killed) child.kill(); });
+  await child.__status((status) => status.type === 'ready');
+  await new Promise((resolve, reject) => {
+    const deadline = Date.now() + 3_000;
+    const poll = () => {
+      if (completed) {
+        resolve();
+        return;
+      }
+      if (Date.now() >= deadline) {
+        reject(new Error(`read tool turn timeout samples=${sampleCount} invocation=${JSON.stringify(invocation)}`));
+        return;
+      }
+      setTimeout(poll, 10);
+    };
+    poll();
+  });
+  assert.equal(sampleCount, 2);
+  assert.equal(invocation.canonical_tool_name, 'workspace.read_file');
+  assert.equal(invocation.arguments.file_path, '/workspace/README.md');
+  assert.doesNotMatch(JSON.stringify(invocation), /[A-Za-z]:[\\/]|\\\\|provider-secret|authorization/i);
+  child.stdin.write('{"type":"close"}\n');
   await once(child, 'exit');
 });
 

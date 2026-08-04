@@ -1,0 +1,691 @@
+"""Python-authoritative Pi Build turn provider.
+
+This module owns the small Task 4 control-plane adapter: commands are written
+to SQLite before they are queued, inbound tool calls become invocation facts
+before the canonical gateway runs, and gateway/model/lifecycle results are
+published only through committed runtime outbox rows.  It intentionally does
+not import or invoke the DeepAgents execution loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from agent_session.repository import AgentSessionRepository
+from agent_session.runtime_contract import PI_BUILD_PROMPT, resolve_runtime_provider
+
+from .contracts import (
+    CancellationRequest,
+    CancelReason,
+    CanonicalToolResult,
+    TurnRequest,
+)
+from .protocol import (
+    CancelFrame,
+    FrameType,
+    LifecyclePayload,
+    RuntimeFrame,
+    StartTurnFrame,
+    ToolErrorFrame,
+    ToolInvokeFrame,
+    ToolResultFrame,
+)
+from .repository import (
+    AgentRuntimeRepository,
+    RuntimeIdentityConflict,
+    sanitize_public_payload,
+)
+from .tool_bridge import PiToolBridge
+from .worker_registry import WorkerNotReadyError, WorkerRegistry
+
+
+class PiRuntimeError(RuntimeError):
+    """Safe, stable Pi provider error."""
+
+
+class PiRuntimeSelectionError(PiRuntimeError):
+    """The session is not an explicit, supported Pi Build session."""
+
+
+class PiRuntimeUnavailable(PiRuntimeError):
+    """The explicit Pi provider cannot currently reach a worker."""
+
+
+@dataclass(frozen=True, slots=True)
+class PiTurnHandle:
+    session_id: str
+    operation_id: str
+    turn_id: str
+    runtime_instance_id: str
+    tools: tuple[dict[str, Any], ...]
+
+
+_LIFECYCLE_TYPES: frozenset[FrameType] = frozenset(
+    {
+        FrameType.TURN_STARTED,
+        FrameType.TURN_COMPLETED,
+        FrameType.TURN_FAILED,
+        FrameType.MESSAGE_STARTED,
+        FrameType.MESSAGE_COMPLETED,
+        FrameType.TOOL_STARTED,
+        FrameType.TOOL_COMPLETED,
+        FrameType.QUEUE_ACCEPTED,
+        FrameType.QUEUE_CONSUMED,
+    }
+)
+_DEFAULT_PROVIDER: PiRuntimeProvider | None = None
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex}"
+
+
+def _safe_public(value: object) -> object:
+    return sanitize_public_payload(value)
+
+
+class PiRuntimeProvider:
+    """Durable Python control plane for explicit Pi Build sessions."""
+
+    def __init__(
+        self,
+        *,
+        registry: WorkerRegistry,
+        repository: AgentRuntimeRepository,
+        session_repository: AgentSessionRepository | None = None,
+        tool_bridge_factory: Callable[[Mapping[str, Any]], PiToolBridge] | None = None,
+        event_broadcast: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.registry = registry
+        self.repository = repository
+        self.session_repository = session_repository or AgentSessionRepository(repository.db_path)
+        self._tool_bridge_factory = tool_bridge_factory
+        self._event_broadcast = event_broadcast
+        self._bridges: dict[str, PiToolBridge] = {}
+        self._turns: dict[str, PiTurnHandle] = {}
+        self._completion_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+
+    def _session(self, session_id: str) -> dict[str, Any]:
+        session = self.session_repository.get_session(session_id)
+        if not isinstance(session, dict):
+            raise PiRuntimeSelectionError("Pi session was not found")
+        metadata = session.get("metadata") if isinstance(session.get("metadata"), Mapping) else {}
+        try:
+            provider = resolve_runtime_provider(metadata)
+        except ValueError as exc:
+            raise PiRuntimeSelectionError("session runtime provider is invalid") from exc
+        if provider != "pi" or str(session.get("agent_id") or "build") != "build":
+            raise PiRuntimeSelectionError("session is not an explicit Pi Build session")
+        if str(metadata.get("task_mode") or "build").strip().lower() != "build":
+            raise PiRuntimeSelectionError("Pi runtime supports Build sessions only")
+        return session
+
+    def _worker(self, session: Mapping[str, Any]):
+        metadata = session.get("metadata")
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        requested = str(metadata.get("pi_runtime_instance_id") or "").strip()
+        try:
+            return self.registry.require(requested) if requested else self.registry.require_any()
+        except WorkerNotReadyError as exc:
+            raise PiRuntimeUnavailable("Pi worker is not ready") from exc
+
+    def _bridge(self, session: Mapping[str, Any]) -> PiToolBridge:
+        session_id = str(session.get("id") or session.get("session_id") or "")
+        bridge = self._bridges.get(session_id)
+        if bridge is None:
+            if self._tool_bridge_factory is not None:
+                bridge = self._tool_bridge_factory(session)
+            else:
+                bridge = PiToolBridge.for_session(session)
+        self._bridges[session_id] = bridge
+        return bridge
+
+    def _publish_committed(self, session_id: str) -> None:
+        if self._event_broadcast is None:
+            return
+        with suppress(Exception):
+            self._event_broadcast(session_id)
+        # Fan-out failure leaves the committed row for the normal outbox retry
+        # path; it must never retry the provider turn.
+
+    async def start_turn(
+        self,
+        session_id: str,
+        prompt_text: str,
+        *,
+        system_prompt: str | None = None,
+        wait: bool = False,
+    ) -> PiTurnHandle | dict[str, Any]:
+        """Accept and send one Pi turn; the journal write precedes transport."""
+
+        session = self._session(session_id)
+        worker = self._worker(session)
+        bridge = self._bridge(session)
+        now = datetime.now(UTC)
+        operation_id = _new_id("pi-op")
+        turn_id = _new_id("pi-turn")
+        frame_id = _new_id("pi-start")
+        idempotency_key = _new_id("pi-start-key")
+        turn = TurnRequest(
+            operation_id=operation_id,
+            turn_id=turn_id,
+            session_id=session_id,
+            prompt_text=prompt_text,
+            idempotency_key=idempotency_key,
+            sequence=0,
+            requested_at=now,
+            model_ref="server-authoritative-model",
+            # Keep the Pi system prompt server-owned.  A caller-provided
+            # prompt must not smuggle host paths or control metadata into the
+            # utility worker's turn image.
+            system_prompt=PI_BUILD_PROMPT,
+            tools=tuple(bridge.schemas),
+        )
+        start = StartTurnFrame(
+            frame_id=frame_id,
+            correlation_id=turn_id,
+            session_id=session_id,
+            operation_id=operation_id,
+            sequence=0,
+            sent_at=now,
+            payload={"turn": turn},
+        )
+        binding_id = f"binding-{session_id}"
+        self.repository.bind_runtime(
+            session_id=session_id,
+            binding_id=binding_id,
+            runtime_version=worker.identity.runtime_version,
+            instance_id=worker.identity.instance_id,
+            process_binding_id=worker.identity.process_binding_id,
+            capabilities=worker.capabilities.model_dump(mode="json"),
+        )
+        public_event = {
+            "event_type": "turn.started",
+            "message": "Pi turn started",
+            "payload": {"turn_id": turn_id, "runtime": "pi", "tool_count": len(bridge.schemas)},
+        }
+        handle = PiTurnHandle(
+            session_id=session_id,
+            operation_id=operation_id,
+            turn_id=turn_id,
+            runtime_instance_id=worker.identity.instance_id,
+            tools=tuple(bridge.schemas),
+        )
+        completion_future = asyncio.get_running_loop().create_future()
+        # Register correlation before the first transport byte can be
+        # delivered.  This closes the API/worker fast-completion race.
+        self._turns[session_id] = handle
+        self._completion_futures[turn_id] = completion_future
+        try:
+            self.repository.accept_command(
+                session_id=session_id,
+                frame_id=frame_id,
+                operation_id=operation_id,
+                idempotency_key=idempotency_key,
+                operation_type=FrameType.RUNTIME_START_TURN.value,
+                payload={"turn": turn},
+                session_status="running",
+                public_event=public_event,
+            )
+            self._publish_committed(session_id)
+            # ``send_command`` verifies the exact committed journal/operation
+            # fact again immediately before queueing the frame.
+            self.registry.send_command(worker.identity.instance_id, start)
+        except Exception as exc:  # noqa: BLE001 - explicit Pi never falls back
+            self._turns.pop(session_id, None)
+            if not completion_future.done():
+                completion_future.set_result(
+                    {"turn_id": turn_id, "status": "failed", "detail": "worker_unavailable"}
+                )
+            self._record_transport_failure(
+                session_id=session_id,
+                operation_id=operation_id,
+                turn_id=turn_id,
+                reason="Pi worker is unavailable",
+            )
+            if isinstance(exc, PiRuntimeError):
+                raise
+            raise PiRuntimeUnavailable("Pi worker is unavailable") from exc
+
+        if wait:
+            return await self.wait_for_turn(handle)
+        return handle
+
+    async def wait_for_turn(self, handle: PiTurnHandle, *, timeout: float = 300.0) -> dict[str, Any]:
+        future = self._completion_futures.get(handle.turn_id)
+        if future is None:
+            future = asyncio.get_running_loop().create_future()
+            self._completion_futures[handle.turn_id] = future
+        try:
+            return await asyncio.wait_for(asyncio.shield(future), timeout=max(1.0, timeout))
+        finally:
+            if future.done():
+                self._completion_futures.pop(handle.turn_id, None)
+
+    async def run_turn(self, session_id: str, prompt_text: str, *, timeout: float = 300.0) -> dict[str, Any]:
+        handle = await self.start_turn(session_id, prompt_text)
+        assert isinstance(handle, PiTurnHandle)
+        return await self.wait_for_turn(handle, timeout=timeout)
+
+    async def cancel_turn(
+        self,
+        session_id: str,
+        *,
+        reason: CancelReason = CancelReason.USER,
+    ) -> None:
+        handle = self._turns.get(session_id)
+        if handle is None:
+            return
+        worker = self.registry.require(handle.runtime_instance_id)
+        now = datetime.now(UTC)
+        operation_id = _new_id("pi-cancel-op")
+        frame_id = _new_id("pi-cancel")
+        cancel = CancellationRequest(
+            operation_id=operation_id,
+            session_id=session_id,
+            target_operation_id=handle.operation_id,
+            reason=reason,
+            idempotency_key=_new_id("pi-cancel-key"),
+            requested_at=now,
+        )
+        frame = CancelFrame(
+            frame_id=frame_id,
+            correlation_id=handle.turn_id,
+            session_id=session_id,
+            operation_id=operation_id,
+            sequence=0,
+            sent_at=now,
+            payload={"cancel": cancel},
+        )
+        self.repository.accept_command(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            idempotency_key=cancel.idempotency_key,
+            operation_type=FrameType.RUNTIME_CANCEL.value,
+            payload={"cancel": cancel},
+            session_status="interrupted",
+            public_event={
+                "event_type": "turn.failed",
+                "message": "Pi turn cancelled",
+                "payload": {"turn_id": handle.turn_id, "status": "interrupted", "reason": "cancelled"},
+            },
+        )
+        self._publish_committed(session_id)
+        try:
+            self.registry.send_command(worker.identity.instance_id, frame)
+        except Exception as exc:  # noqa: BLE001 - durable interruption already exists
+            raise PiRuntimeUnavailable("Pi worker is unavailable") from exc
+
+    async def handle_frame(self, frame: RuntimeFrame, *, runtime_instance_id: str) -> None:
+        """Handle an authenticated worker frame after registry validation."""
+
+        if frame.type is FrameType.TOOL_INVOKE:
+            await self._handle_tool_invoke(frame, runtime_instance_id=runtime_instance_id)
+            return
+        if frame.type in _LIFECYCLE_TYPES:
+            await self._handle_lifecycle(frame, runtime_instance_id=runtime_instance_id)
+            return
+
+    async def handle_worker_disconnect(self, runtime_instance_id: str) -> None:
+        """Interrupt pending Pi work after transport loss without replaying it."""
+
+        for session_id, handle in list(self._turns.items()):
+            if handle.runtime_instance_id != runtime_instance_id:
+                continue
+            future = self._completion_futures.get(handle.turn_id)
+            if future is not None and future.done():
+                self._turns.pop(session_id, None)
+                continue
+            try:
+                self.repository.append_runtime_event(
+                    session_id=session_id,
+                    frame_id=_new_id("pi-disconnect"),
+                    operation_id=handle.operation_id,
+                    event_type="turn.failed",
+                    payload={
+                        "turn_id": handle.turn_id,
+                        "detail": "Pi worker disconnected",
+                        "runtime": "pi",
+                    },
+                    session_status="interrupted",
+                    public_event={
+                        "event_type": "turn.failed",
+                        "message": "Pi turn interrupted",
+                        "payload": {"turn_id": handle.turn_id, "status": "interrupted", "reason": "worker_lost"},
+                    },
+                )
+                self._publish_committed(session_id)
+                for invocation in self.repository.list_invocations(session_id):
+                    if invocation.get("turn_id") != handle.turn_id:
+                        continue
+                    if invocation.get("status") in {"success", "error", "cancelled"}:
+                        continue
+                    lost = CanonicalToolResult(
+                        invocation_id=str(invocation["invocation_id"]),
+                        tool_call_id=str(invocation["tool_call_id"]),
+                        operation_id=str(invocation["operation_id"]),
+                        session_id=session_id,
+                        status="error",
+                        error_code="worker_lost",
+                        error_message="Pi worker disconnected",
+                        completed_at=datetime.now(UTC),
+                    )
+                    self.repository.append_tool_result(
+                        session_id=session_id,
+                        frame_id=_new_id("pi-disconnect-tool"),
+                        operation_id=str(invocation["operation_id"]),
+                        result=lost.model_dump(mode="json"),
+                        public_event={
+                            "event_type": "tool.failed",
+                            "message": "Pi tool failed",
+                            "payload": {
+                                "invocation_id": str(invocation["invocation_id"]),
+                                "status": "error",
+                                "error_code": "worker_lost",
+                            },
+                        },
+                    )
+                    self._publish_committed(session_id)
+            except Exception:
+                # A committed terminal frame, if one raced the disconnect,
+                # remains authoritative.  Never retry a provider stream here.
+                pass
+            if future is not None and not future.done():
+                future.set_result(
+                    {"turn_id": handle.turn_id, "status": "interrupted", "detail": "worker_lost"}
+                )
+            self._turns.pop(session_id, None)
+
+    def _ensure_handle(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+        turn_id: str | None,
+        runtime_instance_id: str,
+    ) -> PiTurnHandle:
+        handle = self._turns.get(session_id)
+        if handle is not None:
+            if (
+                handle.runtime_instance_id != runtime_instance_id
+                or handle.operation_id != operation_id
+                or (turn_id is not None and handle.turn_id != turn_id)
+            ):
+                raise RuntimeIdentityConflict("Pi runtime correlation conflict")
+            return handle
+
+        # A restarted API process has no in-memory correlation maps.  Recover
+        # only a committed start command from the Task 2 journal; an unknown
+        # frame never creates a new session authority.
+        session = self._session(session_id)
+        command_turn: Mapping[str, Any] | None = None
+        for event in reversed(self.repository.list_journal(session_id)):
+            if (
+                str(event.get("operation_id") or "") == operation_id
+                and event.get("event_type") in {"turn.completed", "turn.failed"}
+            ):
+                raise RuntimeIdentityConflict("Pi turn is already terminal")
+            if event.get("event_type") != "runtime.command.accepted":
+                continue
+            if str(event.get("operation_id") or "") != operation_id:
+                continue
+            event_payload = event.get("payload")
+            command_payload = event_payload.get("payload") if isinstance(event_payload, Mapping) else None
+            candidate = command_payload.get("turn") if isinstance(command_payload, Mapping) else None
+            if isinstance(candidate, Mapping):
+                command_turn = candidate
+                break
+        if command_turn is None:
+            raise RuntimeIdentityConflict("Pi turn command is not durably known")
+        recovered_turn_id = str(command_turn.get("turn_id") or "").strip()
+        recovered_session_id = str(command_turn.get("session_id") or "").strip()
+        if (
+            not recovered_turn_id
+            or recovered_session_id != session_id
+            or (turn_id is not None and recovered_turn_id != turn_id)
+        ):
+            raise RuntimeIdentityConflict("Pi turn command correlation conflict")
+        bridge = self._bridge(session)
+        handle = PiTurnHandle(
+            session_id=session_id,
+            operation_id=operation_id,
+            turn_id=recovered_turn_id,
+            runtime_instance_id=runtime_instance_id,
+            tools=tuple(bridge.schemas),
+        )
+        self._turns[session_id] = handle
+        self._completion_futures.setdefault(
+            recovered_turn_id,
+            asyncio.get_running_loop().create_future(),
+        )
+        return handle
+
+    def _stored_tool_result(self, invocation_id: str) -> CanonicalToolResult | None:
+        invocation = self.repository.get_invocation(invocation_id)
+        if invocation is None or str(invocation.get("status") or "") not in {"success", "error", "cancelled"}:
+            return None
+        payload = invocation.get("payload")
+        result = payload.get("result") if isinstance(payload, Mapping) else None
+        if not isinstance(result, Mapping):
+            raise PiRuntimeError("durable Pi tool result is incomplete")
+        try:
+            return CanonicalToolResult.model_validate(result)
+        except Exception as exc:  # noqa: BLE001 - fail closed on corrupt facts
+            raise PiRuntimeError("durable Pi tool result is invalid") from exc
+
+    def _enqueue_tool_result(
+        self,
+        *,
+        runtime_instance_id: str,
+        frame: RuntimeFrame,
+        result: CanonicalToolResult,
+        sequence: int,
+    ) -> None:
+        out_frame_id = _new_id("pi-tool-result")
+        if result.status == "success":
+            outbound: RuntimeFrame = ToolResultFrame(
+                frame_id=out_frame_id,
+                correlation_id=result.invocation_id,
+                session_id=frame.session_id,
+                operation_id=result.operation_id,
+                sequence=sequence,
+                sent_at=datetime.now(UTC),
+                payload={"result": result},
+            )
+        else:
+            outbound = ToolErrorFrame(
+                frame_id=out_frame_id,
+                correlation_id=result.invocation_id,
+                session_id=frame.session_id,
+                operation_id=result.operation_id,
+                sequence=sequence,
+                sent_at=datetime.now(UTC),
+                payload={"result": result},
+            )
+        self.registry.enqueue_outbound(runtime_instance_id, outbound)
+
+
+    async def _handle_lifecycle(self, frame: RuntimeFrame, *, runtime_instance_id: str) -> None:
+        if frame.type not in _LIFECYCLE_TYPES:
+            return
+        payload = frame.payload
+        if not isinstance(payload, LifecyclePayload):
+            raise PiRuntimeError("invalid Pi lifecycle payload")
+        self._ensure_handle(
+            session_id=frame.session_id,
+            operation_id=frame.operation_id,
+            turn_id=payload.turn_id,
+            runtime_instance_id=runtime_instance_id,
+        )
+        safe_detail = _safe_public(payload.detail)
+        event_payload = {
+            "turn_id": payload.turn_id,
+            "message_id": payload.message_id,
+            "tool_call_id": payload.tool_call_id,
+            "detail": safe_detail,
+            "runtime": "pi",
+        }
+        event_payload = {key: value for key, value in event_payload.items() if value is not None}
+        session_status: str | None = None
+        if frame.type is FrameType.TURN_STARTED:
+            session_status = "running"
+        elif frame.type is FrameType.TURN_COMPLETED:
+            session_status = "completed"
+        elif frame.type is FrameType.TURN_FAILED:
+            session_status = "interrupted" if str(payload.detail or "").lower() == "cancelled" else "failed"
+        public_event = {
+            "event_type": frame.type.value,
+            "message": "Pi runtime event",
+            "payload": event_payload,
+        }
+        write = self.repository.append_runtime_event(
+            session_id=frame.session_id,
+            frame_id=frame.frame_id,
+            operation_id=frame.operation_id,
+            event_type=frame.type.value,
+            payload=event_payload,
+            session_status=session_status,
+            public_event=public_event,
+        )
+        self._publish_committed(frame.session_id)
+        if frame.type in {FrameType.TURN_COMPLETED, FrameType.TURN_FAILED}:
+            future = self._completion_futures.get(payload.turn_id or "")
+            if future is not None and not future.done():
+                future.set_result(
+                    {
+                        "turn_id": payload.turn_id,
+                        "status": "completed" if frame.type is FrameType.TURN_COMPLETED else "failed",
+                        "detail": safe_detail,
+                        "journal_sequence": write.journal["sequence"],
+                    }
+                )
+
+    async def _handle_tool_invoke(self, frame: RuntimeFrame, *, runtime_instance_id: str) -> None:
+        if not isinstance(frame, ToolInvokeFrame):
+            raise PiRuntimeError("invalid Pi tool invocation frame")
+        invocation = frame.payload.invocation
+        self._ensure_handle(
+            session_id=frame.session_id,
+            operation_id=invocation.operation_id,
+            turn_id=invocation.turn_id,
+            runtime_instance_id=runtime_instance_id,
+        )
+        bridge = self._bridges.get(frame.session_id)
+        if bridge is None:
+            raise PiRuntimeError("Pi tool bridge is unavailable")
+        invocation_payload = invocation.model_dump(mode="json")
+        self.repository.append_runtime_event(
+            session_id=frame.session_id,
+            frame_id=frame.frame_id,
+            operation_id=invocation.operation_id,
+            event_type="invocation.requested",
+            payload={"invocation": invocation_payload},
+            invocation=invocation_payload,
+            public_event={
+                "event_type": "tool.started",
+                "message": "Pi tool started",
+                "payload": {
+                    "turn_id": invocation.turn_id,
+                    "tool_call_id": invocation.tool_call_id,
+                    "canonical_tool_name": invocation.canonical_tool_name,
+                },
+            },
+        )
+        self._publish_committed(frame.session_id)
+        stored_result = self._stored_tool_result(invocation.invocation_id)
+        if stored_result is not None:
+            # A reconnect or API restart may redeliver a tool call after its
+            # terminal fact was already committed.  Replay that fact only;
+            # never execute the canonical handler twice.
+            invocation_row = self.repository.get_invocation(invocation.invocation_id) or {}
+            self._enqueue_tool_result(
+                runtime_instance_id=runtime_instance_id,
+                frame=frame,
+                result=stored_result,
+                sequence=int(invocation_row.get("sequence") or 0),
+            )
+            return
+        result = await bridge.invoke(invocation)
+        result_write = self.repository.append_tool_result(
+            session_id=frame.session_id,
+            frame_id=_new_id("pi-tool-result-fact"),
+            operation_id=invocation.operation_id,
+            result=result.model_dump(mode="json"),
+            public_event={
+                "event_type": "tool.completed" if result.status == "success" else "tool.failed",
+                "message": "Pi tool completed" if result.status == "success" else "Pi tool failed",
+                "payload": {
+                    "turn_id": invocation.turn_id,
+                    "tool_call_id": invocation.tool_call_id,
+                    "canonical_tool_name": invocation.canonical_tool_name,
+                    "status": result.status,
+                    "error_code": result.error_code,
+                },
+            },
+        )
+        self._publish_committed(frame.session_id)
+        # append_tool_result completed before this queue operation.  The
+        # worker can therefore never observe a result that SQLite did not.
+        self._enqueue_tool_result(
+            runtime_instance_id=runtime_instance_id,
+            frame=frame,
+            result=result,
+            sequence=int(result_write.journal["sequence"]),
+        )
+
+    def _record_transport_failure(self, *, session_id: str, operation_id: str, turn_id: str, reason: str) -> None:
+        try:
+            self.repository.append_runtime_event(
+                session_id=session_id,
+                frame_id=_new_id("pi-transport-failed"),
+                operation_id=operation_id,
+                event_type="turn.failed",
+                payload={"turn_id": turn_id, "detail": reason, "runtime": "pi"},
+                session_status="failed",
+                public_event={
+                    "event_type": "turn.failed",
+                    "message": "Pi turn failed",
+                    "payload": {"turn_id": turn_id, "status": "failed", "reason": "worker_unavailable"},
+                },
+            )
+            self._publish_committed(session_id)
+        except Exception:
+            # The original command remains the durable fact; do not mask the
+            # safe provider error with a secondary recovery write failure.
+            pass
+
+
+def set_default_pi_runtime_provider(provider: PiRuntimeProvider) -> None:
+    """Register the app-owned provider used by the session service facade."""
+
+    global _DEFAULT_PROVIDER
+    _DEFAULT_PROVIDER = provider
+
+
+def get_default_pi_runtime_provider(
+    repository: AgentRuntimeRepository | None = None,
+) -> PiRuntimeProvider | None:
+    provider = _DEFAULT_PROVIDER
+    if provider is None:
+        return None
+    if repository is not None and provider.repository.db_path != repository.db_path:
+        return None
+    return provider
+
+
+__all__ = [
+    "PiRuntimeError",
+    "PiRuntimeProvider",
+    "PiRuntimeSelectionError",
+    "PiRuntimeUnavailable",
+    "PiTurnHandle",
+    "get_default_pi_runtime_provider",
+    "set_default_pi_runtime_provider",
+]

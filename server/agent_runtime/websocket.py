@@ -27,7 +27,8 @@ from core.config import settings
 
 from .contracts import RuntimeCapabilities, RuntimeIdentity
 from .model_broker import ModelBroker
-from .protocol import MAX_CONTROL_FRAME_BYTES, FrameType, ProtocolError, decode_frame
+from .pi_provider import PiRuntimeProvider, set_default_pi_runtime_provider
+from .protocol import MAX_CONTROL_FRAME_BYTES, FrameType, ProtocolError, RuntimeFrame, decode_frame
 from .repository import AgentRuntimeRepository
 from .worker_registry import (
     PI_RUNTIME_VERSION,
@@ -87,6 +88,19 @@ _CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_followup",
         "supports_approval_resume",
         "supports_snapshots",
+    }
+)
+_LIFECYCLE_TYPES: Final[frozenset[FrameType]] = frozenset(
+    {
+        FrameType.TURN_STARTED,
+        FrameType.TURN_COMPLETED,
+        FrameType.TURN_FAILED,
+        FrameType.MESSAGE_STARTED,
+        FrameType.MESSAGE_COMPLETED,
+        FrameType.TOOL_STARTED,
+        FrameType.TOOL_COMPLETED,
+        FrameType.QUEUE_ACCEPTED,
+        FrameType.QUEUE_CONSUMED,
     }
 )
 _FORBIDDEN_HANDSHAKE_KEYS: Final[frozenset[str]] = frozenset(
@@ -273,6 +287,7 @@ def register_runtime_routes(
     registry: WorkerRegistry | None = None,
     internal_service_key: str | None = None,
     model_broker: ModelBroker | None = None,
+    runtime_provider: PiRuntimeProvider | None = None,
 ) -> WorkerRegistry:
     """Install private runtime routes and return the app-owned live registry."""
 
@@ -285,6 +300,30 @@ def register_runtime_routes(
         repository=runtime_repository,
         worker_registry=live_registry,
     )
+    outbox_consumer_id = f"pi-runtime-{uuid.uuid4().hex}"
+
+    def _broadcast_committed(session_id: str) -> int:
+        # Resolve the product event service lazily so route registration does
+        # not construct a second AgentSessionService.  Only the event service
+        # drains already-committed rows; it never receives worker callbacks.
+        try:
+            from api.agent_sessions import get_agent_session_service
+
+            service = get_agent_session_service()
+            return service.event_service.drain_committed_runtime_outbox(
+                runtime_repository,
+                consumer_id=outbox_consumer_id,
+                session_id=session_id,
+            )
+        except Exception:
+            return 0
+
+    live_runtime_provider = runtime_provider or PiRuntimeProvider(
+        registry=live_registry,
+        repository=runtime_repository,
+        event_broadcast=_broadcast_committed,
+    )
+    set_default_pi_runtime_provider(live_runtime_provider)
     expected_key = _configured_internal_key(internal_service_key)
     router = APIRouter()
 
@@ -377,6 +416,8 @@ def register_runtime_routes(
         await websocket.accept()
         registration = None
         model_tasks: set[asyncio.Task[None]] = set()
+        runtime_tasks: set[asyncio.Task[None]] = set()
+        runtime_frame_lock = asyncio.Lock()
         try:
             try:
                 message = await websocket.receive()
@@ -446,7 +487,8 @@ def register_runtime_routes(
                             runtime_instance_id,
                             raw,
                             connection_id=registration.connection_id,
-                            deliver_to_application=incoming.type is not FrameType.MODEL_SAMPLE,
+                            deliver_to_application=incoming.type
+                            not in {FrameType.MODEL_SAMPLE, FrameType.TOOL_INVOKE, *(_LIFECYCLE_TYPES)},
                         )
                         if incoming.type is FrameType.MODEL_SAMPLE:
                             task = asyncio.create_task(
@@ -462,6 +504,23 @@ def register_runtime_routes(
                                     done_task.result()
 
                             task.add_done_callback(_finish_model_task)
+                        elif incoming.type is FrameType.TOOL_INVOKE or incoming.type in _LIFECYCLE_TYPES:
+                            async def _handle_runtime_frame(frame: RuntimeFrame = incoming) -> None:
+                                async with runtime_frame_lock:
+                                    await live_runtime_provider.handle_frame(
+                                        frame,
+                                        runtime_instance_id=runtime_instance_id,
+                                    )
+
+                            task = asyncio.create_task(_handle_runtime_frame())
+                            runtime_tasks.add(task)
+
+                            def _finish_runtime_task(done_task: asyncio.Task[None]) -> None:
+                                runtime_tasks.discard(done_task)
+                                with suppress(asyncio.CancelledError, Exception):
+                                    done_task.result()
+
+                            task.add_done_callback(_finish_runtime_task)
                     except WorkerBackpressureError:
                         await _close(websocket, CLOSE_BACKPRESSURE)
                         break
@@ -482,6 +541,11 @@ def register_runtime_routes(
                     task.cancel()
                 if model_tasks:
                     await asyncio.gather(*model_tasks, return_exceptions=True)
+                for task in runtime_tasks:
+                    task.cancel()
+                if runtime_tasks:
+                    await asyncio.gather(*runtime_tasks, return_exceptions=True)
+                await live_runtime_provider.handle_worker_disconnect(runtime_instance_id)
         except WebSocketDisconnect:
             pass
         finally:
@@ -491,6 +555,7 @@ def register_runtime_routes(
     app.include_router(router)
     app.state.pi_worker_registry = live_registry
     app.state.pi_model_broker = live_model_broker
+    app.state.pi_runtime_provider = live_runtime_provider
     app.state.pi_runtime_bootstrap_path = BOOTSTRAP_PATH
     app.state.pi_runtime_websocket_path_template = WEBSOCKET_PATH_TEMPLATE
     return live_registry

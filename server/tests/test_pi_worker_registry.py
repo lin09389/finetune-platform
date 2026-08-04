@@ -371,7 +371,7 @@ def test_transport_rejects_frames_sent_in_the_wrong_direction() -> None:
         registry.enqueue_outbound("runtime-1", heartbeat())
 
 
-def test_transport_uses_strict_frame_codec_and_rejects_unready_turn_execution() -> None:
+def test_transport_uses_strict_frame_codec_and_allows_task4_turn_execution() -> None:
     registry = WorkerRegistry()
     worker = registry.bootstrap(identity=identity(), capabilities=RuntimeCapabilities())
     registry.register(
@@ -383,8 +383,7 @@ def test_transport_uses_strict_frame_codec_and_rejects_unready_turn_execution() 
     with pytest.raises(ProtocolError):
         registry.enqueue_inbound("runtime-1", b"{\"type\":\"unknown\"}")
 
-    with pytest.raises(WorkerNotReadyError, match="Task 3C/Task 4"):
-        registry.reject_unimplemented_type(FrameType.RUNTIME_START_TURN)
+    assert registry.reject_unimplemented_type(FrameType.RUNTIME_START_TURN) is None
 
 
 def test_command_send_requires_the_task_2_sqlite_journal(tmp_path: Path) -> None:

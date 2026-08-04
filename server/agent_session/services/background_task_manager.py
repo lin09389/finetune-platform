@@ -4,6 +4,8 @@ import asyncio
 import logging
 import threading
 import uuid
+from collections.abc import Mapping
+from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +26,7 @@ from agent_session.phase_tool_router import (
     bootstrap_build_phase_routing,
     compile_work_unit_tool_inputs,
 )
-from agent_session.runtime_contract import resolve_orchestration_mode
+from agent_session.runtime_contract import resolve_orchestration_mode, resolve_runtime_provider
 from agent_session.runtime_policy import build_agent_runtime_policy
 from agent_session.services.utils import ensure_failed_metadata
 from agent_session.state import ensure_session_state
@@ -68,6 +70,25 @@ class BackgroundTaskManagerService:
             and orchestration.get("status") == "active"
             and metadata.get(PHASE_BOUNDARY_DRIVER_KEY) == "typed_work_unit.v1"
         )
+
+    @staticmethod
+    def _is_pi_runtime(metadata: Mapping[str, Any]) -> bool:
+        try:
+            return resolve_runtime_provider(metadata) == "pi"
+        except ValueError as exc:
+            raise AgentConfigurationError("未知的 Agent runtime provider。") from exc
+
+    def _pi_runtime_provider(self):
+        from agent_runtime.pi_provider import get_default_pi_runtime_provider
+
+        provider = getattr(self.service, "pi_runtime_provider", None)
+        if provider is None:
+            provider = get_default_pi_runtime_provider(self.service.repository)
+        if provider is None:
+            # Pi was explicitly selected; this is a hard readiness failure,
+            # never permission to use the legacy DeepAgents runner.
+            raise AgentConfigurationError("Pi runtime worker is not ready; retry after the desktop runtime connects.")
+        return provider
 
     def _prepare_controlled_work_units(
         self,
@@ -374,7 +395,11 @@ class BackgroundTaskManagerService:
                     model=effective_model,
                     metadata=metadata,
                 )
-            if self.service.model_call is None and (not model_configured or not (effective_provider and effective_model)):
+            if (
+                not self._is_pi_runtime(metadata)
+                and self.service.model_call is None
+                and (not model_configured or not (effective_provider and effective_model))
+            ):
                 metadata["failure_kind"] = "configuration_error"
                 metadata["next_action"] = "configure_model"
                 metadata["background_run"] = False
@@ -401,6 +426,25 @@ class BackgroundTaskManagerService:
                 content=request.content,
                 payload={"role": "user", "source": "prompt", "prompt_id": prompt_id},
             )
+            if self._is_pi_runtime(metadata):
+                metadata["runtime_provider"] = "pi"
+                metadata["runtime"] = "pi"
+                metadata["pi_thread_id"] = f"agent_session:{session_id}:pi"
+                session = self.service.state_machine.mark_running(
+                    session_id,
+                    provider=effective_provider,
+                    model=effective_model,
+                    metadata=metadata,
+                )
+                if background_tasks is not None:
+                    background_tasks.add_task(
+                        self._run_pi_prompt_background,
+                        session_id,
+                        request,
+                        prompt_id,
+                    )
+                session["parts"] = repository.list_parts(session_id)
+                return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(session))
             policy = build_agent_runtime_policy(
                 agent=self.service.agent_registry.get(agent_id),
                 agent_id=agent_id,
@@ -566,11 +610,15 @@ class BackgroundTaskManagerService:
                 target=(
                     self._run_work_unit_thread_entry
                     if typed_work_units
+                    else self._run_pi_prompt_thread_entry
+                    if str(response.metadata.get("runtime_provider") or "") == "pi"
                     else self._run_prompt_thread_entry
                 ),
                 args=(
                     (session_id,)
                     if typed_work_units
+                    else (session_id, request, str(prompt_id))
+                    if str(response.metadata.get("runtime_provider") or "") == "pi"
                     else (session_id, request, str(prompt_id))
                 ),
                 name=f"agent-prompt-{session_id}",
@@ -623,12 +671,44 @@ class BackgroundTaskManagerService:
             session.get("provider"),
             session.get("model"),
         )
-        if self.service.model_call is None and (not configured or not (provider and model)):
+        if (
+            not self._is_pi_runtime(metadata)
+            and self.service.model_call is None
+            and (not configured or not (provider and model))
+        ):
             status = self.service.lifecycle.get_model_configuration_status(provider, model, configured)
             raise AgentConfigurationError(str(status["message"] or "Agent 模型未配置：请先在模型运行/Agent 工作台选择 provider 和 model。"))
         if provider != session.get("provider") or model != session.get("model"):
             repository.update_session(session_id, provider=provider, model=model, metadata=metadata)
             session = repository.get_session(session_id) or session
+
+        if self._is_pi_runtime(metadata):
+            metadata["runtime_provider"] = "pi"
+            metadata["runtime"] = "pi"
+            metadata["pi_thread_id"] = f"agent_session:{session_id}:pi"
+            self.service.state_machine.mark_running(
+                session_id,
+                provider=provider,
+                model=model,
+                metadata=metadata,
+            )
+            try:
+                await self._await_with_session_timeout(
+                    self._pi_runtime_provider().run_turn(session_id, request.content),
+                    label="Pi prompt",
+                )
+            except asyncio.CancelledError:
+                try:
+                    await self._pi_runtime_provider().cancel_turn(session_id)
+                finally:
+                    raise
+            except Exception as exc:
+                # Explicit Pi failures remain failures; this branch never
+                # invokes ``deepagents_runner`` as a recovery fallback.
+                return self.record_prompt_failure(session_id, exc)
+            result = repository.get_session(session_id) or session
+            result["parts"] = repository.list_parts(session_id)
+            return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(result))
 
         preparing_part = repository.add_part(
             session_id,
@@ -792,6 +872,29 @@ class BackgroundTaskManagerService:
                     if self._prompt_threads.get(session_id) is threading.current_thread():
                         self._prompt_threads.pop(session_id, None)
 
+    def _run_pi_prompt_thread_entry(self, session_id: str, request: AgentPromptRequest, prompt_id: str) -> None:
+        loop = asyncio.new_event_loop()
+        task: asyncio.Task[Any] | None = None
+        try:
+            asyncio.set_event_loop(loop)
+            task = loop.create_task(self._run_pi_prompt_background(session_id, request, prompt_id))
+            loop.run_until_complete(task)
+        except Exception:
+            logger.exception("Pi prompt background thread failed for session %s", session_id)
+        finally:
+            try:
+                pending = [pending_task for pending_task in asyncio.all_tasks(loop) if not pending_task.done()]
+                for pending_task in pending:
+                    pending_task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+                with self._prompt_tasks_lock:
+                    if self._prompt_threads.get(session_id) is threading.current_thread():
+                        self._prompt_threads.pop(session_id, None)
+
     def _run_work_unit_thread_entry(self, session_id: str) -> None:
         loop = asyncio.new_event_loop()
         task: asyncio.Task[Any] | None = None
@@ -892,6 +995,41 @@ class BackgroundTaskManagerService:
             with self._session_start_locks_lock:
                 self._session_start_locks.pop(session_id, None)
 
+    async def _run_pi_prompt_background(self, session_id: str, request: AgentPromptRequest, prompt_id: str) -> None:
+        loop = asyncio.get_running_loop()
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            with self._prompt_tasks_lock:
+                self._prompt_tasks[session_id] = (loop, current_task)
+        try:
+            if not self._is_active_prompt(session_id, prompt_id):
+                return
+            await self._await_with_session_timeout(
+                self._pi_runtime_provider().run_turn(session_id, request.content),
+                label="Pi prompt",
+            )
+            session = self.service.repository.get_session(session_id)
+            if session:
+                self.service.state_machine.clear_active_prompt(session_id, prompt_id)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await self._pi_runtime_provider().cancel_turn(session_id)
+            raise
+        except TimeoutError as exc:
+            if self._is_active_prompt(session_id, prompt_id):
+                self._record_session_timeout(session_id, exc)
+        except Exception as exc:
+            if self._is_active_prompt(session_id, prompt_id):
+                self.service.record_prompt_failure(session_id, exc)
+        finally:
+            self.service.recovery_service._clear_recovery_latch_for_prompt(session_id, prompt_id)
+            with self._prompt_tasks_lock:
+                record = self._prompt_tasks.get(session_id)
+                if record and record[1] is current_task:
+                    self._prompt_tasks.pop(session_id, None)
+            with self._session_start_locks_lock:
+                self._session_start_locks.pop(session_id, None)
+
     def _freeze_running_parts(
         self,
         session_id: str,
@@ -986,6 +1124,12 @@ class BackgroundTaskManagerService:
             return self.service.lifecycle.get_session(session_id)
 
         message = reason or "用户已中断 Agent 任务。"
+        is_pi = self._is_pi_runtime(dict(session.get("metadata") or {}))
+        if is_pi:
+            with suppress(Exception):
+                asyncio.run(self._pi_runtime_provider().cancel_turn(session_id))
+            # A durable session interruption below still prevents a
+            # DeepAgents fallback when transport cancellation is unavailable.
         self._cancel_prompt_task(session_id)
         if self._typed_work_unit_orchestration_active(
             dict(session.get("metadata") or {})
@@ -1011,19 +1155,20 @@ class BackgroundTaskManagerService:
             content=f"{message} 已停止继续调用模型和工具，当前 transcript 已保留。",
             payload={"summary": message, "interrupted": True, "failure_kind": "user_interrupted", "next_action": "rerun_prompt"},
         )
-        repository.add_event(
-            session_id,
-            "session_interrupted",
-            message,
-            {
-                "session_id": session_id,
-                "status": "interrupted",
-                "summary": message,
-                "interrupted": True,
-                "failure_kind": "user_interrupted",
-                "next_action": "rerun_prompt",
-            },
-        )
+        if not is_pi:
+            repository.add_event(
+                session_id,
+                "session_interrupted",
+                message,
+                {
+                    "session_id": session_id,
+                    "status": "interrupted",
+                    "summary": message,
+                    "interrupted": True,
+                    "failure_kind": "user_interrupted",
+                    "next_action": "rerun_prompt",
+                },
+            )
         return self.service.lifecycle.get_session(session_id)
 
     def _cancel_prompt_task(self, session_id: str) -> None:

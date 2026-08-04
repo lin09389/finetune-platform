@@ -390,6 +390,9 @@ function requireTurn(value: unknown, path: string): JsonObject {
       "sequence",
       "attempt",
       "requested_at",
+      "model_ref",
+      "system_prompt",
+      "tools",
     ]),
     path,
     new Set([
@@ -416,6 +419,15 @@ function requireTurn(value: unknown, path: string): JsonObject {
     sequence: requireSequence(value.sequence, `${path}.sequence`),
     attempt: value.attempt === undefined ? 1 : requireAttempt(value.attempt, `${path}.attempt`),
     requested_at: requireUtcTimestamp(value.requested_at, `${path}.requested_at`),
+    model_ref: value.model_ref === undefined
+      ? "server-authoritative-model"
+      : requireString(value.model_ref, `${path}.model_ref`),
+    system_prompt: requireOptionalInlineText(value.system_prompt, `${path}.system_prompt`),
+    tools: value.tools === undefined
+      ? []
+      : Array.isArray(value.tools)
+        ? value.tools.map((item, index) => requireJsonObject(item, `${path}.tools[${index}]`))
+        : (() => { throw new ProtocolError(`${path}.tools must be an array`); })(),
   });
 }
 

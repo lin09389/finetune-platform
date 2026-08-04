@@ -788,6 +788,69 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         _decode_payload(result)
         return result
 
+    def _write_invocation_result(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+        invocation_id: str,
+        result: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically attach one terminal result to an existing invocation fact."""
+
+        conn = self._require_connection()
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_invocations WHERE invocation_id = ?",
+            (invocation_id,),
+        ).fetchone()
+        if row is None:
+            raise AgentRuntimeRepositoryError("tool result has no invocation fact")
+        if row["session_id"] != session_id or row["operation_id"] != operation_id:
+            raise RuntimeIdentityConflict("tool result correlation conflict")
+        result_value = _as_json_value(dict(result))
+        if not isinstance(result_value, dict):
+            raise AgentRuntimeRepositoryError("tool result must be an object")
+        _reject_secret_keys(result_value)
+        status = str(result_value.get("status") or "").strip()
+        if status not in {"success", "error", "cancelled"}:
+            raise AgentRuntimeRepositoryError("invalid tool result status")
+        current_status = str(row["status"])
+        if current_status in {"success", "error", "cancelled"}:
+            current_payload = load_json(row["payload_json"], {})
+            existing_result = current_payload.get("result") if isinstance(current_payload, dict) else None
+            if existing_result != result_value:
+                raise RuntimeIdentityConflict("invocation already has a different terminal result")
+            data = dict(row)
+            data["arguments"] = load_json(data.pop("arguments_json", None), {})
+            _decode_payload(data)
+            return data
+        if current_status not in {"requested", "pending_approval", "running", "unknown"}:
+            raise RuntimeIdentityConflict(
+                f"invocation {invocation_id} cannot transition from {current_status}"
+            )
+        current_payload = load_json(row["payload_json"], {})
+        payload = dict(current_payload) if isinstance(current_payload, dict) else {}
+        payload["result"] = result_value
+        payload["status"] = status
+        conn.execute(
+            """
+            UPDATE agent_runtime_invocations
+            SET status = ?, payload_json = ?, updated_at = ?
+            WHERE invocation_id = ?
+            """,
+            (status, canonical_json(payload), utc_now(), invocation_id),
+        )
+        updated = conn.execute(
+            "SELECT * FROM agent_runtime_invocations WHERE invocation_id = ?",
+            (invocation_id,),
+        ).fetchone()
+        if updated is None:
+            raise RuntimeError("invocation disappeared after result update")
+        data = dict(updated)
+        data["arguments"] = load_json(data.pop("arguments_json", None), {})
+        _decode_payload(data)
+        return data
+
     def _write_approval(
         self,
         *,
@@ -1356,6 +1419,84 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         }
         return RuntimeWriteResult(
             operation=operation, journal=journal, outbox=outbox, duplicate=False
+        )
+
+    def append_tool_result(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        result: Mapping[str, Any],
+        sequence: int | None = None,
+        public_event: Mapping[str, Any] | None = None,
+    ) -> RuntimeWriteResult:
+        """Commit ``invocation.result`` before a tool result can leave Python."""
+
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        result_value = _as_json_value(dict(result))
+        if not isinstance(result_value, dict):
+            raise AgentRuntimeRepositoryError("tool result must be an object")
+        _reject_secret_keys(result_value)
+        invocation_id = str(result_value.get("invocation_id") or "").strip()
+        if not invocation_id:
+            raise AgentRuntimeRepositoryError("tool result requires invocation_id")
+        journal, duplicate = self._append_journal(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type="invocation.result",
+            payload={"result": result_value},
+            sequence=sequence,
+            identity_payload={
+                "invocation_id": invocation_id,
+                "operation_id": operation_id,
+                "event_type": "invocation.result",
+                "payload": {"result": result_value},
+                "public_event": sanitize_public_payload(public_event) if public_event else None,
+            },
+        )
+        self._fail_after("journal")
+        if not duplicate:
+            self._write_invocation_result(
+                session_id=session_id,
+                operation_id=operation_id,
+                invocation_id=invocation_id,
+                result=result_value,
+            )
+            self._fail_after("invocation_result")
+        projection = None
+        if public_event is not None:
+            projection = {
+                "last_event_type": public_event.get("event_type"),
+                "payload": public_event.get("payload") or {},
+            }
+            self._write_projection(
+                session_id=session_id,
+                sequence=int(journal["sequence"]),
+                state=projection,
+            )
+            self._fail_after("projection")
+        outbox = None
+        if public_event is not None:
+            outbox = self._write_outbox(
+                session_id=session_id,
+                sequence=int(journal["sequence"]),
+                public_event=public_event,
+            )
+            self._fail_after("outbox")
+        return RuntimeWriteResult(
+            operation={
+                "session_id": session_id,
+                "operation_id": operation_id,
+                "operation_type": "tool.invoke",
+                "status": str(result_value.get("status") or "error"),
+                "frame_id": frame_id,
+            },
+            journal=journal,
+            outbox=outbox,
+            duplicate=duplicate,
         )
 
     def bind_runtime(

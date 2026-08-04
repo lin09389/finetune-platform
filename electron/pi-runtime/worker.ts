@@ -1,10 +1,9 @@
 /**
- * Transport-only Pi utility worker.
+ * Authenticated Pi utility worker.
  *
- * Task 3B deliberately stops at the authenticated WebSocket boundary.  This
- * process does not load Pi Agent, choose a provider, execute tools, or run a
- * turn.  It owns only registration, strict frame transport, liveness,
- * bounded queues, reconnect, and graceful close.
+ * The worker owns the in-process Pi Agent loop, but not provider selection,
+ * credentials, filesystem access, process execution, or authorization.  All
+ * model sampling and tool execution remain RPCs to Python's durable boundary.
  */
 
 import WebSocket from "ws";
@@ -17,6 +16,7 @@ import {
   RuntimeFrame,
   SCHEMA_VERSION,
 } from "./protocol";
+import { PiTurnHost } from "./turn-host";
 
 const HANDSHAKE_SCHEMA_VERSION = "agent.pi.runtime.handshake.v1" as const;
 const PI_RUNTIME_VERSION = "0.83.0" as const;
@@ -26,10 +26,8 @@ const DEFAULT_RECONNECT_INITIAL_MS = 250;
 const DEFAULT_RECONNECT_MAX_MS = 5_000;
 const CLOSE_NORMAL = 1000;
 const CLOSE_PROTOCOL_ERROR = 4406;
-const CLOSE_NOT_READY = 4408;
 const CLOSE_TOO_LARGE = 4409;
 const CLOSE_BACKPRESSURE = 4429;
-const UNSUPPORTED_TYPES = new Set(["runtime.start_turn", "tool.invoke"]);
 const PI_TO_PYTHON_TYPES = new Set([
   "model.sample",
   "tool.invoke",
@@ -239,6 +237,7 @@ class PiTransportWorker {
   private closing = false;
   private fatal = false;
   private exited = false;
+  private activeTurnHost: PiTurnHost | null = null;
 
   constructor() {
     assertMinimalEnvironment();
@@ -280,6 +279,8 @@ class PiTransportWorker {
   close(): void {
     if (this.closing) return;
     this.closing = true;
+    this.activeTurnHost?.cancel();
+    this.activeTurnHost = null;
     this.clearReconnectTimer();
     this.clearHeartbeatTimer();
     if (!this.socket || this.socket.readyState === WebSocket.CLOSED) {
@@ -297,15 +298,11 @@ class PiTransportWorker {
       encoded = encodeFrame(value as RuntimeFrame);
       frame = decodeFrame(encoded);
     } catch (error) {
-      this.safeProtocolFailure(error);
-      return;
-    }
-    if (UNSUPPORTED_TYPES.has(frame.type)) {
-      this.rejectNotReady();
+      this.safeProtocolFailure(error, "outbound");
       return;
     }
     if (!PI_TO_PYTHON_TYPES.has(frame.type)) {
-      this.safeProtocolFailure(new ProtocolError("runtime frame direction is invalid"));
+      this.safeProtocolFailure(new ProtocolError(`runtime frame direction is invalid: ${frame.type}`), "outbound");
       return;
     }
     if (this.outboundQueue.length >= MAX_QUEUE_SIZE) {
@@ -380,6 +377,8 @@ class PiTransportWorker {
         this.finish(this.fatal ? 1 : 0);
         return;
       }
+      this.activeTurnHost?.cancel();
+      this.activeTurnHost = null;
       status({ type: "disconnected", close_code: code });
       this.scheduleReconnect();
     });
@@ -401,23 +400,61 @@ class PiTransportWorker {
         if (!raw) continue;
         try {
           const frame = decodeFrame(raw);
-          if (UNSUPPORTED_TYPES.has(frame.type)) {
-            this.rejectNotReady();
-            return;
-          }
           if (!PYTHON_TO_PI_TYPES.has(frame.type)) {
-            this.safeProtocolFailure(new ProtocolError("runtime frame direction is invalid"));
+            this.safeProtocolFailure(new ProtocolError(`runtime frame direction is invalid: ${frame.type}`), "inbound");
             return;
           }
-          status({ type: "frame", frame });
+          this.handleInboundFrame(frame);
         } catch (error) {
-          this.safeProtocolFailure(error);
+          this.safeProtocolFailure(error, "inbound");
           return;
         }
       }
     } finally {
       this.processingInbound = false;
     }
+  }
+
+  private handleInboundFrame(frame: RuntimeFrame): void {
+    if (frame.type === "runtime.start_turn") {
+      if (this.activeTurnHost) {
+        status({ type: "rejected", code: "PI_RUNTIME_TURN_BUSY", retryable: false });
+        return;
+      }
+      const host = new PiTurnHost(this.sendFrame.bind(this), () => {
+        if (this.activeTurnHost === host) this.activeTurnHost = null;
+      });
+      this.activeTurnHost = host;
+      void host.start(frame).catch(() => {
+        status({ type: "rejected", code: "PI_RUNTIME_TURN_FAILED", retryable: false });
+        if (this.activeTurnHost === host) this.activeTurnHost = null;
+      });
+      return;
+    }
+    if (frame.type === "runtime.cancel") {
+      this.activeTurnHost?.cancel();
+      return;
+    }
+    if (
+      frame.type === "model.delta"
+      || frame.type === "model.completion"
+      || frame.type === "model.error"
+      || frame.type === "tool.result"
+      || frame.type === "tool.error"
+    ) {
+      const host = this.activeTurnHost;
+      if (host) {
+        void host.handleFrame(frame).catch(() => host.cancel());
+      }
+      return;
+    }
+    status({
+      type: "frame",
+      frame_type: frame.type,
+      frame_id: frame.frame_id,
+      session_id: frame.session_id,
+      operation_id: frame.operation_id,
+    });
   }
 
   private flushOutbound(): void {
@@ -463,24 +500,32 @@ class PiTransportWorker {
     this.reconnectTimer.unref?.();
   }
 
-  private rejectNotReady(): void {
-    this.fatal = true;
-    status({ type: "rejected", code: "PI_RUNTIME_NOT_READY", retryable: false });
-    this.closeWithCode(CLOSE_NOT_READY);
-  }
-
   private rejectBackpressure(): void {
     this.fatal = true;
     status({ type: "backpressure", code: "RUNTIME_BACKPRESSURE", retryable: true });
     this.closeWithCode(CLOSE_BACKPRESSURE);
   }
 
-  private safeProtocolFailure(error: unknown): void {
+  private safeProtocolFailure(error: unknown, source: "inbound" | "outbound" = "inbound"): void {
     const code = error instanceof ProtocolError && /1 MiB|too large/i.test(error.message)
       ? CLOSE_TOO_LARGE
       : CLOSE_PROTOCOL_ERROR;
+    const directionType = error instanceof ProtocolError
+      ? /direction is invalid:\s*([a-z.]+)/i.exec(error.message)?.[1]
+      : undefined;
+    const reason = error instanceof ProtocolError
+      ? directionType
+        ? `direction.${directionType}`
+        : /direction is invalid/i.test(error.message)
+          ? "direction"
+        : /unknown field/i.test(error.message)
+          ? "schema.unknown_field"
+          : /missing required/i.test(error.message)
+            ? "schema.missing_field"
+            : "schema.invalid"
+      : "runtime";
     this.fatal = true;
-    status({ type: "rejected", code: "PI_WORKER_PROTOCOL_ERROR", retryable: false });
+    status({ type: "rejected", code: "PI_WORKER_PROTOCOL_ERROR", reason: `${source}.${reason}`, retryable: false });
     this.closeWithCode(code);
   }
 

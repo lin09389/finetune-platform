@@ -133,6 +133,11 @@ def _apply_semantics(state: dict[str, Any], event_type: str, payload: dict[str, 
         state["assistant_messages"] = messages
         state["recovery"]["assistant_message"] = "can_continue"
     elif event_type in {"invocation.requested", "tool.invoke", "runtime.invocation_requested"}:
+        payload = (
+            payload.get("invocation")
+            if isinstance(payload.get("invocation"), dict)
+            else payload
+        )
         invocation_id = payload.get("invocation_id")
         if invocation_id is None or not str(invocation_id):
             raise ReducerError("invocation event requires invocation_id")
@@ -182,6 +187,11 @@ def _apply_semantics(state: dict[str, Any], event_type: str, payload: dict[str, 
         "tool.result",
         "runtime.invocation_completed",
     }:
+        payload = (
+            payload.get("result")
+            if isinstance(payload.get("result"), dict)
+            else payload
+        )
         invocation_id = payload.get("invocation_id")
         if invocation_id is None or not str(invocation_id):
             raise ReducerError("invocation result requires invocation_id")
