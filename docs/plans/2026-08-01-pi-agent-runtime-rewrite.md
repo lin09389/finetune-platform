@@ -209,6 +209,19 @@ git commit -m "feat(agent): supervise pi runtime worker"
 
 ### Task 4: Deliver no-tool and read-only Pi Build turns
 
+**Status:** Completed and main-thread reviewed in `67c6ce7` and `a5d7131`.
+The opt-in Pi Build path now runs real no-tool and canonical read/search/Git-read
+turns without a DeepAgents fallback.  Python commits commands, tool facts,
+results, lifecycle events, and public outbox rows before transport.  Main-thread
+hardening serializes Pi lifecycle events before the terminal turn fact and
+cancels active model-broker work by session across event-loop threads.
+
+Acceptance: 212 focused backend tests, 17 sequential Electron/Pi worker tests,
+92 default DeepAgents runtime tests, and 7 background-task tests passed; Pi
+TypeScript compilation, scoped Ruff, and whitespace checks passed.  The
+repository's optional-auth SSE stream test remains a separately observed
+non-terminating test and was not counted as Task 4 acceptance.
+
 **Files:**
 - Create: `server/agent_runtime/pi_provider.py`
 - Create: `server/agent_runtime/tool_bridge.py`
