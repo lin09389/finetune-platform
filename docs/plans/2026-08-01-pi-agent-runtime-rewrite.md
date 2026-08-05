@@ -260,6 +260,15 @@ git commit -m "feat(agent): run read only build turns with pi"
 
 ### Task 5: Add managed large-result references
 
+**Status:** Completed and main-thread reviewed in `26f3254`.
+Oversized Pi tool results now become opaque, session/workspace-bound text
+artifacts beside the authoritative application database.  Writes and reads are
+byte bounded, recursively redacted, digest checked, expiring, and path-free on
+the wire.  `workspace.read_result` exposes only authorized UTF-8 ranges; small
+results remain inline.  Acceptance passed 205 focused result-store, Pi turn,
+Gateway, built-in-tool, runtime-contract, and protocol tests plus scoped Ruff,
+Python compilation, and whitespace checks.
+
 **Files:**
 - Create: `server/agent_runtime/result_store.py`
 - Modify: `server/agent_session/tool_result_limits.py`
