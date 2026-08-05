@@ -343,21 +343,29 @@ git add server/agent_runtime/mutation_ledger.py server/core/migrations/018_agent
 git commit -m "feat(agent): add durable mutation ledger"
 ```
 
-### Task 7: Add durable HITL and mutating Gateway tools
+### Task 7A: Add durable HITL and restorable file mutations
+
+**Status:** Completed and reviewed by `b0e992d`. The exact pending invocation,
+original model messages, tool schemas, and server-owned system prompt now
+survive API/Node restart. Approval suspension and resolution are atomic, stale
+or conflicting decisions fail closed, write/edit execute at most once, and a
+crash after dispatch becomes manual review rather than automatic replay.
 
 **Files:**
 - Modify: `server/agent_runtime/tool_bridge.py`
 - Create: `server/agent_runtime/approval_resume.py`
 - Modify: `server/agent_session/services/approval_service.py`
 - Modify: `server/tool_platform/builtins/filesystem.py`
-- Modify: `server/tool_platform/builtins/execute.py`
 - Test: `server/tests/test_pi_durable_approval.py`
 - Test: `server/tests/test_pi_mutating_tools.py`
 - Test: `server/tests/test_pi_mutation_unknown_outcome.py`
 
 **Step 1: Write failing exact-resume tests**
 
-Cover write/edit/execute/run_tests asking before dispatch, approval/rejection/cancel, Node/API restart while waiting, same invocation ID after resume, at-most-once execution, stale approval, duplicate approval, unknown mutating outcome, timeout, output limits, and restoration.
+Cover write/edit asking before dispatch, approval/rejection, Node/API restart
+while waiting, same invocation ID after resume, at-most-once execution, stale
+and duplicate approval, unknown mutating outcome, output limits, and file
+restoration. Cancellation is completed with the queue semantics in Task 8.
 
 **Step 2: Implement suspension without model regeneration**
 
@@ -374,6 +382,63 @@ Python persists the pending invocation before acknowledgement. After approval, i
 ```powershell
 git add server/agent_runtime server/agent_session/services/approval_service.py server/tool_platform/builtins server/tests/test_pi_durable_approval.py server/tests/test_pi_mutating_tools.py server/tests/test_pi_mutation_unknown_outcome.py
 git commit -m "feat(agent): resume approved pi tools exactly once"
+```
+
+The initial implementation intentionally did not project `workspace.execute`
+or `workspace.run_tests`. The existing handler invokes a host shell with an
+inherited environment and cannot yet prove process-tree termination, credential
+non-disclosure, or a durable start-before-spawn boundary. Exposing it under the
+Pi label would therefore be a false controlled-mode guarantee.
+
+### Task 7B: Add the bounded canonical command boundary
+
+**Files:**
+- Create: `server/agent_runtime/command_boundary.py`
+- Modify: `server/tool_platform/builtins/execute.py`
+- Modify: `server/agent_runtime/tool_bridge.py`
+- Modify: `server/agent_runtime/pi_provider.py`
+- Test: `server/tests/test_pi_managed_execute.py`
+- Test: `server/tests/test_pi_command_unknown_outcome.py`
+
+**Step 1: Characterize the current command surface**
+
+Write failing tests proving that Pi cannot see the legacy DeepAgents execute
+tool, commands are never spawned before approval, provider/runtime credentials
+are absent from the child environment and diagnostics, the working directory
+is the authorized Workspace, output and duration are bounded, and termination
+kills the process tree. Keep the canonical shell string because Build tasks
+need pipelines, but route it only through the platform handler.
+
+**Step 2: Persist dispatch authority before spawn**
+
+Add a command execution boundary that accepts the already approved canonical
+invocation, writes a durable `running`/dispatch fact before creating the child,
+uses a minimal allowlisted environment, and records exit, timeout, truncation,
+and cancellation facts. A process/API crash after the dispatch fact is an
+unknown mutating outcome and requires manual review; it is never replayed.
+
+**Step 3: Project execute and run_tests only when the boundary is enforceable**
+
+Register per-session handlers for `workspace.execute` and
+`workspace.run_tests` only when the command boundary passes its platform
+availability check. Both tools always require explicit approval in Pi v1;
+session trust cannot bypass it. If process-tree containment or durable dispatch
+cannot be established on the host, project zero command tools rather than
+falling back to the legacy backend.
+
+**Step 4: Run the command boundary gate**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_managed_execute.py server\tests\test_pi_command_unknown_outcome.py server\tests\test_pi_durable_approval.py server\tests\test_tool_platform_gateway.py -q
+npm run build:pi-runtime
+node --test electron/test/pi-runtime-worker.test.js
+```
+
+**Step 5: Commit**
+
+```powershell
+git add server/agent_runtime/command_boundary.py server/agent_runtime/tool_bridge.py server/agent_runtime/pi_provider.py server/tool_platform/builtins/execute.py server/tests/test_pi_managed_execute.py server/tests/test_pi_command_unknown_outcome.py docs/plans/2026-08-01-pi-agent-runtime-rewrite.md
+git commit -m "feat(agent): add bounded pi command execution"
 ```
 
 ### Task 8: Add durable steering, follow-up, and cancellation
