@@ -41,6 +41,7 @@ def build_coding_diff_payload(
     after_existed: bool,
     after_content: bytes,
     write_sequence: int,
+    mutation_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the versioned, bounded review payload for one successful write."""
     relative_path = workspace_relative_path(path)
@@ -78,7 +79,7 @@ def build_coding_diff_payload(
                 deleted=change_type == "deleted",
             )
 
-    return {
+    payload = {
         "contract_version": CODING_DIFF_CONTRACT_VERSION,
         "path": relative_path,
         # Retained for existing timeline consumers while the review card uses
@@ -93,6 +94,12 @@ def build_coding_diff_payload(
         "write_sequence": int(write_sequence),
         "review_status": "ready",
     }
+    if mutation_id is not None:
+        normalized_mutation_id = str(mutation_id).strip()
+        if not normalized_mutation_id.startswith("mut_") or len(normalized_mutation_id) != 68:
+            raise ValueError("mutation_id must be an opaque mutation ledger id")
+        payload["mutation_id"] = normalized_mutation_id
+    return payload
 
 
 def _change_type(before_existed: bool, after_existed: bool) -> str:

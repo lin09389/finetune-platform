@@ -1499,6 +1499,161 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             duplicate=duplicate,
         )
 
+    def record_mutation_intent(
+        self,
+        *,
+        mutation_id: str,
+        session_id: str,
+        operation_id: str,
+        invocation_id: str,
+        workspace_id: str,
+        relative_path: str,
+        mutation_kind: str,
+        before_existed: bool,
+        before_sha256: str | None,
+        backup_ref: str | None,
+    ) -> dict[str, Any]:
+        """Persist the write-ahead mutation fact before any tool dispatch."""
+
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        if mutation_kind not in {"write", "edit", "delete"}:
+            raise AgentRuntimeRepositoryError("invalid mutation kind")
+        values = {
+            "mutation_id": str(mutation_id),
+            "session_id": str(session_id),
+            "operation_id": str(operation_id),
+            "invocation_id": str(invocation_id),
+            "workspace_id": str(workspace_id),
+            "relative_path": str(relative_path),
+            "mutation_kind": mutation_kind,
+            "before_existed": bool(before_existed),
+            "before_sha256": before_sha256,
+            "backup_ref": backup_ref,
+        }
+        if any(not values[key] for key in ("mutation_id", "operation_id", "invocation_id", "workspace_id", "relative_path")):
+            raise AgentRuntimeRepositoryError("mutation intent identity is incomplete")
+        existing = conn.execute(
+            """
+            SELECT * FROM agent_runtime_mutations
+            WHERE mutation_id = ? OR (session_id = ? AND invocation_id = ? AND relative_path = ?)
+            """,
+            (mutation_id, session_id, invocation_id, relative_path),
+        ).fetchone()
+        if existing is not None:
+            row = dict(existing)
+            comparable = {
+                key: bool(row[key]) if key == "before_existed" else row[key]
+                for key in values
+            }
+            if comparable != values:
+                raise RuntimeIdentityConflict("mutation intent identity conflict")
+            return row
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO agent_runtime_mutations
+                (mutation_id, session_id, operation_id, invocation_id, workspace_id,
+                 relative_path, mutation_kind, status, before_existed,
+                 before_sha256, backup_ref, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?, ?, ?)
+            """,
+            (
+                mutation_id,
+                session_id,
+                operation_id,
+                invocation_id,
+                workspace_id,
+                relative_path,
+                mutation_kind,
+                int(before_existed),
+                before_sha256,
+                backup_ref,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_mutations WHERE mutation_id = ?",
+            (mutation_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("mutation intent insert did not produce a row")
+        return dict(row)
+
+    def transition_mutation(
+        self,
+        *,
+        mutation_id: str,
+        session_id: str,
+        status: str,
+        after_existed: bool,
+        after_sha256: str | None,
+        reason_code: str | None,
+    ) -> dict[str, Any]:
+        """Apply one fail-closed mutation state transition."""
+
+        conn = self._require_connection()
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_mutations WHERE mutation_id = ? AND session_id = ?",
+            (mutation_id, session_id),
+        ).fetchone()
+        if row is None:
+            raise AgentRuntimeRepositoryError("mutation record was not found")
+        current = str(row["status"])
+        allowed = {
+            "intent": {"applied", "no_change", "manual_review", "failed"},
+            "applied": {"manual_review", "restored"},
+            "manual_review": {"manual_review", "restored"},
+            "no_change": set(),
+            "failed": set(),
+            "restored": set(),
+        }
+        if status == current:
+            same = (
+                bool(row["after_existed"]) == bool(after_existed)
+                and row["after_sha256"] == after_sha256
+                and row["reason_code"] == reason_code
+            )
+            if same:
+                return dict(row)
+            raise RuntimeIdentityConflict("mutation terminal fact conflict")
+        if status not in allowed.get(current, set()):
+            raise RuntimeIdentityConflict(f"invalid mutation transition {current} -> {status}")
+        if after_existed and (not isinstance(after_sha256, str) or len(after_sha256) != 64):
+            raise AgentRuntimeRepositoryError("existing mutation post-image requires a digest")
+        if not after_existed and after_sha256 is not None:
+            raise AgentRuntimeRepositoryError("absent mutation post-image cannot have a digest")
+        now = utc_now()
+        applied_at = now if status in {"applied", "no_change", "manual_review"} and row["applied_at"] is None else row["applied_at"]
+        restored_at = now if status == "restored" else row["restored_at"]
+        conn.execute(
+            """
+            UPDATE agent_runtime_mutations
+            SET status = ?, after_existed = ?, after_sha256 = ?, reason_code = ?,
+                updated_at = ?, applied_at = ?, restored_at = ?
+            WHERE mutation_id = ? AND session_id = ?
+            """,
+            (
+                status,
+                int(after_existed),
+                after_sha256,
+                reason_code,
+                now,
+                applied_at,
+                restored_at,
+                mutation_id,
+                session_id,
+            ),
+        )
+        updated = conn.execute(
+            "SELECT * FROM agent_runtime_mutations WHERE mutation_id = ?",
+            (mutation_id,),
+        ).fetchone()
+        if updated is None:
+            raise RuntimeError("mutation transition lost its row")
+        return dict(updated)
+
     def bind_runtime(
         self,
         *,

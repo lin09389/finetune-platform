@@ -252,3 +252,27 @@ def test_diff_evidence_must_match_the_successful_write_path(tmp_path: Path):
 
     with pytest.raises(ValueError, match="path must match"):
         store.persist_coding_diff(payload)
+
+
+def test_coding_diff_can_link_to_an_opaque_mutation_record():
+    mutation_id = "mut_" + "a" * 64
+    payload = build_coding_diff_payload(
+        path="app.py",
+        before_existed=True,
+        before_content=b"old\n",
+        after_existed=True,
+        after_content=b"new\n",
+        write_sequence=1,
+        mutation_id=mutation_id,
+    )
+    assert payload["mutation_id"] == mutation_id
+    with pytest.raises(ValueError, match="opaque mutation ledger id"):
+        build_coding_diff_payload(
+            path="app.py",
+            before_existed=True,
+            before_content=b"old\n",
+            after_existed=True,
+            after_content=b"new\n",
+            write_sequence=1,
+            mutation_id="C:/secret",
+        )
