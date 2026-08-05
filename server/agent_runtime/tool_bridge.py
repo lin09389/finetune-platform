@@ -18,7 +18,10 @@ from typing import Any, Final
 
 from tool_platform.adapters.deepagents import DeepAgentsEnforcementCapability
 from tool_platform.builtins import platform_builtin_registry_singleton
-from tool_platform.builtins.filesystem import make_filesystem_handlers
+from tool_platform.builtins.filesystem import (
+    make_filesystem_handlers,
+    make_result_reference_handlers,
+)
 from tool_platform.builtins.git import make_git_handlers
 from tool_platform.gateway import ToolGateway
 from tool_platform.models import ToolInvocation, thaw_json_object
@@ -29,14 +32,18 @@ from .contracts import (
     MAX_INLINE_TEXT_BYTES,
     CanonicalToolInvocation,
     CanonicalToolResult,
+    ResultArtifactKind,
+    ResultRef,
 )
 from .repository import sanitize_public_payload
+from .result_store import ManagedResultError, ManagedResultStore, ManagedResultTooLarge
 
 PI_READ_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
     "workspace.ls",
     "workspace.read_file",
     "workspace.glob",
     "workspace.grep",
+    "workspace.read_result",
     "git.status",
     "git.diff",
     "git.log",
@@ -157,13 +164,7 @@ def _bounded_output(value: Mapping[str, Any] | None) -> tuple[dict[str, Any] | N
     encoded = json.dumps(safe, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if len(encoded.encode("utf-8")) <= MAX_INLINE_TEXT_BYTES:
         return safe, encoded
-    # Task 4 deliberately has no result store.  Keep an explicit bounded
-    # inline envelope instead of leaking an unbounded tool result.
-    budget = MAX_INLINE_TEXT_BYTES - 128
-    text = encoded.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
-    bounded = {"truncated": True, "inline_text": text}
-    bounded_encoded = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
-    return bounded, bounded_encoded
+    return None, encoded
 
 
 def _safe_error(value: object, *, fallback: str) -> str:
@@ -183,11 +184,15 @@ class PiToolBridge:
         projection: PiToolProjection,
         gateway: ToolGateway,
         facts: ToolPolicyFacts,
+        workspace_id: str,
+        result_store: ManagedResultStore,
     ) -> None:
         self.session_id = session_id
         self.projection = projection
         self.gateway = gateway
         self.facts = facts
+        self.workspace_id = workspace_id
+        self.result_store = result_store
 
     @classmethod
     def for_session(
@@ -195,16 +200,33 @@ class PiToolBridge:
         session: Mapping[str, Any],
         *,
         project_root: str | Path | None = None,
+        result_store: ManagedResultStore | None = None,
     ) -> PiToolBridge:
         metadata = _metadata(session)
         session_id = str(session.get("id") or session.get("session_id") or "").strip()
         if not session_id:
             raise ValueError("Pi tool bridge requires a session id")
+        workspace = metadata.get("workspace") if isinstance(metadata.get("workspace"), Mapping) else {}
+        workspace_id = str(workspace.get("id") or metadata.get("workspace_id") or f"session:{session_id}").strip()
         if project_root is None:
-            workspace = metadata.get("workspace")
             if isinstance(workspace, Mapping):
                 project_root = workspace.get("path")
             project_root = project_root or metadata.get("project_path") or session.get("project_path")
+
+        if result_store is None:
+            from agent_session.tool_result_limits import (
+                get_managed_result_max_artifact_bytes,
+                get_managed_result_max_read_bytes,
+                get_managed_result_root,
+                get_managed_result_ttl,
+            )
+
+            result_store = ManagedResultStore(
+                get_managed_result_root(),
+                max_artifact_bytes=get_managed_result_max_artifact_bytes(),
+                max_read_bytes=get_managed_result_max_read_bytes(),
+                default_ttl=get_managed_result_ttl(),
+            )
 
         handlers: dict[str, Any] = {}
         if project_root:
@@ -212,6 +234,13 @@ class PiToolBridge:
                 root = Path(str(project_root)).resolve()
                 if root.is_dir():
                     handlers.update(make_filesystem_handlers(root))
+                    handlers.update(
+                        make_result_reference_handlers(
+                            result_store,
+                            session_id=session_id,
+                            workspace_id=workspace_id,
+                        )
+                    )
                     with suppress(OSError, ValueError):
                         handlers.update(make_git_handlers(root))
                     # A workspace can be readable before it is a Git checkout;
@@ -240,7 +269,14 @@ class PiToolBridge:
             lambda _event: None,
             handlers=handlers,
         )
-        return cls(session_id=session_id, projection=projection, gateway=gateway, facts=facts)
+        return cls(
+            session_id=session_id,
+            projection=projection,
+            gateway=gateway,
+            facts=facts,
+            workspace_id=workspace_id,
+            result_store=result_store,
+        )
 
     @property
     def schemas(self) -> tuple[dict[str, Any], ...]:
@@ -280,7 +316,33 @@ class PiToolBridge:
             )
 
         if outcome.status == "success" and outcome.result is not None:
-            output, inline_text = _bounded_output(outcome.result.output)
+            output, encoded = _bounded_output(outcome.result.output)
+            result_ref: ResultRef | None = None
+            inline_text = encoded
+            if output is None and encoded is not None:
+                try:
+                    result_ref = self.result_store.put_text(
+                        session_id=self.session_id,
+                        workspace_id=self.workspace_id,
+                        text=encoded,
+                        artifact_kind=ResultArtifactKind.TOOL_OUTPUT,
+                        content_type="application/json",
+                    )
+                except ManagedResultTooLarge:
+                    return self._error_result(
+                        invocation,
+                        "result_too_large",
+                        "tool result exceeds the managed artifact limit",
+                        completed_at,
+                    )
+                except (ManagedResultError, OSError, ValueError):
+                    return self._error_result(
+                        invocation,
+                        "result_store_error",
+                        "tool result could not be stored safely",
+                        completed_at,
+                    )
+                inline_text = f"Large tool result stored as {result_ref.ref_id}; use workspace.read_result."
             return CanonicalToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_call_id=invocation.tool_call_id,
@@ -289,6 +351,7 @@ class PiToolBridge:
                 status="success",
                 inline_text=inline_text,
                 output=output,
+                result_ref=result_ref,
                 completed_at=completed_at,
             )
         error = outcome.error

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -33,6 +35,27 @@ _EXEC_TRUNCATED_RE = re.compile(
 )
 
 _PATCHED = False
+
+
+def get_managed_result_root() -> Path:
+    try:
+        from core.storage import APP_DB_PATH
+
+        return (Path(APP_DB_PATH).expanduser().resolve().parent / "agent_runtime_results").resolve()
+    except Exception:
+        return (Path(__file__).resolve().parents[1] / "data" / "agent_runtime_results").resolve()
+
+
+def get_managed_result_max_artifact_bytes() -> int:
+    return 5_000_000
+
+
+def get_managed_result_max_read_bytes() -> int:
+    return 32_000
+
+
+def get_managed_result_ttl() -> timedelta:
+    return timedelta(hours=24)
 
 
 def get_execute_max_output_bytes() -> int:

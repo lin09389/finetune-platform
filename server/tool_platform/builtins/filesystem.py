@@ -55,6 +55,20 @@ class ReadFileOutput(_StrictModel):
     line_count: int = Field(default=0, ge=0)
 
 
+class ReadResultInput(_StrictModel):
+    ref_id: str = Field(min_length=1, max_length=200)
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=32_000, ge=1, le=32_000)
+
+
+class ReadResultOutput(_StrictModel):
+    content: str
+    offset: int = Field(ge=0)
+    next_offset: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    eof: bool
+
+
 class GlobInput(_StrictModel):
     pattern: str
     path: str = "/workspace/"
@@ -188,6 +202,7 @@ FILESYSTEM_DEFINITIONS: tuple[ToolDefinition, ...] = (
     _definition("workspace.read_file", ToolKind.READ, "read_file", ReadFileInput, ReadFileOutput),
     _definition("workspace.glob", ToolKind.SEARCH, "glob", GlobInput, GlobOutput),
     _definition("workspace.grep", ToolKind.SEARCH, "grep", GrepInput, GrepOutput),
+    _definition("workspace.read_result", ToolKind.READ, "read_result", ReadResultInput, ReadResultOutput),
 )
 
 
@@ -273,6 +288,33 @@ def make_filesystem_handlers(project_root: str | Path) -> dict[str, Any]:
     }
 
 
+def make_result_reference_handlers(
+    result_store: Any,
+    *,
+    session_id: str,
+    workspace_id: str,
+) -> dict[str, Any]:
+    """Bind the opaque managed-result reader to one session and workspace."""
+
+    async def read_result(request: ReadResultInput) -> ReadResultOutput:
+        chunk = result_store.read_text(
+            request.ref_id,
+            session_id=session_id,
+            workspace_id=workspace_id,
+            offset=request.offset,
+            limit=request.limit,
+        )
+        return ReadResultOutput(
+            content=chunk.content,
+            offset=chunk.offset,
+            next_offset=chunk.next_offset,
+            total_bytes=chunk.total_bytes,
+            eof=chunk.eof,
+        )
+
+    return {"workspace.read_result": read_result}
+
+
 def _atomic_write(target: Path, content: str) -> int:
     """Write ``content`` to ``target`` atomically (tmp + os.replace)."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -331,10 +373,13 @@ __all__ = [
     "LsOutput",
     "ReadFileInput",
     "ReadFileOutput",
+    "ReadResultInput",
+    "ReadResultOutput",
     "WorkspacePathError",
     "WriteFileInput",
     "WriteFileOutput",
     "make_filesystem_handlers",
+    "make_result_reference_handlers",
     "make_write_handlers",
     "resolve_workspace_path",
 ]

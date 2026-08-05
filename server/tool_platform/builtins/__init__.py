@@ -5,6 +5,7 @@ from .filesystem import (
     FILESYSTEM_DEFINITIONS,
     WRITE_DEFINITIONS,
     make_filesystem_handlers,
+    make_result_reference_handlers,
     make_write_handlers,
     resolve_workspace_path,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "WRITE_DEFINITIONS",
     "make_execute_handlers",
     "make_filesystem_handlers",
+    "make_result_reference_handlers",
     "make_git_handlers",
     "make_write_handlers",
     "platform_builtin_registry",

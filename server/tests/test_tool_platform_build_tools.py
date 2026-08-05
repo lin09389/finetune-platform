@@ -231,6 +231,7 @@ def test_platform_builtins_register_without_conflict():
         "workspace.read_file",
         "workspace.glob",
         "workspace.grep",
+        "workspace.read_result",
         "workspace.write_file",
         "workspace.edit_file",
         "workspace.execute",
@@ -252,7 +253,16 @@ def test_platform_builtins_do_not_collide_with_deepagents_binding_names():
 
 def test_read_only_builtins_are_low_risk_and_mutating_builtins_are_medium():
     registry = platform_builtin_registry()
-    read_only = {"workspace.ls", "workspace.read_file", "workspace.glob", "workspace.grep", "git.status", "git.diff", "git.log"}
+    read_only = {
+        "workspace.ls",
+        "workspace.read_file",
+        "workspace.glob",
+        "workspace.grep",
+        "workspace.read_result",
+        "git.status",
+        "git.diff",
+        "git.log",
+    }
     for name in read_only:
         meta = registry.resolve(name).meta
         assert meta.kind in {ToolKind.READ, ToolKind.LIST_DIR, ToolKind.SEARCH}
