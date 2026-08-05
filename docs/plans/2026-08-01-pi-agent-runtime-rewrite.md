@@ -302,9 +302,21 @@ git commit -m "feat(agent): add managed tool result references"
 
 ### Task 6: Implement the durable mutation ledger before enabling writes
 
+**Status:** Completed and main-thread reviewed in `9acb276`.
+Migration `018` (the planned `016` was already occupied) adds the durable
+mutation ledger.  Exact pre-images are bounded UTF-8 files in an opaque backup
+store beside the application database rather than database blobs; SQLite keeps
+only owner, relative path, hashes, and transition facts.  Intent commits before
+dispatch, completion records the post-image, crash recovery classifies unknown
+outcomes, and approved restoration checks current hashes and runs in reverse
+order.  Bulk restore deliberately excludes `manual_review` rows.  Acceptance
+passed 123 mutation, migration, UnitOfWork, recovery, result-store, Pi read,
+Gateway, and coding-diff tests plus scoped Ruff, compilation, and whitespace
+checks.
+
 **Files:**
 - Create: `server/agent_runtime/mutation_ledger.py`
-- Create: `server/core/migrations/016_agent_mutation_ledger.sql`
+- Create: `server/core/migrations/018_agent_mutation_ledger.sql`
 - Modify: `server/agent_runtime/unit_of_work.py`
 - Modify: `server/agent_session/coding_diff.py`
 - Test: `server/tests/test_agent_mutation_ledger.py`
@@ -327,7 +339,7 @@ If a safe pre-image cannot be recorded, deny before mutation. Restoration compar
 **Step 4: Commit**
 
 ```powershell
-git add server/agent_runtime/mutation_ledger.py server/core/migrations/016_agent_mutation_ledger.sql server/agent_runtime/unit_of_work.py server/agent_session/coding_diff.py server/tests/test_agent_mutation_ledger.py server/tests/test_agent_mutation_restore.py
+git add server/agent_runtime/mutation_ledger.py server/core/migrations/018_agent_mutation_ledger.sql server/agent_runtime/unit_of_work.py server/agent_session/coding_diff.py server/tests/test_agent_mutation_ledger.py server/tests/test_agent_mutation_restore.py
 git commit -m "feat(agent): add durable mutation ledger"
 ```
 
