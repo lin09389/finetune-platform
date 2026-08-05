@@ -392,6 +392,13 @@ Pi label would therefore be a false controlled-mode guarantee.
 
 ### Task 7B: Add the bounded canonical command boundary
 
+**Status:** Completed and reviewed by `5abc3e2`. Pi exposes canonical
+`workspace.execute`/`workspace.run_tests` only when the host can provide the
+managed boundary. Commands require approval, write a dispatch fact before
+spawn, inherit only an explicit non-secret environment allowlist, stream
+redacted bounded output, terminate the process tree on timeout/cancel, and
+classify a lost running command as `needs_manual_review` without replay.
+
 **Files:**
 - Create: `server/agent_runtime/command_boundary.py`
 - Modify: `server/tool_platform/builtins/execute.py`
