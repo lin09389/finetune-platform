@@ -20,6 +20,7 @@ from typing import Any, Final
 from agent_session.permission import policy_facts_for_session
 from tool_platform.adapters.deepagents import DeepAgentsEnforcementCapability
 from tool_platform.builtins import platform_builtin_registry_singleton
+from tool_platform.builtins.execute import make_execute_handlers
 from tool_platform.builtins.filesystem import (
     make_filesystem_handlers,
     make_result_reference_handlers,
@@ -31,6 +32,7 @@ from tool_platform.models import ToolInvocation, thaw_json_object
 from tool_platform.policy import ToolPolicyFacts
 from tool_platform.taxonomy import SideEffect, ToolKind
 
+from .command_boundary import CommandBoundaryUnavailable, ManagedCommandBoundary
 from .contracts import (
     MAX_INLINE_TEXT_BYTES,
     CanonicalToolInvocation,
@@ -52,9 +54,16 @@ PI_READ_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
     "git.diff",
     "git.log",
 )
+
 PI_MUTATING_TOOL_NAMES: Final[tuple[str, ...]] = (
     "workspace.write_file",
     "workspace.edit_file",
+    "workspace.execute",
+    "workspace.run_tests",
+)
+PI_COMMAND_TOOL_NAMES: Final[tuple[str, ...]] = (
+    "workspace.execute",
+    "workspace.run_tests",
 )
 PI_TOOL_NAMES: Final[tuple[str, ...]] = (*PI_READ_ONLY_TOOL_NAMES, *PI_MUTATING_TOOL_NAMES)
 _PI_READ_ONLY_TOOL_SET: Final[frozenset[str]] = frozenset(PI_READ_ONLY_TOOL_NAMES)
@@ -253,6 +262,7 @@ class PiToolBridge:
 
         handlers: dict[str, Any] = {}
         mutation_ledger: MutationLedger | None = None
+        runtime_repository = runtime_repository or AgentRuntimeRepository()
         if project_root:
             try:
                 root = Path(str(project_root)).resolve()
@@ -268,7 +278,7 @@ class PiToolBridge:
                     with suppress(OSError, ValueError):
                         handlers.update(make_git_handlers(root))
                     mutation_ledger = MutationLedger(
-                        runtime_repository or AgentRuntimeRepository(),
+                        runtime_repository,
                         workspace_root=root,
                         workspace_id=workspace_id,
                     )
@@ -301,6 +311,29 @@ class PiToolBridge:
                             "workspace.edit_file": ledgered(raw_writes["workspace.edit_file"], "edit"),
                         }
                     )
+                    try:
+                        command_boundary = ManagedCommandBoundary(
+                            runtime_repository,
+                            workspace_root=root,
+                        )
+
+                        async def run_command(command: str, timeout: int | None):
+                            active = _ACTIVE_INVOCATION.get()
+                            if active is None:
+                                raise RuntimeError("command invocation context is missing")
+                            return await command_boundary.run(
+                                command,
+                                timeout,
+                                invocation=active,
+                            )
+
+                        handlers.update(
+                            make_execute_handlers(root, command_runner=run_command)
+                        )
+                    except (CommandBoundaryUnavailable, OSError, ValueError):
+                        # Command schemas must not be exposed if this host
+                        # cannot enforce the bounded process contract.
+                        pass
                     # A workspace can be readable before it is a Git checkout;
                     # keep filesystem reads available while Git stays absent.
             except (OSError, ValueError):
@@ -309,6 +342,24 @@ class PiToolBridge:
                 handlers = {}
 
         projection = compile_pi_tool_projection(session)
+        unavailable_commands = {
+            name for name in PI_COMMAND_TOOL_NAMES if name not in handlers
+        }
+        if unavailable_commands:
+            names = tuple(
+                name for name in projection.tool_names if name not in unavailable_commands
+            )
+            schemas = tuple(
+                schema
+                for schema in projection.schemas
+                if str(schema.get("name") or "") in names
+            )
+            projection = PiToolProjection(
+                names,
+                schemas,
+                blocked=projection.blocked,
+                reason=projection.reason,
+            )
         facts = policy_facts_for_session(
             dict(metadata),
             enforcement_status="controlled",
@@ -326,7 +377,14 @@ class PiToolBridge:
             update={
                 "agent_id": str(session.get("agent_id") or "build"),
                 "trusted_names": facts.trusted_names - frozenset(PI_MUTATING_TOOL_NAMES),
-                "require_approval_for": facts.require_approval_for | frozenset({SideEffect.WORKSPACE_WRITE}),
+                "require_approval_for": facts.require_approval_for
+                | frozenset(
+                    {
+                        SideEffect.WORKSPACE_WRITE,
+                        SideEffect.PROCESS,
+                        SideEffect.DESTRUCTIVE,
+                    }
+                ),
             }
         )
         # Gateway events remain local diagnostic facts.  Public session events
@@ -464,6 +522,7 @@ class PiToolBridge:
 
 
 __all__ = [
+    "PI_COMMAND_TOOL_NAMES",
     "PI_MUTATING_TOOL_NAMES",
     "PI_READ_ONLY_TOOL_NAMES",
     "PI_TOOL_NAMES",

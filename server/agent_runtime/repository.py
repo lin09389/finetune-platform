@@ -422,6 +422,11 @@ class AgentRuntimeRepository:
             result.append(data)
         return result
 
+    def classify_and_record_recovery(self, **kwargs: Any) -> RuntimeWriteResult:
+        with self.unit_of_work() as uow:
+            result = uow.classify_and_record_recovery(**kwargs)
+        return result
+
     def get_approval(self, approval_id: str) -> dict[str, Any] | None:
         with get_db_pool(self.db_path).get_readonly_connection() as conn:
             row = conn.execute(

@@ -45,7 +45,7 @@ from .repository import (
     RuntimeIdentityConflict,
     sanitize_public_payload,
 )
-from .tool_bridge import PiToolApprovalRequired, PiToolBridge
+from .tool_bridge import PI_MUTATING_TOOL_NAMES, PiToolApprovalRequired, PiToolBridge
 from .worker_registry import WorkerNotReadyError, WorkerRegistry
 
 
@@ -389,14 +389,47 @@ class PiRuntimeProvider:
                         continue
                     if invocation.get("status") in {"success", "error", "cancelled"}:
                         continue
+                    is_unknown_mutation = (
+                        invocation.get("status") == "running"
+                        and str(invocation.get("canonical_tool_name") or "")
+                        in PI_MUTATING_TOOL_NAMES
+                    )
+                    error_code = (
+                        "unknown_mutation_outcome"
+                        if is_unknown_mutation
+                        else "worker_lost"
+                    )
+                    error_message = (
+                        "tool outcome requires manual review"
+                        if is_unknown_mutation
+                        else "Pi worker disconnected"
+                    )
+                    if is_unknown_mutation:
+                        self.repository.classify_and_record_recovery(
+                            session_id=session_id,
+                            frame_id=_new_id("pi-disconnect-recovery"),
+                            operation_id=str(invocation["operation_id"]),
+                            invocation_id=str(invocation["invocation_id"]),
+                            invocation_kind="mutating",
+                            invocation_outcome="unknown",
+                            public_event={
+                                "event_type": "runtime.recovery_classified",
+                                "message": "Pi mutation outcome requires manual review",
+                                "payload": {
+                                    "invocation_id": str(invocation["invocation_id"]),
+                                    "classification": "needs_manual_review",
+                                    "auto_retry": False,
+                                },
+                            },
+                        )
                     lost = CanonicalToolResult(
                         invocation_id=str(invocation["invocation_id"]),
                         tool_call_id=str(invocation["tool_call_id"]),
                         operation_id=str(invocation["operation_id"]),
                         session_id=session_id,
                         status="error",
-                        error_code="worker_lost",
-                        error_message="Pi worker disconnected",
+                        error_code=error_code,
+                        error_message=error_message,
                         completed_at=datetime.now(UTC),
                     )
                     self.repository.append_tool_result(
@@ -410,7 +443,7 @@ class PiRuntimeProvider:
                             "payload": {
                                 "invocation_id": str(invocation["invocation_id"]),
                                 "status": "error",
-                                "error_code": "worker_lost",
+                                "error_code": error_code,
                             },
                         },
                     )

@@ -76,7 +76,7 @@ async def test_write_requires_approval_then_records_recoverable_mutation(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_execute_and_run_tests_remain_unprojected_without_a_restorable_sandbox(tmp_path: Path) -> None:
+async def test_execute_and_run_tests_remain_unprojected_when_command_boundary_is_unavailable(tmp_path: Path) -> None:
     bridge = PiToolBridge.for_session(
         {
             "id": "session-1",
@@ -89,6 +89,6 @@ async def test_execute_and_run_tests_remain_unprojected_without_a_restorable_san
                 },
             },
         },
-        project_root=tmp_path,
+        project_root=tmp_path / "missing-workspace",
     )
     assert bridge.projection.tool_names == ()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +25,11 @@ from fastapi import BackgroundTasks
 NOW = datetime(2026, 8, 5, 3, 0, tzinfo=UTC)
 
 
-def _runtime(tmp_path: Path) -> tuple[AgentRuntimeRepository, WorkerRegistry, PiRuntimeProvider]:
+def _runtime(
+    tmp_path: Path,
+    *,
+    allowed_tools: tuple[str, ...] = ("workspace.write_file", "workspace.edit_file"),
+) -> tuple[AgentRuntimeRepository, WorkerRegistry, PiRuntimeProvider]:
     db_path = str(tmp_path / "pi-approval.db")
     sessions = AgentSessionRepository(db_path)
     sessions.create_session(
@@ -43,7 +48,7 @@ def _runtime(tmp_path: Path) -> tuple[AgentRuntimeRepository, WorkerRegistry, Pi
                 "workspace": {"id": "workspace-1", "path": str(tmp_path)},
                 "tool_projection": {
                     "application": "controlled",
-                    "allowed_tools": ["workspace.write_file", "workspace.edit_file"],
+                    "allowed_tools": list(allowed_tools),
                 },
             },
         }
@@ -86,7 +91,7 @@ def _persist_tool_call(
         turn_id=turn_id,
         model_ref="server-authoritative-model",
         messages=({"role": "user", "content": "write the file"},),
-        tools=({"name": "workspace.write_file"},),
+        tools=({"name": invocation.canonical_tool_name},),
         idempotency_key="model-request-1",
         sequence=1,
         requested_at=NOW,
@@ -165,6 +170,51 @@ async def _suspend_write(
     approvals = repository.list_approvals("session-1")
     parts = AgentSessionRepository(repository.db_path).list_parts("session-1")
     assert len(approvals) == 1 and approvals[0]["decision"] == "pending"
+    assert len(parts) == 1 and parts[0]["status"] == "pending"
+    return repository, registry, provider, invocation, str(parts[0]["id"])
+
+
+async def _suspend_execute(
+    tmp_path: Path,
+    command: str,
+) -> tuple[AgentRuntimeRepository, WorkerRegistry, PiRuntimeProvider, CanonicalToolInvocation, str]:
+    repository, registry, provider = _runtime(
+        tmp_path,
+        allowed_tools=("workspace.execute", "workspace.run_tests"),
+    )
+    handle = await provider.start_turn("session-1", "run the approved command")
+    registry.require("runtime-1").connection.pop_outbound(0.1)
+    invocation = CanonicalToolInvocation(
+        invocation_id="invocation-execute-1",
+        tool_call_id="call-execute-1",
+        operation_id=handle.operation_id,
+        session_id="session-1",
+        turn_id=handle.turn_id,
+        canonical_tool_name="workspace.execute",
+        arguments={"command": command, "timeout": 10},
+        idempotency_key="invocation-execute-1",
+        sequence=2,
+        requested_at=NOW,
+    )
+    _persist_tool_call(
+        repository,
+        operation_id=handle.operation_id,
+        turn_id=handle.turn_id,
+        invocation=invocation,
+    )
+    await provider.handle_frame(
+        ToolInvokeFrame(
+            frame_id="tool-invoke-execute-1",
+            correlation_id=invocation.invocation_id,
+            session_id="session-1",
+            operation_id=handle.operation_id,
+            sequence=2,
+            sent_at=NOW,
+            payload={"invocation": invocation},
+        ),
+        runtime_instance_id="runtime-1",
+    )
+    parts = AgentSessionRepository(repository.db_path).list_parts("session-1")
     assert len(parts) == 1 and parts[0]["status"] == "pending"
     return repository, registry, provider, invocation, str(parts[0]["id"])
 
@@ -380,6 +430,63 @@ async def test_stale_conflicting_approval_is_rejected_without_dispatch(tmp_path:
     assert repository.get_invocation(invocation.invocation_id)["status"] == "running"
     await provider.resume_approval(part_id, prepared)
     assert (tmp_path / "output.txt").read_text(encoding="utf-8") == "approved content"
+
+
+@pytest.mark.asyncio
+async def test_approved_execute_dispatches_once_through_the_managed_boundary(tmp_path: Path) -> None:
+    script = tmp_path / "approved_command.py"
+    script.write_text(
+        "from pathlib import Path\nPath('command-result.txt').write_text('once', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    repository, registry, provider, invocation, part_id = await _suspend_execute(
+        tmp_path,
+        f'"{sys.executable}" "{script.name}"',
+    )
+    assert not (tmp_path / "command-result.txt").exists()
+    assert not any(
+        item["event_type"] == "invocation.dispatched"
+        for item in repository.list_journal("session-1")
+    )
+
+    prepared = provider.prepare_approval(part_id, approved=True)
+    await provider.resume_approval(part_id, prepared)
+
+    assert (tmp_path / "command-result.txt").read_text(encoding="utf-8") == "once"
+    assert repository.get_invocation(invocation.invocation_id)["status"] == "success"
+    assert sum(
+        item["event_type"] == "invocation.dispatched"
+        for item in repository.list_journal("session-1")
+    ) == 1
+    frames = [
+        decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1)),
+        decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1)),
+    ]
+    assert [frame.type.value for frame in frames] == ["runtime.resolve_approval", "tool.result"]
+
+
+@pytest.mark.asyncio
+async def test_worker_loss_after_command_approval_never_replays_the_command(tmp_path: Path) -> None:
+    repository, registry, provider, invocation, part_id = await _suspend_execute(
+        tmp_path,
+        "echo must-not-run",
+    )
+    provider.prepare_approval(part_id, approved=True)
+    assert registry.disconnect("runtime-1", "connection-1") is True
+
+    await provider.handle_worker_disconnect("runtime-1")
+
+    stored = repository.get_invocation(invocation.invocation_id)
+    assert stored is not None
+    assert stored["status"] == "error"
+    assert stored["payload"]["result"]["error_code"] == "unknown_mutation_outcome"
+    recovery = [
+        item
+        for item in repository.list_journal("session-1")
+        if item["event_type"] == "recovery.classified"
+    ]
+    assert recovery[-1]["payload"]["classification"] == "needs_manual_review"
+    assert recovery[-1]["payload"]["auto_retry"] is False
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from ..taxonomy import ToolKind, defaults_for_kind
 
 _EXECUTE_TIMEOUT_SECONDS = 300
 _MAX_OUTPUT_BYTES = 500_000
+CommandRunner = Callable[[str, int | None], Awaitable["ExecuteOutput"]]
 
 
 class _StrictModel(BaseModel):
@@ -133,7 +135,12 @@ async def _run_command(command: str, root: Path, timeout: int | None) -> Execute
     return ExecuteOutput(output=text or "<no output>", exit_code=exit_code, truncated=truncated)
 
 
-def make_execute_handlers(project_root: str | Path, *, shell_env: dict[str, str] | None = None) -> dict[str, Any]:
+def make_execute_handlers(
+    project_root: str | Path,
+    *,
+    shell_env: dict[str, str] | None = None,
+    command_runner: CommandRunner | None = None,
+) -> dict[str, Any]:
     """Return ``{canonical_name: async handler}`` for managed execution tools.
 
     Handlers run only after the Task-7 Gateway has authorized the invocation.
@@ -144,10 +151,16 @@ def make_execute_handlers(project_root: str | Path, *, shell_env: dict[str, str]
     root = Path(project_root).resolve()
 
     async def execute(request: ExecuteInput) -> ExecuteOutput:
+        if command_runner is not None:
+            return await command_runner(request.command, request.timeout)
         return await _run_command(request.command, root, request.timeout)
 
     async def run_tests(request: RunTestsInput) -> RunTestsOutput:
-        result = await _run_command(request.command, root, request.timeout)
+        result = (
+            await command_runner(request.command, request.timeout)
+            if command_runner is not None
+            else await _run_command(request.command, root, request.timeout)
+        )
         return RunTestsOutput(
             output=result.output,
             exit_code=result.exit_code,
