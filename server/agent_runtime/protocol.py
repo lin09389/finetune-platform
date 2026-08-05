@@ -31,6 +31,7 @@ from .contracts import (
     ResultRef,
     RuntimeAcknowledgement,
     RuntimeDomainModel,
+    RuntimeRestoreState,
     SnapshotCandidate,
     SteeringCommand,
     TurnRequest,
@@ -68,6 +69,7 @@ OPAQUE_CORRELATION_KEYS: Final[frozenset[str]] = frozenset(
         "tools",
         "usage",
         "assistant_message",
+        "restore_state",
     }
 )
 
@@ -142,6 +144,15 @@ class RestorePayload(RuntimeDomainModel):
     restore_sequence: NonNegativeSequence
     snapshot_ref: ResultRef | None = None
     pending_invocation_id: NonEmptyId | None = None
+    restore_state: RuntimeRestoreState | None = None
+
+    @model_validator(mode="after")
+    def validate_restore_correlation(self) -> RestorePayload:
+        if self.restore_state is not None:
+            invocation_id = self.restore_state.pending_invocation.invocation_id
+            if self.pending_invocation_id != invocation_id:
+                raise ValueError("restore pending invocation correlation mismatch")
+        return self
 
 
 class CloseSessionPayload(RuntimeDomainModel):
@@ -236,6 +247,13 @@ class ResolveApprovalFrame(_FrameBase):
 class RestoreFrame(_FrameBase):
     type: Literal[FrameType.RUNTIME_RESTORE] = FrameType.RUNTIME_RESTORE
     payload: RestorePayload
+
+    @model_validator(mode="after")
+    def validate_restore_session(self) -> RestoreFrame:
+        state = self.payload.restore_state
+        if state is not None and state.pending_invocation.session_id != self.session_id:
+            raise ValueError("restore session correlation mismatch")
+        return self
 
 
 class CloseSessionFrame(_FrameBase):

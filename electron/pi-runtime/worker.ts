@@ -238,6 +238,7 @@ class PiTransportWorker {
   private fatal = false;
   private exited = false;
   private activeTurnHost: PiTurnHost | null = null;
+  private activeRestoreReady: Promise<void> | null = null;
 
   constructor() {
     assertMinimalEnvironment();
@@ -281,6 +282,7 @@ class PiTransportWorker {
     this.closing = true;
     this.activeTurnHost?.cancel();
     this.activeTurnHost = null;
+    this.activeRestoreReady = null;
     this.clearReconnectTimer();
     this.clearHeartbeatTimer();
     if (!this.socket || this.socket.readyState === WebSocket.CLOSED) {
@@ -379,6 +381,7 @@ class PiTransportWorker {
       }
       this.activeTurnHost?.cancel();
       this.activeTurnHost = null;
+      this.activeRestoreReady = null;
       status({ type: "disconnected", close_code: code });
       this.scheduleReconnect();
     });
@@ -422,12 +425,38 @@ class PiTransportWorker {
         return;
       }
       const host = new PiTurnHost(this.sendFrame.bind(this), () => {
-        if (this.activeTurnHost === host) this.activeTurnHost = null;
+        if (this.activeTurnHost === host) {
+          this.activeTurnHost = null;
+          this.activeRestoreReady = null;
+        }
       });
       this.activeTurnHost = host;
       void host.start(frame).catch(() => {
         status({ type: "rejected", code: "PI_RUNTIME_TURN_FAILED", retryable: false });
         if (this.activeTurnHost === host) this.activeTurnHost = null;
+      });
+      return;
+    }
+    if (frame.type === "runtime.restore") {
+      if (this.activeTurnHost) {
+        status({ type: "rejected", code: "PI_RUNTIME_TURN_BUSY", retryable: false });
+        return;
+      }
+      const host = new PiTurnHost(this.sendFrame.bind(this), () => {
+        if (this.activeTurnHost === host) {
+          this.activeTurnHost = null;
+          this.activeRestoreReady = null;
+        }
+      });
+      this.activeTurnHost = host;
+      const restoreReady = host.restore(frame);
+      this.activeRestoreReady = restoreReady;
+      void restoreReady.catch(() => {
+        status({ type: "rejected", code: "PI_RUNTIME_RESTORE_FAILED", retryable: false });
+        if (this.activeTurnHost === host) {
+          this.activeTurnHost = null;
+          this.activeRestoreReady = null;
+        }
       });
       return;
     }
@@ -444,7 +473,8 @@ class PiTransportWorker {
     ) {
       const host = this.activeTurnHost;
       if (host) {
-        void host.handleFrame(frame).catch(() => host.cancel());
+        const ready = this.activeRestoreReady || Promise.resolve();
+        void ready.then(() => host.handleFrame(frame)).catch(() => host.cancel());
       }
       return;
     }

@@ -19,6 +19,7 @@ export const OPAQUE_CORRELATION_KEYS = new Set([
   "tools",
   "usage",
   "assistant_message",
+  "restore_state",
 ]);
 
 export const FRAME_TYPES = [
@@ -538,6 +539,49 @@ function requireResolution(value: unknown, path: string): JsonObject {
   });
 }
 
+function requireRestoreState(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set(["system_prompt", "model_ref", "messages", "tools", "pending_invocation"]),
+    path,
+    new Set(["model_ref", "messages", "pending_invocation"]),
+  );
+  if (!Array.isArray(value.messages) || value.messages.length < 2) {
+    throw new ProtocolError(`${path}.messages must contain user and assistant messages`);
+  }
+  const messages = value.messages.map((item, index) =>
+    requireJsonObject(item, `${path}.messages[${index}]`));
+  const tools = value.tools === undefined
+    ? []
+    : Array.isArray(value.tools)
+      ? value.tools.map((item, index) => requireJsonObject(item, `${path}.tools[${index}]`))
+      : (() => { throw new ProtocolError(`${path}.tools must be an array`); })();
+  const invocation = requireInvocation(value.pending_invocation, `${path}.pending_invocation`);
+  const finalMessage = messages[messages.length - 1];
+  if (finalMessage.role !== "assistant" || !Array.isArray(finalMessage.content)) {
+    throw new ProtocolError(`${path}.messages must end with an assistant tool-call message`);
+  }
+  const hasToolCall = finalMessage.content.some((item) => {
+    if (!isObject(item)) return false;
+    return item.type === "toolCall"
+      && item.id === invocation.tool_call_id
+      && item.name === invocation.canonical_tool_name;
+  });
+  if (!hasToolCall) {
+    throw new ProtocolError(`${path} is missing the pending canonical tool call`);
+  }
+  return asJsonObject({
+    system_prompt: requireOptionalInlineText(value.system_prompt, `${path}.system_prompt`),
+    model_ref: requireString(value.model_ref, `${path}.model_ref`),
+    messages,
+    tools,
+    pending_invocation: invocation,
+  });
+}
+
 function requireModelRequest(value: unknown, path: string): JsonObject {
   if (!isObject(value)) {
     throw new ProtocolError(`${path} must be an object`);
@@ -968,14 +1012,25 @@ function validatePayload(type: FrameType, payload: unknown): JsonObject {
     case "runtime.restore":
       assertExactKeys(
         payload,
-        new Set(["restore_sequence", "snapshot_ref", "pending_invocation_id"]),
+        new Set(["restore_sequence", "snapshot_ref", "pending_invocation_id", "restore_state"]),
         "payload",
         new Set(["restore_sequence"]),
       );
+      const restoreState = payload.restore_state === undefined || payload.restore_state === null
+        ? null
+        : requireRestoreState(payload.restore_state, "payload.restore_state");
+      const pendingInvocationId = requireOptionalString(payload.pending_invocation_id, "payload.pending_invocation_id");
+      const restoredInvocation = restoreState && isObject(restoreState.pending_invocation)
+        ? restoreState.pending_invocation
+        : null;
+      if (restoredInvocation && pendingInvocationId !== restoredInvocation.invocation_id) {
+        throw new ProtocolError("payload restore pending invocation correlation mismatch");
+      }
       return asJsonObject({
         restore_sequence: requireSequence(payload.restore_sequence, "payload.restore_sequence"),
         snapshot_ref: requireOptionalResultRef(payload.snapshot_ref, "payload.snapshot_ref"),
-        pending_invocation_id: requireOptionalString(payload.pending_invocation_id, "payload.pending_invocation_id"),
+        pending_invocation_id: pendingInvocationId,
+        restore_state: restoreState,
       });
     case "runtime.close_session":
       assertExactKeys(payload, new Set(["reason"]), "payload");
@@ -1081,6 +1136,13 @@ export function validateRuntimeFrame(value: unknown): RuntimeFrame {
     sent_at: requireUtcTimestamp(value.sent_at, "sent_at"),
     payload: validatePayload(value.type, value.payload),
   });
+  if (frame.type === "runtime.restore") {
+    const state = isObject(frame.payload.restore_state) ? frame.payload.restore_state : null;
+    const invocation = state && isObject(state.pending_invocation) ? state.pending_invocation : null;
+    if (invocation && invocation.session_id !== frame.session_id) {
+      throw new ProtocolError("restore session correlation mismatch");
+    }
+  }
   correlateEnvelope(frame);
   return frame;
 }

@@ -25,6 +25,9 @@ class ApprovalService:
         part = self.service.repository.get_part(part_id)
         if not part:
             raise ValueError("Agent part not found")
+        payload = part.get("payload") if isinstance(part.get("payload"), dict) else {}
+        if payload.get("runtime") == "pi":
+            raise ValueError("Pi permission decisions require the resumable approval endpoint")
         return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(self._approve_deepagents_action(part, approved)))
 
     async def approve_permission_async(
@@ -46,6 +49,21 @@ class ApprovalService:
         session = self.service.repository.get_session(part["session_id"]) or {}
         from agent_session.state import ensure_session_state
         metadata = ensure_session_state(dict(session.get("metadata") or {}))
+        payload = part.get("payload") if isinstance(part.get("payload"), dict) else {}
+        if payload.get("runtime") == "pi":
+            if len(decisions) != 1 or decisions[0].get("type") not in {"approve", "reject"}:
+                raise ValueError("Pi permission approvals accept exactly one approve/reject decision")
+            provider = self._pi_runtime_provider()
+            prepared = provider.prepare_approval(
+                part_id,
+                approved=decisions[0].get("type") == "approve",
+            )
+            result = self.service.repository.get_session(part["session_id"]) or session
+            result["parts"] = self.service.repository.list_parts(part["session_id"])
+            return (
+                AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(result)),
+                {"runtime": "pi", "part_id": part_id, "prepared": prepared},
+            )
         if metadata.get("runtime") != "deepagents":
             if len(decisions) != 1:
                 raise ValueError("Legacy permission approvals accept exactly one decision")
@@ -67,7 +85,9 @@ class ApprovalService:
         background_tasks: BackgroundTasks,
     ) -> AgentSessionResponse:
         response, decision = self._record_permission_decision(part_id, decisions)
-        if decision is not None and self._can_resume_permission(response):
+        if decision is not None and decision.get("runtime") == "pi":
+            background_tasks.add_task(self._resume_pi_permission_background, decision)
+        elif decision is not None and self._can_resume_permission(response):
             background_tasks.add_task(self._resume_permission_background, response.id, decision)
         return response
 
@@ -121,9 +141,40 @@ class ApprovalService:
 
     async def decide_permission_async(self, part_id: str, decisions: list[dict[str, Any]], background_tasks: BackgroundTasks) -> AgentSessionResponse:
         response, decision = await run_sync(self._record_permission_decision, part_id, decisions)
-        if decision is not None and self._can_resume_permission(response):
+        if decision is not None and decision.get("runtime") == "pi":
+            background_tasks.add_task(self._resume_pi_permission_background, decision)
+        elif decision is not None and self._can_resume_permission(response):
             background_tasks.add_task(self._resume_permission_background, response.id, decision)
         return response
+
+    def _pi_runtime_provider(self):
+        from agent_runtime.pi_provider import get_default_pi_runtime_provider
+
+        provider = getattr(self.service, "pi_runtime_provider", None)
+        if provider is None:
+            provider = get_default_pi_runtime_provider()
+        if provider is None:
+            raise ValueError("Pi runtime worker is not ready")
+        return provider
+
+    async def _resume_pi_permission_background(self, decision: dict[str, Any]) -> None:
+        provider = self._pi_runtime_provider()
+        try:
+            await provider.resume_approval(
+                str(decision["part_id"]),
+                decision["prepared"],
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            prepared = decision.get("prepared")
+            invocation = getattr(prepared, "invocation", None)
+            session_id = str(getattr(invocation, "session_id", ""))
+            try:
+                if session_id:
+                    self.service.background_manager.record_prompt_failure(session_id, exc)
+            except Exception:
+                pass
 
     def _approve_deepagents_action(self, part: dict[str, Any], approved: bool) -> dict[str, Any]:
         session_id = str(part.get("session_id") or "")

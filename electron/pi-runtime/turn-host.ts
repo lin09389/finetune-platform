@@ -38,6 +38,12 @@ type PendingTool = {
   reject: (error: Error) => void;
 };
 
+type RestoredTool = {
+  invocationId: string;
+  toolCallId: string;
+  toolName: string;
+};
+
 function nativeImport<T>(specifier: string): Promise<T> {
   const loader = new Function("moduleName", "return import(moduleName);") as (moduleName: string) => Promise<T>;
   return loader(specifier);
@@ -103,6 +109,7 @@ class PiToolRpcBridge {
   private readonly sendFrame: SendFrame;
   private sequence = 0;
   private readonly pending = new Map<string, PendingTool>();
+  private restored: RestoredTool | null = null;
 
   constructor(turn: Turn, sendFrame: SendFrame) {
     this.turn = turn;
@@ -149,6 +156,24 @@ class PiToolRpcBridge {
       details: output as Record<string, unknown>,
     });
     return true;
+  }
+
+  restore(invocation: JsonObject): void {
+    this.restored = {
+      invocationId: textValue(invocation.invocation_id),
+      toolCallId: textValue(invocation.tool_call_id),
+      toolName: textValue(invocation.canonical_tool_name),
+    };
+  }
+
+  takeRestoredResult(frame: RuntimeFrame): { tool: RestoredTool; result: JsonObject } | null {
+    if (frame.type !== "tool.result" && frame.type !== "tool.error") return null;
+    const payload = asRecord(frame.payload) || {};
+    const result = asRecord(payload.result);
+    const restored = this.restored;
+    if (!result || !restored || textValue(result.invocation_id) !== restored.invocationId) return null;
+    this.restored = null;
+    return { tool: restored, result: result as JsonObject };
   }
 
   abort(): void {
@@ -243,33 +268,11 @@ export class PiTurnHost {
       await this.fail("invalid Pi turn command");
       return;
     }
-    this.turn = turn;
-    this.toolBridge = new PiToolRpcBridge(turn, this.sendFrame);
-    this.runner = new PiSessionRunner({
-      sessionId: turn.session_id,
-      operationId: turn.operation_id,
-      turnId: turn.turn_id,
-      sendFrame: this.sendFrame,
-    });
+    await this.initialize(turn, []);
     await this.lifecycle("turn.started", { turn_id: turn.turn_id });
     try {
-      const module = await nativeImport<typeof import("@earendil-works/pi-agent-core")>("@earendil-works/pi-agent-core");
-      const model = modelForTurn(turn);
-      const bridge = this.toolBridge;
-      const agent = new module.Agent({
-        streamFn: this.runner.streamFn,
-        toolExecution: "sequential",
-        sessionId: turn.session_id,
-        initialState: {
-          systemPrompt: textValue(turn.system_prompt),
-          model,
-          messages: [],
-          tools: bridge?.tools() || [],
-          thinkingLevel: "off",
-        },
-      });
-      this.agent = agent;
-      agent.subscribe((event) => this.enqueueAgentEvent(event));
+      const agent = this.agent;
+      if (!agent) throw new Error("Pi agent initialization failed");
       await agent.prompt(turn.prompt_text);
       await agent.waitForIdle();
       await this.flushAgentEvents();
@@ -285,7 +288,59 @@ export class PiTurnHost {
     }
   }
 
+  async restore(frame: RuntimeFrame): Promise<void> {
+    const payload = asRecord(frame.payload) || {};
+    const restoreState = asRecord(payload.restore_state);
+    const invocation = asRecord(restoreState?.pending_invocation);
+    const messages = Array.isArray(restoreState?.messages) ? restoreState.messages : null;
+    if (!restoreState || !invocation || !messages || messages.length < 2) {
+      throw new Error("invalid Pi restore command");
+    }
+    const turn: Turn = {
+      operation_id: textValue(invocation.operation_id),
+      session_id: textValue(invocation.session_id),
+      turn_id: textValue(invocation.turn_id),
+      prompt_text: "",
+      system_prompt: textValue(restoreState.system_prompt),
+      model_ref: textValue(restoreState.model_ref),
+      tools: Array.isArray(restoreState.tools) ? restoreState.tools.map(jsonObject) : [],
+    };
+    // runtime.restore is an independently journaled command and therefore has
+    // its own operation_id. The nested invocation retains the original turn
+    // operation; only session ownership must match the restore envelope.
+    if (turn.session_id !== frame.session_id) {
+      throw new Error("Pi restore correlation mismatch");
+    }
+    await this.initialize(turn, messages.map(jsonObject));
+    this.toolBridge?.restore(invocation as JsonObject);
+  }
+
   async handleFrame(frame: RuntimeFrame): Promise<boolean> {
+    const restored = this.toolBridge?.takeRestoredResult(frame);
+    if (restored && this.agent) {
+      const result = restored.result;
+      const output = jsonObject(result.output);
+      const inlineText = textValue(result.inline_text);
+      this.agent.state.messages = [
+        ...this.agent.state.messages,
+        {
+          role: "toolResult",
+          toolCallId: restored.tool.toolCallId,
+          toolName: restored.tool.toolName,
+          content: [{
+            type: "text",
+            text: result.status === "success"
+              ? inlineText || JSON.stringify(output) || ""
+              : safeDetail(result.error_message, "canonical tool execution failed"),
+          }],
+          details: output as Record<string, unknown>,
+          isError: result.status !== "success",
+          timestamp: Date.now(),
+        },
+      ];
+      void this.continueRestored();
+      return true;
+    }
     if (this.toolBridge && await this.toolBridge.handleFrame(frame)) return true;
     return this.runner?.handleFrame(frame) || false;
   }
@@ -294,6 +349,52 @@ export class PiTurnHost {
     this.cancelled = true;
     this.agent?.abort();
     this.toolBridge?.abort();
+  }
+
+  private async initialize(turn: Turn, messages: JsonObject[]): Promise<void> {
+    this.turn = turn;
+    this.toolBridge = new PiToolRpcBridge(turn, this.sendFrame);
+    this.runner = new PiSessionRunner({
+      sessionId: turn.session_id,
+      operationId: turn.operation_id,
+      turnId: turn.turn_id,
+      sendFrame: this.sendFrame,
+    });
+    const module = await nativeImport<typeof import("@earendil-works/pi-agent-core")>("@earendil-works/pi-agent-core");
+    const agent = new module.Agent({
+      streamFn: this.runner.streamFn,
+      toolExecution: "sequential",
+      sessionId: turn.session_id,
+      initialState: {
+        systemPrompt: textValue(turn.system_prompt),
+        model: modelForTurn(turn),
+        messages: messages as any,
+        tools: this.toolBridge.tools(),
+        thinkingLevel: "off",
+      },
+    });
+    this.agent = agent;
+    agent.subscribe((event) => this.enqueueAgentEvent(event));
+  }
+
+  private async continueRestored(): Promise<void> {
+    const agent = this.agent;
+    const turn = this.turn;
+    if (!agent || !turn || this.finished) return;
+    try {
+      await agent.continue();
+      await agent.waitForIdle();
+      await this.flushAgentEvents();
+      if (this.cancelled || agent.state.errorMessage) {
+        await this.lifecycle("turn.failed", { turn_id: turn.turn_id, detail: this.cancelled ? "cancelled" : "Pi turn failed" });
+      } else {
+        await this.lifecycle("turn.completed", { turn_id: turn.turn_id });
+      }
+    } catch (_error) {
+      await this.fail(this.cancelled ? "cancelled" : "Pi turn failed");
+    } finally {
+      this.finish();
+    }
   }
 
   private enqueueAgentEvent(event: AgentEvent): void {

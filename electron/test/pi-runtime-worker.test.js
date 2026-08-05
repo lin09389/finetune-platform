@@ -516,6 +516,209 @@ test('real Pi Agent routes a projected read tool through the Python RPC boundary
   await once(child, 'exit');
 });
 
+test('worker restores an approved mutation exactly and continues without regenerating the tool call', async (t) => {
+  let sampleCount = 0;
+  let toolInvokeCount = 0;
+  let completed = false;
+  let restoredRequest;
+  const now = '2026-08-02T04:00:00Z';
+  const invocation = {
+    contract_kind: 'request',
+    invocation_id: 'restore-invocation-1',
+    tool_call_id: 'restore-call-1',
+    operation_id: 'original-turn-operation',
+    session_id: 'restore-session',
+    turn_id: 'restore-turn',
+    canonical_tool_name: 'workspace.write_file',
+    arguments: { file_path: 'output.txt', content: 'approved' },
+    idempotency_key: 'restore-invocation-1',
+    sequence: 3,
+    attempt: 1,
+    requested_at: now,
+  };
+  const tool = {
+    name: 'workspace.write_file',
+    description: 'Write one workspace file.',
+    parameters: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string' },
+        content: { type: 'string' },
+      },
+      required: ['file_path', 'content'],
+      additionalProperties: false,
+    },
+  };
+  const restore = {
+    schema_version: 'agent.pi.runtime.v1',
+    frame_id: 'restore-command-frame',
+    correlation_id: invocation.invocation_id,
+    session_id: invocation.session_id,
+    operation_id: 'restore-command-operation',
+    sequence: 10,
+    type: 'runtime.restore',
+    sent_at: now,
+    payload: {
+      restore_sequence: 3,
+      pending_invocation_id: invocation.invocation_id,
+      restore_state: {
+        system_prompt: 'Resume the exact approved Build turn.',
+        model_ref: 'server-authoritative-model',
+        messages: [
+          { role: 'user', content: 'write output.txt' },
+          {
+            role: 'assistant',
+            content: [{
+              type: 'toolCall',
+              id: invocation.tool_call_id,
+              name: invocation.canonical_tool_name,
+              arguments: invocation.arguments,
+            }],
+          },
+        ],
+        tools: [tool],
+        pending_invocation: invocation,
+      },
+    },
+  };
+  const resolution = {
+    schema_version: 'agent.pi.runtime.v1',
+    frame_id: 'resolve-command-frame',
+    correlation_id: invocation.invocation_id,
+    session_id: invocation.session_id,
+    operation_id: 'resolve-command-operation',
+    sequence: 11,
+    type: 'runtime.resolve_approval',
+    sent_at: now,
+    payload: {
+      resolution: {
+        contract_kind: 'command',
+        approval_id: 'approval-1',
+        invocation_id: invocation.invocation_id,
+        tool_call_id: invocation.tool_call_id,
+        operation_id: 'resolve-command-operation',
+        session_id: invocation.session_id,
+        decision: 'approve',
+        idempotency_key: 'resolve-approval-1',
+        resolved_at: now,
+      },
+    },
+  };
+  const result = {
+    schema_version: 'agent.pi.runtime.v1',
+    frame_id: 'restored-tool-result-frame',
+    correlation_id: invocation.invocation_id,
+    session_id: invocation.session_id,
+    operation_id: invocation.operation_id,
+    sequence: 12,
+    type: 'tool.result',
+    sent_at: now,
+    payload: {
+      result: {
+        contract_kind: 'result',
+        invocation_id: invocation.invocation_id,
+        tool_call_id: invocation.tool_call_id,
+        operation_id: invocation.operation_id,
+        session_id: invocation.session_id,
+        status: 'success',
+        inline_text: 'wrote output.txt',
+        output: { file_path: 'output.txt' },
+        result_ref: null,
+        error_code: null,
+        error_message: null,
+        completed_at: now,
+      },
+    },
+  };
+
+  const { server, url } = await localServer((socket) => {
+    socket.on('message', (message) => {
+      const value = JSON.parse(message.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify({
+          type: 'runtime.handshake.accepted',
+          schema_version: 'agent.pi.runtime.handshake.v1',
+          runtime_instance_id: 'runtime-worker-test',
+          process_binding_id: 'process-worker-test',
+          protocol_version: 'agent.pi.runtime.v1',
+          capabilities: {
+            protocol_version: 'agent.pi.runtime.v1',
+            tool_execution: 'sequential',
+            supports_steering: true,
+            supports_followup: true,
+            supports_approval_resume: true,
+            supports_snapshots: true,
+          },
+        }));
+        // Deliberately send all commands back-to-back. The worker must not
+        // drop the result while the asynchronous Pi host is restoring.
+        setTimeout(() => {
+          socket.send(JSON.stringify(restore));
+          socket.send(JSON.stringify(resolution));
+          socket.send(JSON.stringify(result));
+        }, 10);
+        return;
+      }
+      if (value.type === 'tool.invoke') {
+        toolInvokeCount += 1;
+        return;
+      }
+      if (value.type === 'model.sample') {
+        sampleCount += 1;
+        restoredRequest = value.payload.request;
+        socket.send(JSON.stringify({
+          schema_version: 'agent.pi.runtime.v1',
+          frame_id: 'restored-final-completion',
+          correlation_id: restoredRequest.request_id,
+          session_id: restoredRequest.session_id,
+          operation_id: restoredRequest.operation_id,
+          sequence: 13,
+          type: 'model.completion',
+          sent_at: now,
+          payload: {
+            completion: {
+              contract_kind: 'result',
+              request_id: restoredRequest.request_id,
+              operation_id: restoredRequest.operation_id,
+              session_id: restoredRequest.session_id,
+              stop_reason: 'stop',
+              assistant_message: {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'approved write completed' }],
+              },
+              completed_at: now,
+            },
+          },
+        }));
+        return;
+      }
+      if (value.type === 'turn.completed') completed = true;
+    });
+  });
+  t.after(() => server.close());
+  const child = spawnWorker(url);
+  t.after(() => { if (!child.killed) child.kill(); });
+  await child.__status((status) => status.type === 'ready');
+  await new Promise((resolve, reject) => {
+    const deadline = Date.now() + 3_000;
+    const poll = () => {
+      if (completed) return resolve();
+      if (Date.now() >= deadline) {
+        return reject(new Error(`restore timeout samples=${sampleCount} request=${JSON.stringify(restoredRequest)} statuses=${JSON.stringify(child.__output().statuses)} stderr=${child.__output().errorOutput}`));
+      }
+      setTimeout(poll, 10);
+    };
+    poll();
+  });
+  assert.equal(sampleCount, 1);
+  assert.equal(toolInvokeCount, 0);
+  assert.ok(restoredRequest.messages.some((message) => (
+    message.role === 'toolResult' && message.toolCallId === invocation.tool_call_id
+  )));
+  child.stdin.write('{"type":"close"}\n');
+  await once(child, 'exit');
+});
+
 test('worker refuses provider credentials in its child environment without leaking them', async (t) => {
   const child = spawnWorker('ws://127.0.0.1:9/not-used', { OPENAI_API_KEY: 'worker-secret-must-not-leak' });
   t.after(() => { if (!child.killed) child.kill(); });

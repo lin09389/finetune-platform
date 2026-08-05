@@ -818,13 +818,21 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         if current_status in {"success", "error", "cancelled"}:
             current_payload = load_json(row["payload_json"], {})
             existing_result = current_payload.get("result") if isinstance(current_payload, dict) else None
-            if existing_result != result_value:
+            # Approval rejection commits the deny decision and cancelled state
+            # before the canonical tool result is materialized.  A crash in
+            # that narrow window must be repairable by attaching the same
+            # cancelled result, while every conflicting terminal rewrite
+            # remains fail-closed.
+            if existing_result is None and current_status == status:
+                pass
+            elif existing_result != result_value:
                 raise RuntimeIdentityConflict("invocation already has a different terminal result")
-            data = dict(row)
-            data["arguments"] = load_json(data.pop("arguments_json", None), {})
-            _decode_payload(data)
-            return data
-        if current_status not in {"requested", "pending_approval", "running", "unknown"}:
+            else:
+                data = dict(row)
+                data["arguments"] = load_json(data.pop("arguments_json", None), {})
+                _decode_payload(data)
+                return data
+        elif current_status not in {"requested", "pending_approval", "running", "unknown"}:
             raise RuntimeIdentityConflict(
                 f"invocation {invocation_id} cannot transition from {current_status}"
             )
@@ -1421,6 +1429,241 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             operation=operation, journal=journal, outbox=outbox, duplicate=False
         )
 
+    def suspend_tool_approval(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        invocation_id: str,
+        approval: Mapping[str, Any],
+        title: str,
+        content: str,
+        public_event: Mapping[str, Any],
+    ) -> tuple[RuntimeWriteResult, dict[str, Any]]:
+        """Atomically suspend one durable invocation and create its UI part."""
+
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        invocation = conn.execute(
+            "SELECT * FROM agent_runtime_invocations WHERE invocation_id = ?",
+            (invocation_id,),
+        ).fetchone()
+        if invocation is None or invocation["session_id"] != session_id:
+            raise AgentRuntimeRepositoryError("approval suspension requires an owned invocation")
+        if invocation["operation_id"] != operation_id:
+            raise RuntimeIdentityConflict("approval suspension operation mismatch")
+        existing_approval = conn.execute(
+            "SELECT * FROM agent_runtime_approvals WHERE invocation_id = ?",
+            (invocation_id,),
+        ).fetchone()
+        if existing_approval is not None:
+            part_id = str(load_json(existing_approval["payload_json"], {}).get("part_id") or "")
+            part = conn.execute("SELECT * FROM agent_parts WHERE id = ?", (part_id,)).fetchone()
+            journal = conn.execute(
+                "SELECT * FROM agent_runtime_journal WHERE frame_id = ?",
+                (frame_id,),
+            ).fetchone()
+            if part is None or journal is None:
+                raise RuntimeIdentityConflict("approval suspension is incomplete")
+            part_value = dict(part)
+            part_value["payload"] = load_json(part_value.pop("payload", None), {})
+            journal_value = dict(journal)
+            _decode_payload(journal_value)
+            return (
+                RuntimeWriteResult(
+                    operation={"session_id": session_id, "operation_id": operation_id},
+                    journal=journal_value,
+                    outbox=self._outbox_for_sequence(conn, session_id, int(journal["sequence"])),
+                    duplicate=True,
+                ),
+                part_value,
+            )
+
+        part_id = f"agp_{uuid.uuid4().hex}"
+        approval_value = dict(_as_json_value(dict(approval)))
+        approval_value["part_id"] = part_id
+        event_payload = {
+            "approval": approval_value,
+            "invocation_id": invocation_id,
+            "part_id": part_id,
+        }
+        journal, duplicate = self._append_journal(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type="invocation.pending_approval",
+            payload=event_payload,
+            sequence=None,
+            identity_payload={
+                "event_type": "invocation.pending_approval",
+                "payload": event_payload,
+                "public_event": sanitize_public_payload(public_event),
+            },
+        )
+        if duplicate:
+            raise RuntimeIdentityConflict("approval suspension duplicate has no approval fact")
+        self._fail_after("journal")
+        now = utc_now()
+        current_payload = load_json(invocation["payload_json"], {})
+        next_payload = dict(current_payload) if isinstance(current_payload, dict) else {}
+        next_payload["status"] = "pending_approval"
+        conn.execute(
+            """
+            UPDATE agent_runtime_invocations
+            SET status = 'pending_approval', recovery_class = 'resume_pending_approval',
+                payload_json = ?, updated_at = ?
+            WHERE invocation_id = ? AND status = 'requested'
+            """,
+            (canonical_json(next_payload), now, invocation_id),
+        )
+        self._fail_after("invocation")
+        self._write_approval(
+            session_id=session_id,
+            operation_id=operation_id,
+            approval=approval_value,
+        )
+        self._fail_after("approval")
+        part_payload = {
+            "runtime": "pi",
+            "official_hitl": True,
+            "approval_id": approval_value["approval_id"],
+            "invocation_id": invocation_id,
+            "tool_call_id": approval_value["tool_call_id"],
+            "tool": approval_value.get("canonical_tool_name"),
+            "args": {},
+            "allowed_decisions": ["approve", "reject"],
+            "decisions": [],
+        }
+        conn.execute(
+            """
+            INSERT INTO agent_parts
+                (id, session_id, type, status, title, content, payload, created_at, updated_at)
+            VALUES (?, ?, 'permission', 'pending', ?, ?, ?, ?, ?)
+            """,
+            (part_id, session_id, title, content, canonical_json(part_payload), now, now),
+        )
+        self._fail_after("permission_part")
+        self._write_session_status(session_id, "waiting_approval")
+        self._fail_after("session_status")
+        sequence = int(journal["sequence"])
+        self._write_projection(
+            session_id=session_id,
+            sequence=sequence,
+            state={"status": "waiting_approval", "last_event_type": "permission_asked", "payload": public_event.get("payload") or {}},
+        )
+        self._fail_after("projection")
+        outbox = self._write_outbox(session_id=session_id, sequence=sequence, public_event=public_event)
+        self._fail_after("outbox")
+        part = conn.execute("SELECT * FROM agent_parts WHERE id = ?", (part_id,)).fetchone()
+        if part is None:
+            raise RuntimeError("approval part was not created")
+        part_value = dict(part)
+        part_value["payload"] = load_json(part_value.pop("payload", None), {})
+        return (
+            RuntimeWriteResult(
+                operation={"session_id": session_id, "operation_id": operation_id},
+                journal=journal,
+                outbox=outbox,
+                duplicate=False,
+            ),
+            part_value,
+        )
+
+    def resolve_tool_approval(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        approval_id: str,
+        part_id: str,
+        decision: str,
+        resolution: Mapping[str, Any],
+        public_event: Mapping[str, Any],
+    ) -> RuntimeWriteResult:
+        """Atomically resolve a Pi approval and make its invocation dispatchable."""
+
+        if decision not in {"approve", "reject"}:
+            raise AgentRuntimeRepositoryError("invalid approval resolution")
+        conn = self._require_connection()
+        approval = conn.execute(
+            "SELECT * FROM agent_runtime_approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        if approval is None or approval["session_id"] != session_id:
+            raise AgentRuntimeRepositoryError("approval was not found for this session")
+        current = str(approval["decision"])
+        if current != "pending":
+            if current != decision:
+                raise RuntimeIdentityConflict("approval already has a different decision")
+            result = self._existing_result(session_id=session_id, operation_id=operation_id)
+            return RuntimeWriteResult(
+                operation=result.operation,
+                journal=result.journal,
+                outbox=result.outbox,
+                duplicate=True,
+            )
+        stored = load_json(approval["payload_json"], {})
+        if str(stored.get("part_id") or "") != part_id:
+            raise RuntimeIdentityConflict("approval part correlation mismatch")
+        part = conn.execute("SELECT * FROM agent_parts WHERE id = ?", (part_id,)).fetchone()
+        if part is None or part["session_id"] != session_id or part["status"] != "pending":
+            raise RuntimeIdentityConflict("permission part is stale")
+        resolution_value = dict(_as_json_value(dict(resolution)))
+        command = self.accept_command(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            idempotency_key=str(resolution_value.get("idempotency_key") or frame_id),
+            operation_type="runtime.resolve_approval",
+            payload={"resolution": resolution_value},
+            session_status="running",
+            public_event=public_event,
+        )
+        now = utc_now()
+        approval_payload = dict(stored) if isinstance(stored, dict) else {}
+        approval_payload["decision"] = decision
+        approval_payload["resolution"] = resolution_value
+        conn.execute(
+            """
+            UPDATE agent_runtime_approvals
+            SET decision = ?, payload_json = ?, payload_digest = ?, resolved_at = ?
+            WHERE approval_id = ? AND decision = 'pending'
+            """,
+            (decision, canonical_json(approval_payload), payload_digest(approval_payload), now, approval_id),
+        )
+        self._fail_after("approval_resolution")
+        invocation_status = "running" if decision == "approve" else "cancelled"
+        conn.execute(
+            """
+            UPDATE agent_runtime_invocations
+            SET status = ?, recovery_class = NULL, updated_at = ?
+            WHERE invocation_id = ? AND status = 'pending_approval'
+            """,
+            (invocation_status, now, approval["invocation_id"]),
+        )
+        self._fail_after("invocation_resolution")
+        part_payload = load_json(part["payload"], {})
+        if not isinstance(part_payload, dict):
+            part_payload = {}
+        part_payload["decisions"] = [{"type": decision}]
+        part_payload["decided_at"] = now
+        conn.execute(
+            """
+            UPDATE agent_parts SET status = ?, payload = ?, updated_at = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            ("approved" if decision == "approve" else "blocked", canonical_json(part_payload), now, part_id),
+        )
+        self._fail_after("permission_part_resolution")
+        return RuntimeWriteResult(
+            operation=command.operation,
+            journal=command.journal,
+            outbox=command.outbox,
+            duplicate=False,
+        )
+
     def append_tool_result(
         self,
         *,
@@ -1724,6 +1967,62 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         ).fetchone()
         if row is None:
             raise RuntimeError("runtime binding insert did not produce a row")
+        result = dict(row)
+        result["capabilities"] = load_json(result.pop("capabilities_json", None), {})
+        return result
+
+    def rebind_runtime(
+        self,
+        *,
+        session_id: str,
+        binding_id: str,
+        runtime_version: str,
+        instance_id: str,
+        process_binding_id: str,
+        capabilities: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Rotate only the supervised process identity for an existing Pi binding."""
+
+        conn = self._require_connection()
+        existing = conn.execute(
+            "SELECT * FROM agent_runtime_bindings WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if existing is None or existing["binding_id"] != binding_id:
+            raise AgentRuntimeRepositoryError("runtime binding cannot be rebound")
+        conflict = conn.execute(
+            """
+            SELECT session_id FROM agent_runtime_bindings
+            WHERE process_binding_id = ? AND session_id != ?
+            """,
+            (process_binding_id, session_id),
+        ).fetchone()
+        if conflict is not None:
+            raise RuntimeIdentityConflict("runtime process binding is already in use")
+        now = utc_now()
+        conn.execute(
+            """
+            UPDATE agent_runtime_bindings
+            SET runtime_version = ?, instance_id = ?, process_binding_id = ?,
+                capabilities_json = ?, bound_at = ?
+            WHERE session_id = ? AND binding_id = ?
+            """,
+            (
+                runtime_version,
+                instance_id,
+                process_binding_id,
+                canonical_json(dict(capabilities or {})),
+                now,
+                session_id,
+                binding_id,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_bindings WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("runtime binding disappeared during rebind")
         result = dict(row)
         result["capabilities"] = load_json(result.pop("capabilities_json", None), {})
         return result

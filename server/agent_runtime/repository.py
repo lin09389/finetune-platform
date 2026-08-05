@@ -224,6 +224,16 @@ class AgentRuntimeRepository:
             result = uow.append_runtime_event(**kwargs)
         return result
 
+    def suspend_tool_approval(self, **kwargs: Any) -> tuple[RuntimeWriteResult, dict[str, Any]]:
+        with self.unit_of_work() as uow:
+            result = uow.suspend_tool_approval(**kwargs)
+        return result
+
+    def resolve_tool_approval(self, **kwargs: Any) -> RuntimeWriteResult:
+        with self.unit_of_work() as uow:
+            result = uow.resolve_tool_approval(**kwargs)
+        return result
+
     def append_tool_result(self, **kwargs: Any) -> RuntimeWriteResult:
         """Atomically persist a terminal tool result and invocation status."""
 
@@ -412,6 +422,15 @@ class AgentRuntimeRepository:
             result.append(data)
         return result
 
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_runtime_approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        data = _row_to_dict(row)
+        return _decode_payload(data) if data is not None else None
+
     def get_workbench_projection(self, session_id: str) -> dict[str, Any] | None:
         with get_db_pool(self.db_path).get_readonly_connection() as conn:
             row = conn.execute(
@@ -594,6 +613,10 @@ class AgentRuntimeRepository:
     def bind_runtime(self, **kwargs: Any) -> dict[str, Any]:
         with self.unit_of_work() as uow:
             return uow.bind_runtime(**kwargs)
+
+    def rebind_runtime(self, **kwargs: Any) -> dict[str, Any]:
+        with self.unit_of_work() as uow:
+            return uow.rebind_runtime(**kwargs)
 
 
 __all__ = [

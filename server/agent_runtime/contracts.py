@@ -593,6 +593,58 @@ class ApprovalResolutionRef(RuntimeDomainModel):
     resolved_at: UtcDateTime
 
 
+class RuntimeRestoreState(RuntimeDomainModel):
+    """Bounded Pi transcript required to resume one suspended tool call.
+
+    The state is data-only: it carries no provider credentials, host paths, or
+    executable handler references.  The final message must be the original
+    assistant tool-call message for ``pending_invocation`` so a restarted Pi
+    worker can append the durable result and call ``Agent.continue()`` without
+    asking the model to regenerate the tool call.
+    """
+
+    system_prompt: OptionalInlineText = None
+    model_ref: NonEmptyId = "server-authoritative-model"
+    messages: JsonObjectTuple
+    tools: JsonObjectTuple = ()
+    pending_invocation: CanonicalToolInvocation
+
+    @field_serializer("messages", "tools")
+    def serialize_json_tuples(self, value: tuple[FrozenJsonObject, ...]) -> list[JsonValue]:
+        return [thaw_json(item) for item in value]
+
+    @model_validator(mode="after")
+    def validate_pending_tool_call(self) -> RuntimeRestoreState:
+        if len(self.messages) < 2:
+            raise ValueError("restore state requires user and assistant messages")
+        final = self.messages[-1]
+        if final.get("role") != "assistant":
+            raise ValueError("restore state must end with an assistant message")
+        content = final.get("content")
+        if not isinstance(content, tuple | list):
+            raise ValueError("restore assistant message must contain tool calls")
+        match = next(
+            (
+                item
+                for item in content
+                if isinstance(item, Mapping)
+                and item.get("type") == "toolCall"
+                and item.get("id") == self.pending_invocation.tool_call_id
+                and item.get("name") == self.pending_invocation.canonical_tool_name
+            ),
+            None,
+        )
+        if match is None:
+            raise ValueError("restore state is missing the pending canonical tool call")
+        for index, message in enumerate(self.messages):
+            if json_utf8_byte_length(message) > MAX_INLINE_TEXT_BYTES:
+                raise ValueError(f"messages[{index}] exceeds inline bound")
+        for index, tool in enumerate(self.tools):
+            if json_utf8_byte_length(tool) > MAX_INLINE_TEXT_BYTES:
+                raise ValueError(f"tools[{index}] exceeds inline bound")
+        return self
+
+
 class SteeringCommand(RuntimeDomainModel):
     contract_kind: Literal[ContractKind.COMMAND] = ContractKind.COMMAND
     command_id: NonEmptyId

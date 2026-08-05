@@ -30,6 +30,7 @@ from agent_runtime.contracts import (
     ResultArtifactKind,
     ResultRef,
     RuntimeAcknowledgement,
+    RuntimeRestoreState,
     SnapshotCandidate,
     SteeringCommand,
     TurnRequest,
@@ -964,6 +965,50 @@ def test_field_deletion_parity_with_typescript() -> None:
                 }
             )
     assert not value_mismatches, f"Python/TS value-domain drift: {value_mismatches[:20]}"
+
+
+def test_restore_state_requires_the_original_assistant_tool_call() -> None:
+    invocation = CanonicalToolInvocation(
+        invocation_id="inv-restore",
+        tool_call_id="call-restore",
+        operation_id="op-1",
+        session_id="sess-1",
+        turn_id="turn-1",
+        canonical_tool_name="workspace.write_file",
+        arguments=freeze_json_object({"file_path": "/workspace/a.py", "content": "x"}),
+        idempotency_key="inv-restore",
+        sequence=9,
+        requested_at=UTC_NOW,
+    )
+    state = RuntimeRestoreState(
+        messages=(
+            freeze_json_object({"role": "user", "content": "write it"}),
+            freeze_json_object(
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "call-restore",
+                            "name": "workspace.write_file",
+                            "arguments": {"file_path": "/workspace/a.py", "content": "x"},
+                        }
+                    ],
+                }
+            ),
+        ),
+        tools=(freeze_json_object({"name": "workspace.write_file"}),),
+        pending_invocation=invocation,
+    )
+    assert state.pending_invocation.invocation_id == "inv-restore"
+    with pytest.raises(ValidationError, match="pending canonical tool call"):
+        RuntimeRestoreState(
+            messages=(
+                freeze_json_object({"role": "user", "content": "write it"}),
+                freeze_json_object({"role": "assistant", "content": []}),
+            ),
+            pending_invocation=invocation,
+        )
 
 
 def test_protocol_import_guard_subprocess() -> None:

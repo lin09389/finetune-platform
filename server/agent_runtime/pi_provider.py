@@ -10,6 +10,7 @@ not import or invoke the DeepAgents execution loop.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -20,6 +21,7 @@ from typing import Any
 from agent_session.repository import AgentSessionRepository
 from agent_session.runtime_contract import PI_BUILD_PROMPT, resolve_runtime_provider
 
+from .approval_resume import PiApprovalResolution, PiApprovalResumeCoordinator
 from .contracts import (
     CancellationRequest,
     CancelReason,
@@ -30,6 +32,8 @@ from .protocol import (
     CancelFrame,
     FrameType,
     LifecyclePayload,
+    ResolveApprovalFrame,
+    RestoreFrame,
     RuntimeFrame,
     StartTurnFrame,
     ToolErrorFrame,
@@ -41,7 +45,7 @@ from .repository import (
     RuntimeIdentityConflict,
     sanitize_public_payload,
 )
-from .tool_bridge import PiToolBridge
+from .tool_bridge import PiToolApprovalRequired, PiToolBridge
 from .worker_registry import WorkerNotReadyError, WorkerRegistry
 
 
@@ -112,6 +116,7 @@ class PiRuntimeProvider:
         self._bridges: dict[str, PiToolBridge] = {}
         self._turns: dict[str, PiTurnHandle] = {}
         self._completion_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._approval_resume = PiApprovalResumeCoordinator(repository, self.session_repository)
 
     def _session(self, session_id: str) -> dict[str, Any]:
         session = self.session_repository.get_session(session_id)
@@ -144,7 +149,7 @@ class PiRuntimeProvider:
             if self._tool_bridge_factory is not None:
                 bridge = self._tool_bridge_factory(session)
             else:
-                bridge = PiToolBridge.for_session(session)
+                bridge = PiToolBridge.for_session(session, runtime_repository=self.repository)
         self._bridges[session_id] = bridge
         return bridge
 
@@ -351,6 +356,15 @@ class PiRuntimeProvider:
             if future is not None and future.done():
                 self._turns.pop(session_id, None)
                 continue
+            pending = any(
+                item.get("turn_id") == handle.turn_id and item.get("status") == "pending_approval"
+                for item in self.repository.list_invocations(session_id)
+            )
+            if pending:
+                # The durable approval and original assistant tool-call image
+                # are the recovery authority.  A restarted worker will receive
+                # runtime.restore before the exact stored result.
+                continue
             try:
                 self.repository.append_runtime_event(
                     session_id=session_id,
@@ -482,6 +496,12 @@ class PiRuntimeProvider:
         payload = invocation.get("payload")
         result = payload.get("result") if isinstance(payload, Mapping) else None
         if not isinstance(result, Mapping):
+            # A rejected approval atomically marks the invocation cancelled
+            # before the canonical rejection result is appended.  Treat that
+            # narrow state as resumable so a retry can durably materialize the
+            # same rejection without ever dispatching the mutation.
+            if str(invocation.get("status") or "") == "cancelled":
+                return None
             raise PiRuntimeError("durable Pi tool result is incomplete")
         try:
             return CanonicalToolResult.model_validate(result)
@@ -620,7 +640,12 @@ class PiRuntimeProvider:
                 sequence=int(invocation_row.get("sequence") or 0),
             )
             return
-        result = await bridge.invoke(invocation)
+        try:
+            result = await bridge.invoke(invocation)
+        except PiToolApprovalRequired:
+            self._approval_resume.suspend(invocation)
+            self._publish_committed(frame.session_id)
+            return
         result_write = self.repository.append_tool_result(
             session_id=frame.session_id,
             frame_id=_new_id("pi-tool-result-fact"),
@@ -647,6 +672,167 @@ class PiRuntimeProvider:
             result=result,
             sequence=int(result_write.journal["sequence"]),
         )
+
+    def prepare_approval(self, part_id: str, *, approved: bool) -> PiApprovalResolution:
+        """Atomically persist the decision before any resumed dispatch."""
+
+        return self._approval_resume.resolve(part_id, approved=approved)
+
+    async def resume_approval(
+        self,
+        part_id: str,
+        resolved: PiApprovalResolution,
+    ) -> dict[str, Any]:
+        """Resume a previously committed Pi approval without model regeneration."""
+
+        invocation = resolved.invocation
+        approved = resolved.resolution.decision == "approve"
+        session = self._session(invocation.session_id)
+        worker = self._worker(session)
+        handle = self._turns.get(invocation.session_id)
+        needs_restore = handle is None or handle.turn_id != invocation.turn_id
+        if needs_restore:
+            self.repository.rebind_runtime(
+                session_id=invocation.session_id,
+                binding_id=f"binding-{invocation.session_id}",
+                runtime_version=worker.identity.runtime_version,
+                instance_id=worker.identity.instance_id,
+                process_binding_id=worker.identity.process_binding_id,
+                capabilities=worker.capabilities.model_dump(mode="json"),
+            )
+            handle = PiTurnHandle(
+                session_id=invocation.session_id,
+                operation_id=invocation.operation_id,
+                turn_id=invocation.turn_id,
+                runtime_instance_id=worker.identity.instance_id,
+                tools=tuple(dict(item) for item in resolved.restore_state.tools),
+            )
+            self._turns[invocation.session_id] = handle
+        needs_restore = needs_restore or handle.runtime_instance_id != worker.identity.instance_id
+        if needs_restore:
+            handle = PiTurnHandle(
+                session_id=handle.session_id,
+                operation_id=handle.operation_id,
+                turn_id=handle.turn_id,
+                runtime_instance_id=worker.identity.instance_id,
+                tools=handle.tools,
+            )
+            self._turns[invocation.session_id] = handle
+            restore_digest = hashlib.sha256(
+                f"{invocation.session_id}:{invocation.invocation_id}".encode()
+            ).hexdigest()[:32]
+            restore_operation_id = f"pi-restore-op-{restore_digest}"
+            restore_frame_id = f"pi-restore-frame-{restore_digest}"
+            restore_payload = {
+                "restore_sequence": invocation.sequence,
+                "pending_invocation_id": invocation.invocation_id,
+                "restore_state": resolved.restore_state,
+            }
+            restore_write = self.repository.accept_command(
+                session_id=invocation.session_id,
+                frame_id=restore_frame_id,
+                operation_id=restore_operation_id,
+                idempotency_key=f"pi-restore:{invocation.invocation_id}",
+                operation_type=FrameType.RUNTIME_RESTORE.value,
+                payload=restore_payload,
+            )
+            restore = RestoreFrame(
+                frame_id=restore_frame_id,
+                correlation_id=invocation.invocation_id,
+                session_id=invocation.session_id,
+                operation_id=restore_operation_id,
+                sequence=int(restore_write.journal["sequence"]),
+                sent_at=datetime.now(UTC),
+                payload=restore_payload,
+            )
+            self.registry.send_command(worker.identity.instance_id, restore)
+
+        resolution_frame = ResolveApprovalFrame(
+            frame_id=resolved.command_frame_id,
+            correlation_id=invocation.invocation_id,
+            session_id=invocation.session_id,
+            operation_id=resolved.resolution.operation_id,
+            sequence=resolved.command_sequence,
+            sent_at=datetime.now(UTC),
+            payload={"resolution": resolved.resolution},
+        )
+        self.registry.send_command(worker.identity.instance_id, resolution_frame)
+
+        stored = self._stored_tool_result(invocation.invocation_id)
+        if stored is not None:
+            result = stored
+        elif resolved.duplicate:
+            # The approval had already transitioned to running but no terminal
+            # fact exists.  Dispatch may have crossed the process boundary;
+            # automatic replay could duplicate a mutation.
+            result = CanonicalToolResult(
+                invocation_id=invocation.invocation_id,
+                tool_call_id=invocation.tool_call_id,
+                operation_id=invocation.operation_id,
+                session_id=invocation.session_id,
+                status="error",
+                error_code="unknown_mutation_outcome",
+                error_message="tool outcome requires manual review",
+                completed_at=datetime.now(UTC),
+            )
+        elif approved:
+            bridge = self._bridge(session)
+            result = await bridge.invoke(invocation, approved=True)
+        else:
+            result = CanonicalToolResult(
+                invocation_id=invocation.invocation_id,
+                tool_call_id=invocation.tool_call_id,
+                operation_id=invocation.operation_id,
+                session_id=invocation.session_id,
+                status="cancelled",
+                error_code="approval_rejected",
+                error_message="tool execution was rejected",
+                completed_at=datetime.now(UTC),
+            )
+
+        if stored is None:
+            result_write = self.repository.append_tool_result(
+                session_id=invocation.session_id,
+                frame_id=f"pi-tool-result-{invocation.invocation_id}",
+                operation_id=invocation.operation_id,
+                result=result.model_dump(mode="json"),
+                public_event={
+                    "event_type": "tool.completed" if result.status == "success" else "tool.failed",
+                    "message": "Pi tool completed" if result.status == "success" else "Pi tool failed",
+                    "payload": {
+                        "turn_id": invocation.turn_id,
+                        "tool_call_id": invocation.tool_call_id,
+                        "canonical_tool_name": invocation.canonical_tool_name,
+                        "status": result.status,
+                        "error_code": result.error_code,
+                    },
+                },
+            )
+            sequence = int(result_write.journal["sequence"])
+            self._publish_committed(invocation.session_id)
+        else:
+            row = self.repository.get_invocation(invocation.invocation_id) or {}
+            sequence = int(row.get("sequence") or 0)
+        pseudo_frame = ToolInvokeFrame(
+            frame_id=_new_id("pi-restored-tool"),
+            correlation_id=invocation.invocation_id,
+            session_id=invocation.session_id,
+            operation_id=invocation.operation_id,
+            sequence=invocation.sequence,
+            sent_at=datetime.now(UTC),
+            payload={"invocation": invocation},
+        )
+        self._enqueue_tool_result(
+            runtime_instance_id=worker.identity.instance_id,
+            frame=pseudo_frame,
+            result=result,
+            sequence=sequence,
+        )
+        return {"session_id": invocation.session_id, "part_id": part_id, "status": result.status}
+
+    async def resolve_approval(self, part_id: str, *, approved: bool) -> dict[str, Any]:
+        resolved = await asyncio.to_thread(self.prepare_approval, part_id, approved=approved)
+        return await self.resume_approval(part_id, resolved)
 
     def _record_transport_failure(self, *, session_id: str, operation_id: str, turn_id: str, reason: str) -> None:
         try:
