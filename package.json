@@ -30,6 +30,7 @@
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.83.0",
     "@earendil-works/pi-ai": "0.83.0",
+    "@earendil-works/pi-coding-agent": "0.83.0",
     "concurrently": "^8.2.2",
     "wait-on": "^7.2.0",
     "ws": "8.21.1"

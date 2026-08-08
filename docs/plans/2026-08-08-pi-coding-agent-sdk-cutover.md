@@ -45,6 +45,7 @@
 **Files:**
 - Modify: `package.json`
 - Modify: `package-lock.json`
+- Modify: `electron/pi-runtime/tsconfig.json`
 - Create: `electron/pi-runtime/sdk-probe.ts`
 - Create: `electron/test/pi-coding-agent-sdk-gate.test.js`
 - Modify: `docs/plans/2026-08-08-pi-coding-agent-sdk-cutover.md`
@@ -93,6 +94,31 @@ git commit -m "test(agent): prove pi coding agent sdk boundary"
 ```
 
 Stop on NO-GO. The accepted Task 8 Pi Core host remains the rollback point.
+
+**Task 8.5 acceptance record (2026-08-08): GO**
+
+- The root published `@earendil-works/pi-coding-agent@0.83.0` is exact and
+  matches the existing root `pi-agent-core` and `pi-ai` 0.83.0 packages;
+  Node 24.15.0 satisfies the published `>=22.19.0` engine.
+- Model boundary: the real `AgentSession` factory streamed through the
+  existing Python-broker `agent.pi.runtime.v1` adapter with no credential
+  value and no auth/model-file lookup.
+- Tool boundary: `noTools: "all"` plus an explicit `gateway_read` allowlist
+  exposed only the Gateway-backed custom tool; local read/write/edit/bash
+  names were absent and the Gateway execution occurred once.
+- Resource boundary: the real `DefaultResourceLoader` reused context,
+  prompt-template, prompt-assembly, and declarative Skill APIs while the
+  bounded disposable Workspace ignored the malicious extension/package and
+  loaded zero executable extensions or provider registrations.
+- Session boundary: public `compact` and `SessionManager.inMemory()` native
+  compaction/tree operations produced normalized entry ids, parent ids,
+  compaction facts, active leaf, and no Pi JSONL writes.
+- Focused checks passed: `npm run build:pi-runtime`; SDK gate 2/2;
+  `npm run test:package-policy` 7/7; `git diff --check`. Adjacent desktop
+  regression passed 71 tests with one pre-existing historical isolated Spike
+  skipped because its separate dependencies are not installed.
+- Task 9 and all production host/adapters remain unstarted; this record is a
+  feasibility gate only.
 
 ### Task 9: Implement platform model, tool, resource, and session adapters
 
