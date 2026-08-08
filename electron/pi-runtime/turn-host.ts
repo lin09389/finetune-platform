@@ -444,7 +444,22 @@ export class PiTurnHost {
     return true;
   }
 
-  cancel(): void {
+  cancel(frame?: RuntimeFrame): void {
+    if (frame) {
+      const turn = this.turn;
+      const payload = asRecord(frame.payload) || {};
+      const cancel = asRecord(payload.cancel);
+      if (!turn
+        || !cancel
+        || frame.type !== "runtime.cancel"
+        || frame.session_id !== turn.session_id
+        || frame.correlation_id !== turn.turn_id
+        || cancel.session_id !== turn.session_id
+        || cancel.operation_id !== frame.operation_id
+        || cancel.target_operation_id !== turn.operation_id) {
+        throw new Error("Pi cancellation correlation is invalid");
+      }
+    }
     this.cancelled = true;
     this.agent?.abort();
     this.toolBridge?.abort();

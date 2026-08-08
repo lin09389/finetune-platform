@@ -403,6 +403,33 @@ class AgentRuntimeRepository:
             result.append(data)
         return result
 
+    def list_accepted_interventions_for_runtime(
+        self,
+        runtime_instance_id: str,
+    ) -> list[dict[str, Any]]:
+        """Return durable queue entries eligible for reconnect delivery."""
+
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT q.*
+                FROM agent_runtime_queue AS q
+                JOIN agent_runtime_bindings AS b ON b.session_id = q.session_id
+                JOIN agent_sessions AS s ON s.id = q.session_id
+                WHERE b.instance_id = ?
+                  AND q.state = 'accepted'
+                  AND s.status IN ('running', 'waiting_approval')
+                ORDER BY q.accepted_sequence ASC
+                """,
+                (runtime_instance_id,),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for raw in rows:
+            data = _row_to_dict(raw) or {}
+            _decode_payload(data)
+            result.append(data)
+        return result
+
     def get_queue(self, session_id: str, queue_entry_id: str) -> dict[str, Any] | None:
         with get_db_pool(self.db_path).get_readonly_connection() as conn:
             row = conn.execute(

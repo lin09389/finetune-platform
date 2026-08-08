@@ -408,6 +408,32 @@ class PiRuntimeProvider:
             idempotency_key=idempotency_key,
         )
 
+    async def replay_pending_interventions(self, runtime_instance_id: str) -> int:
+        """Replay committed, unconsumed interventions after transport reconnect.
+
+        All rows are validated before the first frame is queued so corrupt or
+        stale persisted correlation fails closed instead of partially replaying
+        a batch.
+        """
+
+        registration = self.registry.require(runtime_instance_id)
+        frames: list[RuntimeFrame] = []
+        for row in self.repository.list_accepted_interventions_for_runtime(runtime_instance_id):
+            session_id = str(row.get("session_id") or "")
+            handle = self._active_turn_handle(session_id)
+            row_payload = row.get("payload")
+            persisted_turn_id = (
+                str(row_payload.get("turn_id") or "")
+                if isinstance(row_payload, Mapping)
+                else ""
+            )
+            if handle.runtime_instance_id != runtime_instance_id or persisted_turn_id != handle.turn_id:
+                raise RuntimeIdentityConflict("Pi intervention reconnect correlation conflict")
+            frames.append(self._interventions.frame_for(row))
+        for frame in frames:
+            self.registry.send_command(registration.identity.instance_id, frame)
+        return len(frames)
+
     async def cancel_turn(
         self,
         session_id: str,

@@ -464,7 +464,11 @@ class PiTransportWorker {
       if (!this.activeTurnHost) {
         status({ type: "rejected", code: "PI_RUNTIME_TURN_NOT_ACTIVE", retryable: false });
       } else {
-        this.activeTurnHost.cancel();
+        try {
+          this.activeTurnHost.cancel(frame);
+        } catch (_error) {
+          status({ type: "rejected", code: "PI_RUNTIME_CANCELLATION_REJECTED", retryable: false });
+        }
       }
       return;
     }

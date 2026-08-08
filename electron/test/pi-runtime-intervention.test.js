@@ -76,6 +76,20 @@ function completion(sample, content, stopReason = 'stop') {
   }, sample.payload.request.request_id);
 }
 
+function cancelFrame(targetOperationId, correlationId = 'turn-1') {
+  return frame('runtime.cancel', 'cancel-operation-1', 1, {
+    cancel: {
+      contract_kind: 'command',
+      operation_id: 'cancel-operation-1',
+      session_id: 'session-1',
+      target_operation_id: targetOperationId,
+      reason: 'user',
+      idempotency_key: 'cancel-idempotency-1',
+      requested_at: NOW,
+    },
+  }, correlationId);
+}
+
 async function waitFor(sent, predicate, timeoutMs = 2_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -162,4 +176,20 @@ test('real Pi Core drains follow-up only after an otherwise-stopped turn', async
   assert.equal(finished, true);
   assert.equal(sent.filter((item) => item.type === 'queue.accepted').length, 1);
   assert.equal(sent.filter((item) => item.type === 'queue.consumed').length, 1);
+});
+
+test('a stale cancellation cannot abort a newer active Pi turn', async () => {
+  const sent = [];
+  const host = new PiTurnHost((value) => { sent.push(value); }, () => {});
+  const start = host.start(startFrame());
+  const sample = await waitFor(sent, (item) => item.type === 'model.sample');
+
+  assert.throws(
+    () => host.cancel(cancelFrame('older-turn-operation')),
+    /cancellation correlation is invalid/,
+  );
+  await host.handleFrame(completion(sample, [{ type: 'text', text: 'not cancelled' }]));
+  await start;
+  assert.equal(sent.some((item) => item.type === 'turn.completed'), true);
+  assert.equal(sent.some((item) => item.type === 'turn.failed'), false);
 });

@@ -472,6 +472,7 @@ def register_runtime_routes(
                 capabilities=handshake.capabilities,
             )
             await websocket.send_json(accepted.model_dump(mode="json"))
+            await live_runtime_provider.replay_pending_interventions(runtime_instance_id)
             outbound_task = asyncio.create_task(_outbound_pump(websocket, registration, live_registry))
             try:
                 while True:

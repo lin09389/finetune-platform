@@ -187,14 +187,30 @@ async def test_accepted_steering_is_replayed_after_provider_restart(tmp_path: Pa
     registry.require("runtime-1").connection.pop_outbound(0.1)
 
     restarted = PiRuntimeProvider(registry=registry, repository=repository)
-    replay = await restarted.enqueue_steering(
-        "session-1", "Continue from the committed queue.", idempotency_key="steer-idem-reconnect"
-    )
-    assert replay["queue_entry_id"] == accepted["queue_entry_id"]
-    assert replay["state"] == "accepted"
+    replay_count = await restarted.replay_pending_interventions("runtime-1")
+    assert replay_count == 1
     outbound = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     assert outbound.type.value == "runtime.enqueue_steering"
     assert outbound.payload.steering.queue_entry_id == accepted["queue_entry_id"]
+
+
+@pytest.mark.asyncio
+async def test_reconnect_replay_skips_consumed_interventions(tmp_path: Path) -> None:
+    repository, registry, provider = _runtime(tmp_path)
+    handle = await _start(provider, registry)
+    accepted = await provider.enqueue_steering(
+        "session-1", "Do not replay this.", idempotency_key="steer-idem-consumed-reconnect"
+    )
+    registry.require("runtime-1").connection.pop_outbound(0.1)
+    await provider.handle_frame(
+        _queue_frame(QueueConsumedFrame, accepted, turn_id=handle.turn_id, sequence=1),
+        runtime_instance_id="runtime-1",
+    )
+
+    restarted = PiRuntimeProvider(registry=registry, repository=repository)
+    assert await restarted.replay_pending_interventions("runtime-1") == 0
+    with pytest.raises(TimeoutError):
+        registry.require("runtime-1").connection.pop_outbound(0.02)
 
 
 @pytest.mark.asyncio
