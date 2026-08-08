@@ -474,6 +474,17 @@ git add server/agent_runtime server/tests/test_pi_steering_queue.py server/tests
 git commit -m "feat(agent): persist pi runtime interventions"
 ```
 
+**Accepted 2026-08-08:** implemented in `d5b9b7f` with the main-thread
+hardening follow-up `e88ca8d`. Steering and follow-up use Pi Core's native
+queues, durable bounded admission, accepted/consumed lifecycle facts, and
+automatic reconnect replay of accepted entries. Cancellation atomically
+interrupts the turn, cancels queued entries, invalidates pending approval and
+permission facts, and marks running invocations as unknown/manual-review. A
+stale cancellation is rejected by the Node host instead of aborting a newer
+turn. Acceptance passed 232 Python Agent Runtime/Pi tests and 69 Electron
+desktop tests (one historical isolated spike skipped), plus TypeScript build,
+Ruff, and `git diff --check`.
+
 ## Milestone 4 — Platform orchestration and client protocol
 
 ### Task 9: Rebind Goal Plan, Phase, and WorkUnits to Pi
