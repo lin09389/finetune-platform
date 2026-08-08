@@ -205,6 +205,27 @@ class AgentRuntimeRepository:
             result = uow.accept_command(**kwargs)
         return result
 
+    def enqueue_intervention(self, **kwargs: Any) -> RuntimeWriteResult:
+        """Atomically admit one bounded Pi steering/follow-up command."""
+
+        with self.unit_of_work() as uow:
+            result = uow.enqueue_intervention(**kwargs)
+        return result
+
+    def record_queue_transition(self, **kwargs: Any) -> RuntimeWriteResult:
+        """Persist one idempotent worker queue acknowledgement."""
+
+        with self.unit_of_work() as uow:
+            result = uow.record_queue_transition(**kwargs)
+        return result
+
+    def cancel_turn(self, **kwargs: Any) -> RuntimeWriteResult:
+        """Atomically persist cancellation and invalidate resumable facts."""
+
+        with self.unit_of_work() as uow:
+            result = uow.cancel_turn(**kwargs)
+        return result
+
     def append_model_request(self, **kwargs: Any) -> RuntimeWriteResult:
         """Atomically persist one provider-neutral ``model.sample`` request."""
 
@@ -381,6 +402,43 @@ class AgentRuntimeRepository:
             _decode_payload(data)
             result.append(data)
         return result
+
+    def get_queue(self, session_id: str, queue_entry_id: str) -> dict[str, Any] | None:
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_runtime_queue WHERE session_id = ? AND queue_entry_id = ?",
+                (session_id, queue_entry_id),
+            ).fetchone()
+        data = _row_to_dict(row)
+        return _decode_payload(data) if data is not None else None
+
+    def get_runtime_binding(self, session_id: str) -> dict[str, Any] | None:
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_runtime_bindings WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        data = _row_to_dict(row)
+        if data is None:
+            return None
+        data["capabilities"] = load_json(data.pop("capabilities_json", None), {})
+        return data
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        from agent_session.repository import AgentSessionRepository
+
+        return AgentSessionRepository(self.db_path).get_session(session_id)
+
+    def get_part(self, part_id: str) -> dict[str, Any] | None:
+        """Read the session permission part needed for stale-approval checks."""
+
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute("SELECT * FROM agent_parts WHERE id = ?", (part_id,)).fetchone()
+        data = _row_to_dict(row)
+        if data is None:
+            return None
+        data["payload"] = load_json(data.get("payload"), {})
+        return data
 
     def get_invocation(self, invocation_id: str) -> dict[str, Any] | None:
         with get_db_pool(self.db_path).get_readonly_connection() as conn:

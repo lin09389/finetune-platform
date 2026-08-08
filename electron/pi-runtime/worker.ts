@@ -461,7 +461,23 @@ class PiTransportWorker {
       return;
     }
     if (frame.type === "runtime.cancel") {
-      this.activeTurnHost?.cancel();
+      if (!this.activeTurnHost) {
+        status({ type: "rejected", code: "PI_RUNTIME_TURN_NOT_ACTIVE", retryable: false });
+      } else {
+        this.activeTurnHost.cancel();
+      }
+      return;
+    }
+    if (frame.type === "runtime.enqueue_steering" || frame.type === "runtime.enqueue_followup") {
+      const host = this.activeTurnHost;
+      if (!host) {
+        status({ type: "rejected", code: "PI_RUNTIME_TURN_NOT_ACTIVE", retryable: false });
+        return;
+      }
+      const ready = this.activeRestoreReady || Promise.resolve();
+      void ready.then(() => host.enqueue(frame)).catch(() => {
+        status({ type: "rejected", code: "PI_RUNTIME_INTERVENTION_REJECTED", retryable: false });
+      });
       return;
     }
     if (

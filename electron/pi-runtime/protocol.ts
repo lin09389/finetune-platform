@@ -482,8 +482,20 @@ function requireQueuedCommand(value: unknown, path: string): JsonObject {
       "idempotency_key",
       "sequence",
       "queued_at",
+      "queue_entry_id",
+      "turn_id",
     ]),
     path,
+    new Set([
+      "contract_kind",
+      "command_id",
+      "operation_id",
+      "session_id",
+      "text",
+      "idempotency_key",
+      "sequence",
+      "queued_at",
+    ]),
   );
   if (value.contract_kind !== "command") {
     throw new ProtocolError(`${path}.contract_kind must be command`);
@@ -497,6 +509,8 @@ function requireQueuedCommand(value: unknown, path: string): JsonObject {
     idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
     sequence: requireSequence(value.sequence, `${path}.sequence`),
     queued_at: requireUtcTimestamp(value.queued_at, `${path}.queued_at`),
+    queue_entry_id: requireOptionalString(value.queue_entry_id, `${path}.queue_entry_id`),
+    turn_id: requireOptionalString(value.turn_id, `${path}.turn_id`),
   });
 }
 
@@ -967,7 +981,17 @@ function requireLifecycle(value: unknown, path: string): JsonObject {
   }
   assertExactKeys(
     value,
-    new Set(["turn_id", "message_id", "tool_call_id", "queue_entry_id", "detail"]),
+    new Set([
+      "turn_id",
+      "message_id",
+      "tool_call_id",
+      "queue_entry_id",
+      "command_id",
+      "idempotency_key",
+      "kind",
+      "state",
+      "detail",
+    ]),
     path,
     new Set(),
   );
@@ -975,6 +999,16 @@ function requireLifecycle(value: unknown, path: string): JsonObject {
   const messageId = requireOptionalString(value.message_id, `${path}.message_id`);
   const toolCallId = requireOptionalString(value.tool_call_id, `${path}.tool_call_id`);
   const queueEntryId = requireOptionalString(value.queue_entry_id, `${path}.queue_entry_id`);
+  const commandId = requireOptionalString(value.command_id, `${path}.command_id`);
+  const idempotencyKey = requireOptionalString(value.idempotency_key, `${path}.idempotency_key`);
+  const kind = requireOptionalString(value.kind, `${path}.kind`);
+  const state = requireOptionalString(value.state, `${path}.state`);
+  if (kind !== null && !["steering", "followup"].includes(kind)) {
+    throw new ProtocolError(`${path}.kind is invalid`);
+  }
+  if (state !== null && !["accepted", "consumed", "cancelled"].includes(state)) {
+    throw new ProtocolError(`${path}.state is invalid`);
+  }
   if (!turnId && !messageId && !toolCallId && !queueEntryId) {
     throw new ProtocolError(`${path} requires turn_id, message_id, tool_call_id, or queue_entry_id`);
   }
@@ -983,6 +1017,10 @@ function requireLifecycle(value: unknown, path: string): JsonObject {
     message_id: messageId,
     tool_call_id: toolCallId,
     queue_entry_id: queueEntryId,
+    command_id: commandId,
+    idempotency_key: idempotencyKey,
+    kind,
+    state,
     detail: requireOptionalString(value.detail, `${path}.detail`, 10_000),
   });
 }

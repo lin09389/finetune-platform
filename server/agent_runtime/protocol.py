@@ -210,6 +210,10 @@ class LifecyclePayload(RuntimeDomainModel):
     message_id: NonEmptyId | None = None
     tool_call_id: NonEmptyId | None = None
     queue_entry_id: NonEmptyId | None = None
+    command_id: NonEmptyId | None = None
+    idempotency_key: NonEmptyId | None = None
+    kind: Literal["steering", "followup"] | None = None
+    state: Literal["accepted", "consumed", "cancelled"] | None = None
     detail: Annotated[str, Field(max_length=10_000)] | None = None
 
     @model_validator(mode="after")

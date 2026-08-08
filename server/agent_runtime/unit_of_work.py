@@ -1151,6 +1151,372 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
                 raise RuntimeIdentityConflict("runtime operation identity or payload conflict")
         return self._operation_row(conn, session_id, operation_id)
 
+    def enqueue_intervention(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        idempotency_key: str,
+        operation_type: str,
+        payload: Mapping[str, Any],
+        queue: Mapping[str, Any],
+        max_pending: int,
+    ) -> RuntimeWriteResult:
+        """Admit one steering/follow-up command in the same SQLite UoW.
+
+        The duplicate check intentionally happens before the capacity check:
+        retrying an already accepted entry must remain idempotent even when
+        the queue is currently full.
+        """
+
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        queue_value = _as_json_value(dict(queue))
+        if not isinstance(queue_value, dict):
+            raise AgentRuntimeRepositoryError("intervention queue fact must be an object")
+        queue_id = str(queue_value.get("queue_entry_id") or "").strip()
+        command_id = str(queue_value.get("command_id") or "").strip()
+        kind = str(queue_value.get("kind") or "").strip()
+        text = str(queue_value.get("text") or "")
+        key = str(queue_value.get("idempotency_key") or idempotency_key).strip()
+        if not queue_id or not command_id or not key or kind not in {"steering", "followup"} or not text:
+            raise AgentRuntimeRepositoryError("intervention queue identity is incomplete")
+        queue_digest = payload_digest(queue_value)
+        existing = conn.execute(
+            """
+            SELECT * FROM agent_runtime_queue
+            WHERE queue_entry_id = ? OR (session_id = ? AND idempotency_key = ?)
+               OR (session_id = ? AND command_id = ?)
+            ORDER BY accepted_sequence ASC LIMIT 1
+            """,
+            (queue_id, session_id, key, session_id, command_id),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["session_id"] != session_id
+                or existing["operation_id"] != operation_id
+                or existing["queue_entry_id"] != queue_id
+                or existing["command_id"] != command_id
+                or existing["idempotency_key"] != key
+                or existing["kind"] != kind
+                or existing["payload_digest"] != queue_digest
+            ):
+                raise RuntimeIdentityConflict("intervention idempotency identity conflict")
+            result = self._existing_result(
+                session_id=session_id,
+                operation_id=str(existing["operation_id"]),
+            )
+            return result
+        pending = conn.execute(
+            "SELECT COUNT(*) AS count FROM agent_runtime_queue WHERE session_id = ? AND state = 'accepted'",
+            (session_id,),
+        ).fetchone()
+        if int(pending["count"] or 0) >= int(max_pending):
+            from .intervention import PiInterventionOverloaded
+
+            raise PiInterventionOverloaded("Pi intervention queue is full")
+        return self.accept_command(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            idempotency_key=idempotency_key,
+            operation_type=operation_type,
+            payload=payload,
+            queue=queue_value,
+        )
+
+    def record_queue_transition(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        queue_entry_id: str,
+        command_id: str,
+        idempotency_key: str,
+        kind: str,
+        state: str,
+        turn_id: str | None = None,
+    ) -> RuntimeWriteResult:
+        """Persist a worker queue acknowledgement exactly once."""
+
+        if state not in {"accepted", "consumed", "cancelled"}:
+            raise AgentRuntimeRepositoryError("invalid intervention queue state")
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        row = conn.execute(
+            "SELECT * FROM agent_runtime_queue WHERE queue_entry_id = ?",
+            (queue_entry_id,),
+        ).fetchone()
+        if row is None or row["session_id"] != session_id:
+            raise AgentRuntimeRepositoryError("intervention queue entry was not found")
+        if (
+            row["operation_id"] != operation_id
+            or row["command_id"] != command_id
+            or row["idempotency_key"] != idempotency_key
+            or row["kind"] != kind
+        ):
+            raise RuntimeIdentityConflict("intervention queue correlation conflict")
+        current = str(row["state"])
+        if state == "consumed" and current == "cancelled":
+            raise RuntimeIdentityConflict("cancelled intervention cannot be consumed")
+        if state == "cancelled" and current == "consumed":
+            raise RuntimeIdentityConflict("consumed intervention cannot be cancelled")
+        if state == "accepted" and current in {"consumed", "cancelled"}:
+            # A late worker acceptance is stale but harmless.  Return the
+            # already durable terminal transition instead of resurrecting it.
+            state = current
+
+        payload_value = {
+            "queue_entry_id": queue_entry_id,
+            "command_id": command_id,
+            "idempotency_key": idempotency_key,
+            "kind": kind,
+            "state": state,
+        }
+        if turn_id:
+            payload_value["turn_id"] = turn_id
+        event_type = f"queue.{state}"
+        prior_rows = conn.execute(
+            "SELECT * FROM agent_runtime_journal WHERE session_id = ? AND event_type = ? ORDER BY sequence ASC",
+            (session_id, event_type),
+        ).fetchall()
+        for prior in prior_rows:
+            prior_payload = load_json(prior["payload_json"], {})
+            if isinstance(prior_payload, dict) and prior_payload.get("queue_entry_id") == queue_entry_id:
+                if prior_payload != payload_value:
+                    raise RuntimeIdentityConflict("intervention queue transition payload conflict")
+                journal = self._journal_row_by_frame(conn, session_id, str(prior["frame_id"]))
+                if journal is None:
+                    raise RuntimeError("queue transition journal disappeared")
+                operation = self._operation_row(conn, session_id, operation_id) or {
+                    "session_id": session_id,
+                    "operation_id": operation_id,
+                }
+                return RuntimeWriteResult(
+                    operation=operation,
+                    journal=journal,
+                    outbox=self._outbox_for_sequence(conn, session_id, int(journal["sequence"])),
+                    duplicate=True,
+                )
+        journal, duplicate = self._append_journal(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type=event_type,
+            payload=payload_value,
+            sequence=None,
+        )
+        self._fail_after("queue_transition")
+        if not duplicate and state in {"consumed", "cancelled"}:
+            consumed_sequence = int(journal["sequence"]) if state == "consumed" else None
+            conn.execute(
+                """
+                UPDATE agent_runtime_queue
+                SET state = ?, consumed_sequence = ?, consumed_at = ?
+                WHERE queue_entry_id = ?
+                """,
+                (
+                    state,
+                    consumed_sequence,
+                    utc_now() if state == "consumed" else None,
+                    queue_entry_id,
+                ),
+            )
+            self._fail_after("queue_state")
+        operation = self._operation_row(conn, session_id, operation_id) or {
+            "session_id": session_id,
+            "operation_id": operation_id,
+        }
+        return RuntimeWriteResult(
+            operation=operation,
+            journal=journal,
+            outbox=None,
+            duplicate=duplicate,
+        )
+
+    def cancel_turn(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        idempotency_key: str,
+        target_operation_id: str,
+        target_turn_id: str,
+        payload: Mapping[str, Any],
+        public_event: Mapping[str, Any],
+    ) -> RuntimeWriteResult:
+        """Atomically make cancellation terminal and invalidate all resumable facts."""
+
+        conn = self._require_connection()
+        self._session_exists(conn, session_id)
+        command = self.accept_command(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            idempotency_key=idempotency_key,
+            operation_type="runtime.cancel",
+            payload=payload,
+            session_status="interrupted",
+            public_event=public_event,
+        )
+        applied = conn.execute(
+            """
+            SELECT * FROM agent_runtime_journal
+            WHERE session_id = ? AND operation_id = ? AND event_type = 'runtime.cancellation.applied'
+            ORDER BY sequence DESC LIMIT 1
+            """,
+            (session_id, operation_id),
+        ).fetchone()
+        if applied is not None:
+            journal = self._journal_row_by_frame(conn, session_id, str(applied["frame_id"]))
+            if journal is None:
+                raise RuntimeError("cancellation journal disappeared")
+            return RuntimeWriteResult(
+                operation=command.operation,
+                journal=journal,
+                outbox=command.outbox,
+                duplicate=True,
+            )
+
+        queue_ids: list[str] = []
+        rows = conn.execute(
+            "SELECT * FROM agent_runtime_queue WHERE session_id = ? AND state = 'accepted' ORDER BY accepted_sequence ASC",
+            (session_id,),
+        ).fetchall()
+        for row in rows:
+            queue_id = str(row["queue_entry_id"])
+            queue_ids.append(queue_id)
+            self.record_queue_transition(
+                session_id=session_id,
+                frame_id=f"{frame_id}:queue:{queue_id}",
+                operation_id=str(row["operation_id"]),
+                queue_entry_id=queue_id,
+                command_id=str(row["command_id"]),
+                idempotency_key=str(row["idempotency_key"]),
+                kind=str(row["kind"]),
+                state="cancelled",
+                turn_id=target_turn_id,
+            )
+            conn.execute(
+                "UPDATE agent_runtime_operations SET status = 'cancelled', updated_at = ? WHERE session_id = ? AND operation_id = ? AND status = 'accepted'",
+                (utc_now(), session_id, str(row["operation_id"])),
+            )
+
+        invocation_ids: list[str] = []
+        unknown_invocation_ids: list[str] = []
+        invocation_rows = conn.execute(
+            "SELECT * FROM agent_runtime_invocations WHERE session_id = ? AND turn_id = ? ORDER BY sequence ASC",
+            (session_id, target_turn_id),
+        ).fetchall()
+        now = utc_now()
+        for row in invocation_rows:
+            current = str(row["status"])
+            if current in {"success", "error", "cancelled", "unknown"}:
+                continue
+            invocation_id = str(row["invocation_id"])
+            invocation_ids.append(invocation_id)
+            next_status = "unknown" if current == "running" else "cancelled"
+            recovery_class = "needs_manual_review" if next_status == "unknown" else None
+            current_payload = load_json(row["payload_json"], {})
+            next_payload = dict(current_payload) if isinstance(current_payload, dict) else {}
+            cancel_value: Any = payload.get("cancel")
+            model_dump = getattr(cancel_value, "model_dump", None)
+            if callable(model_dump):
+                cancel_value = model_dump(mode="json")
+            cancel_value = cancel_value if isinstance(cancel_value, Mapping) else {}
+            next_payload.update(
+                {
+                    "status": next_status,
+                    "cancelled": True,
+                    "cancellation_reason": str(cancel_value.get("reason") or "user"),
+                }
+            )
+            if recovery_class:
+                next_payload["recovery_class"] = recovery_class
+                unknown_invocation_ids.append(invocation_id)
+            conn.execute(
+                """
+                UPDATE agent_runtime_invocations
+                SET status = ?, recovery_class = ?, payload_json = ?, updated_at = ?
+                WHERE invocation_id = ? AND status NOT IN ('success', 'error', 'cancelled', 'unknown')
+                """,
+                (next_status, recovery_class, canonical_json(next_payload), now, invocation_id),
+            )
+
+        approval_ids: list[str] = []
+        approval_rows = conn.execute(
+            "SELECT * FROM agent_runtime_approvals WHERE session_id = ? AND decision = 'pending'",
+            (session_id,),
+        ).fetchall()
+        for row in approval_rows:
+            approval_id = str(row["approval_id"])
+            approval_ids.append(approval_id)
+            approval_payload = load_json(row["payload_json"], {})
+            if not isinstance(approval_payload, dict):
+                approval_payload = {}
+            approval_payload.update({"decision": "reject", "invalidated": True, "invalidated_at": now})
+            conn.execute(
+                """
+                UPDATE agent_runtime_approvals
+                SET decision = 'reject', payload_json = ?, payload_digest = ?, resolved_at = ?
+                WHERE approval_id = ? AND decision = 'pending'
+                """,
+                (canonical_json(approval_payload), payload_digest(approval_payload), now, approval_id),
+            )
+
+        part_ids: list[str] = []
+        parts = conn.execute(
+            "SELECT * FROM agent_parts WHERE session_id = ? AND status = 'pending' AND type = 'permission'",
+            (session_id,),
+        ).fetchall()
+        for part in parts:
+            part_payload = load_json(part["payload"], {})
+            if not isinstance(part_payload, dict) or part_payload.get("runtime") != "pi":
+                continue
+            part_id = str(part["id"])
+            part_ids.append(part_id)
+            part_payload["decisions"] = [{"type": "reject", "reason": "turn_cancelled"}]
+            part_payload["invalidated"] = True
+            part_payload["invalidated_at"] = now
+            conn.execute(
+                "UPDATE agent_parts SET status = 'blocked', payload = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+                (canonical_json(part_payload), now, part_id),
+            )
+
+        conn.execute(
+            "UPDATE agent_runtime_operations SET status = 'cancelled', updated_at = ? WHERE session_id = ? AND operation_id = ? AND status = 'accepted'",
+            (now, session_id, target_operation_id),
+        )
+        cancellation_payload = {
+            "status": "interrupted",
+            "turn_id": target_turn_id,
+            "target_operation_id": target_operation_id,
+            "queue_entry_ids": queue_ids,
+            "invocation_ids": invocation_ids,
+            "unknown_invocation_ids": unknown_invocation_ids,
+            "approval_ids": approval_ids,
+            "permission_part_ids": part_ids,
+        }
+        applied_frame_id = f"{frame_id}:applied"
+        journal, duplicate = self._append_journal(
+            session_id=session_id,
+            frame_id=applied_frame_id,
+            operation_id=operation_id,
+            event_type="runtime.cancellation.applied",
+            payload=cancellation_payload,
+            sequence=None,
+        )
+        self._fail_after("cancellation_applied")
+        return RuntimeWriteResult(
+            operation=command.operation,
+            journal=journal,
+            outbox=command.outbox,
+            duplicate=duplicate,
+        )
+
     def accept_command(
         self,
         *,
@@ -1594,6 +1960,24 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         if approval is None or approval["session_id"] != session_id:
             raise AgentRuntimeRepositoryError("approval was not found for this session")
         current = str(approval["decision"])
+        if current == "pending":
+            session_row = conn.execute(
+                "SELECT status FROM agent_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            invocation_row = conn.execute(
+                "SELECT status FROM agent_runtime_invocations WHERE invocation_id = ?",
+                (approval["invocation_id"],),
+            ).fetchone()
+            if session_row is None or str(session_row["status"]) in {
+                "completed",
+                "failed",
+                "needs_manual_review",
+                "interrupted",
+            }:
+                raise RuntimeIdentityConflict("permission part is stale")
+            if invocation_row is None or str(invocation_row["status"]) != "pending_approval":
+                raise RuntimeIdentityConflict("permission part is stale")
         if current != "pending":
             if current != decision:
                 raise RuntimeIdentityConflict("approval already has a different decision")

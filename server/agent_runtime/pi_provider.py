@@ -28,6 +28,7 @@ from .contracts import (
     CanonicalToolResult,
     TurnRequest,
 )
+from .intervention import PiInterventionService
 from .protocol import (
     CancelFrame,
     FrameType,
@@ -106,6 +107,7 @@ class PiRuntimeProvider:
         tool_bridge_factory: Callable[[Mapping[str, Any]], PiToolBridge] | None = None,
         event_broadcast: Callable[[str], Any] | None = None,
         model_broker: Any | None = None,
+        max_pending_queue_entries: int = 64,
     ) -> None:
         self.registry = registry
         self.repository = repository
@@ -113,6 +115,10 @@ class PiRuntimeProvider:
         self._tool_bridge_factory = tool_bridge_factory
         self._event_broadcast = event_broadcast
         self._model_broker = model_broker
+        self._interventions = PiInterventionService(
+            repository,
+            max_pending=max_pending_queue_entries,
+        )
         self._bridges: dict[str, PiToolBridge] = {}
         self._turns: dict[str, PiTurnHandle] = {}
         self._completion_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -280,51 +286,200 @@ class PiRuntimeProvider:
         assert isinstance(handle, PiTurnHandle)
         return await self.wait_for_turn(handle, timeout=timeout)
 
+    def _durable_turn_identity(self, session_id: str) -> tuple[str, str]:
+        """Find the one committed non-terminal Pi turn without trusting caller data."""
+
+        handle = self._turns.get(session_id)
+        if handle is not None:
+            return handle.operation_id, handle.turn_id
+        start: tuple[str, str] | None = None
+        terminal_operations: set[str] = set()
+        cancelled_targets: set[str] = set()
+        for event in self.repository.list_journal(session_id):
+            event_type = str(event.get("event_type") or "")
+            operation_id = str(event.get("operation_id") or "")
+            if event_type in {"turn.completed", "turn.failed"}:
+                terminal_operations.add(operation_id)
+            if event_type == "runtime.cancellation.applied":
+                payload = event.get("payload")
+                if isinstance(payload, Mapping):
+                    target = str(payload.get("target_operation_id") or "")
+                    if target:
+                        cancelled_targets.add(target)
+            if event_type != "runtime.command.accepted":
+                continue
+            payload = event.get("payload")
+            if not isinstance(payload, Mapping) or payload.get("operation_type") != FrameType.RUNTIME_START_TURN.value:
+                continue
+            command = payload.get("payload")
+            turn = command.get("turn") if isinstance(command, Mapping) else None
+            if not isinstance(turn, Mapping):
+                continue
+            turn_id = str(turn.get("turn_id") or "")
+            turn_session_id = str(turn.get("session_id") or "")
+            if turn_id and turn_session_id == session_id:
+                start = (operation_id, turn_id)
+        if start is None or start[0] in terminal_operations or start[0] in cancelled_targets:
+            raise PiRuntimeSelectionError("Pi session has no active turn")
+        return start
+
+    def _active_turn_handle(self, session_id: str) -> PiTurnHandle:
+        session = self._session(session_id)
+        status = str(session.get("status") or "idle")
+        if status not in {"running", "waiting_approval"}:
+            raise PiRuntimeSelectionError("Pi session has no active turn")
+        operation_id, turn_id = self._durable_turn_identity(session_id)
+        handle = self._turns.get(session_id)
+        if handle is not None:
+            if handle.operation_id != operation_id or handle.turn_id != turn_id:
+                raise RuntimeIdentityConflict("Pi active turn correlation conflict")
+            return handle
+        worker = self._worker(session)
+        return self._ensure_handle(
+            session_id=session_id,
+            operation_id=operation_id,
+            turn_id=turn_id,
+            runtime_instance_id=worker.identity.instance_id,
+        )
+
+    async def _enqueue_intervention(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        kind: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        handle = self._active_turn_handle(session_id)
+        row = self._interventions.enqueue(
+            session_id=session_id,
+            turn_id=handle.turn_id,
+            text=text,
+            kind=kind,  # type: ignore[arg-type]
+            idempotency_key=idempotency_key,
+        )
+        row_payload = row.get("payload")
+        persisted_turn_id = (
+            str(row_payload.get("turn_id") or "")
+            if isinstance(row_payload, Mapping)
+            else ""
+        )
+        if persisted_turn_id != handle.turn_id:
+            raise RuntimeIdentityConflict("Pi intervention turn correlation conflict")
+        # A consumed/cancelled durable row is a replay result, not a new
+        # worker command.  Accepted rows may be resent after API reconnect.
+        if str(row.get("state") or "") != "accepted":
+            return row
+        try:
+            worker = self._worker(self._session(session_id))
+            frame = self._interventions.frame_for(row)
+            self.registry.send_command(worker.identity.instance_id, frame)
+        except PiRuntimeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - durable acceptance remains authoritative
+            raise PiRuntimeUnavailable("Pi worker is unavailable") from exc
+        return row
+
+    async def enqueue_steering(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._enqueue_intervention(
+            session_id,
+            text,
+            kind="steering",
+            idempotency_key=idempotency_key,
+        )
+
+    async def enqueue_followup(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._enqueue_intervention(
+            session_id,
+            text,
+            kind="followup",
+            idempotency_key=idempotency_key,
+        )
+
     async def cancel_turn(
         self,
         session_id: str,
         *,
         reason: CancelReason = CancelReason.USER,
-    ) -> None:
-        handle = self._turns.get(session_id)
-        if handle is None:
-            return
-        worker = self.registry.require(handle.runtime_instance_id)
+    ) -> dict[str, Any]:
+        session = self._session(session_id)
+        if str(session.get("status") or "") == "interrupted":
+            for event in reversed(self.repository.list_journal(session_id)):
+                if event.get("event_type") != "runtime.cancellation.applied":
+                    continue
+                payload_value = event.get("payload")
+                payload: Mapping[str, Any] = payload_value if isinstance(payload_value, Mapping) else {}
+                return {
+                    "session_id": session_id,
+                    "turn_id": payload.get("turn_id"),
+                    "status": "interrupted",
+                    "detail": "cancelled",
+                }
+        if str(session.get("status") or "") not in {"running", "waiting_approval"}:
+            raise PiRuntimeSelectionError("Pi session has no active turn")
+        target_operation_id, target_turn_id = self._durable_turn_identity(session_id)
+        digest = hashlib.sha256(
+            f"{session_id}:{target_operation_id}:{reason.value}".encode()
+        ).hexdigest()
+        operation_id = f"pi-cancel-op-{digest}"
+        frame_id = f"pi-cancel-{digest}"
+        idempotency_key = f"pi-cancel:{digest}"
         now = datetime.now(UTC)
-        operation_id = _new_id("pi-cancel-op")
-        frame_id = _new_id("pi-cancel")
         cancel = CancellationRequest(
             operation_id=operation_id,
             session_id=session_id,
-            target_operation_id=handle.operation_id,
+            target_operation_id=target_operation_id,
             reason=reason,
-            idempotency_key=_new_id("pi-cancel-key"),
+            idempotency_key=idempotency_key,
             requested_at=now,
         )
         frame = CancelFrame(
             frame_id=frame_id,
-            correlation_id=handle.turn_id,
+            correlation_id=target_turn_id,
             session_id=session_id,
             operation_id=operation_id,
             sequence=0,
             sent_at=now,
             payload={"cancel": cancel},
         )
-        self.repository.accept_command(
+        write = self.repository.cancel_turn(
             session_id=session_id,
             frame_id=frame_id,
             operation_id=operation_id,
-            idempotency_key=cancel.idempotency_key,
-            operation_type=FrameType.RUNTIME_CANCEL.value,
+            idempotency_key=idempotency_key,
             payload={"cancel": cancel},
-            session_status="interrupted",
+            target_operation_id=target_operation_id,
+            target_turn_id=target_turn_id,
             public_event={
                 "event_type": "turn.failed",
                 "message": "Pi turn cancelled",
-                "payload": {"turn_id": handle.turn_id, "status": "interrupted", "reason": "cancelled"},
+                "payload": {"turn_id": target_turn_id, "status": "interrupted", "reason": "cancelled"},
             },
         )
         self._publish_committed(session_id)
+        self._turns.pop(session_id, None)
+        future = self._completion_futures.get(target_turn_id)
+        if future is not None and not future.done():
+            future.set_result(
+                {
+                    "turn_id": target_turn_id,
+                    "status": "interrupted",
+                    "detail": "cancelled",
+                    "journal_sequence": write.journal["sequence"],
+                }
+            )
         if self._model_broker is not None:
             # The session control plane intentionally does not know the
             # worker-generated model request id.  Cancel all in-flight model
@@ -332,15 +487,25 @@ class PiRuntimeProvider:
             with suppress(Exception):
                 self._model_broker.cancel_session(session_id)
         try:
+            worker = self._worker(session)
             self.registry.send_command(worker.identity.instance_id, frame)
         except Exception as exc:  # noqa: BLE001 - durable interruption already exists
             raise PiRuntimeUnavailable("Pi worker is unavailable") from exc
+        return {
+            "session_id": session_id,
+            "turn_id": target_turn_id,
+            "status": "interrupted",
+            "detail": "cancelled",
+        }
 
     async def handle_frame(self, frame: RuntimeFrame, *, runtime_instance_id: str) -> None:
         """Handle an authenticated worker frame after registry validation."""
 
         if frame.type is FrameType.TOOL_INVOKE:
             await self._handle_tool_invoke(frame, runtime_instance_id=runtime_instance_id)
+            return
+        if frame.type in {FrameType.QUEUE_ACCEPTED, FrameType.QUEUE_CONSUMED}:
+            await self._handle_queue_lifecycle(frame, runtime_instance_id=runtime_instance_id)
             return
         if frame.type in _LIFECYCLE_TYPES:
             await self._handle_lifecycle(frame, runtime_instance_id=runtime_instance_id)
@@ -579,6 +744,28 @@ class PiRuntimeProvider:
         payload = frame.payload
         if not isinstance(payload, LifecyclePayload):
             raise PiRuntimeError("invalid Pi lifecycle payload")
+        current_session = self.session_repository.get_session(frame.session_id)
+        if frame.type in {
+            FrameType.TURN_STARTED,
+            FrameType.TURN_COMPLETED,
+            FrameType.TURN_FAILED,
+            FrameType.MESSAGE_STARTED,
+            FrameType.MESSAGE_COMPLETED,
+            FrameType.TOOL_STARTED,
+            FrameType.TOOL_COMPLETED,
+        } and current_session is not None and str(
+            current_session.get("status") or ""
+        ) == "interrupted":
+            # Cancellation is terminal in Python.  A turn.started frame that
+            # was already in flight is still validated/reconstructed for
+            # correlation, but must not resurrect the projection.
+            self._ensure_handle(
+                session_id=frame.session_id,
+                operation_id=frame.operation_id,
+                turn_id=payload.turn_id,
+                runtime_instance_id=runtime_instance_id,
+            )
+            return
         self._ensure_handle(
             session_id=frame.session_id,
             operation_id=frame.operation_id,
@@ -628,9 +815,67 @@ class PiRuntimeProvider:
                     }
                 )
 
+    async def _handle_queue_lifecycle(self, frame: RuntimeFrame, *, runtime_instance_id: str) -> None:
+        if frame.type not in {FrameType.QUEUE_ACCEPTED, FrameType.QUEUE_CONSUMED}:
+            return
+        payload = frame.payload
+        if not isinstance(payload, LifecyclePayload):
+            raise PiRuntimeError("invalid Pi queue lifecycle payload")
+        queue_entry_id = str(payload.queue_entry_id or "").strip()
+        command_id = str(payload.command_id or "").strip()
+        idempotency_key = str(payload.idempotency_key or "").strip()
+        kind = str(payload.kind or "").strip()
+        expected_state = "accepted" if frame.type is FrameType.QUEUE_ACCEPTED else "consumed"
+        if not queue_entry_id or not command_id or not idempotency_key or kind not in {"steering", "followup"}:
+            raise PiRuntimeError("Pi queue lifecycle identity is incomplete")
+        if payload.state is not None and payload.state != expected_state:
+            raise RuntimeIdentityConflict("Pi queue lifecycle state conflict")
+        if frame.correlation_id != queue_entry_id:
+            raise RuntimeIdentityConflict("Pi queue lifecycle correlation conflict")
+        row = self.repository.get_queue(frame.session_id, queue_entry_id)
+        if row is None:
+            raise RuntimeIdentityConflict("Pi queue entry is not durably known")
+        if str(row.get("operation_id") or "") != frame.operation_id:
+            raise RuntimeIdentityConflict("Pi queue operation correlation conflict")
+        handle = self._active_turn_handle(frame.session_id)
+        if handle.runtime_instance_id != runtime_instance_id:
+            raise RuntimeIdentityConflict("Pi queue runtime identity conflict")
+        row_payload = row.get("payload")
+        persisted_turn_id = (
+            str(row_payload.get("turn_id") or "")
+            if isinstance(row_payload, Mapping)
+            else ""
+        )
+        if persisted_turn_id != handle.turn_id:
+            raise RuntimeIdentityConflict("Pi queue turn correlation conflict")
+        if payload.turn_id != handle.turn_id:
+            raise RuntimeIdentityConflict("Pi queue turn correlation conflict")
+        if row.get("command_id") != command_id or row.get("idempotency_key") != idempotency_key or row.get("kind") != kind:
+            raise RuntimeIdentityConflict("Pi queue identity conflict")
+        self.repository.record_queue_transition(
+            session_id=frame.session_id,
+            frame_id=frame.frame_id,
+            operation_id=frame.operation_id,
+            queue_entry_id=queue_entry_id,
+            command_id=command_id,
+            idempotency_key=idempotency_key,
+            kind=kind,
+            state=expected_state,
+            turn_id=handle.turn_id,
+        )
+        self._publish_committed(frame.session_id)
+
     async def _handle_tool_invoke(self, frame: RuntimeFrame, *, runtime_instance_id: str) -> None:
         if not isinstance(frame, ToolInvokeFrame):
             raise PiRuntimeError("invalid Pi tool invocation frame")
+        current_session = self.session_repository.get_session(frame.session_id)
+        if current_session is None or str(current_session.get("status") or "") in {
+            "completed",
+            "failed",
+            "needs_manual_review",
+            "interrupted",
+        }:
+            raise RuntimeIdentityConflict("Pi turn is terminal")
         invocation = frame.payload.invocation
         self._ensure_handle(
             session_id=frame.session_id,

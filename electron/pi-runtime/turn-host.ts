@@ -44,6 +44,17 @@ type RestoredTool = {
   toolName: string;
 };
 
+type QueuedIntervention = {
+  queueEntryId: string;
+  commandId: string;
+  idempotencyKey: string;
+  kind: "steering" | "followup";
+  text: string;
+  operationId: string;
+  message: object;
+  consumed: boolean;
+};
+
 function nativeImport<T>(specifier: string): Promise<T> {
   const loader = new Function("moduleName", "return import(moduleName);") as (moduleName: string) => Promise<T>;
   return loader(specifier);
@@ -255,6 +266,8 @@ export class PiTurnHost {
   private finished = false;
   private eventQueue: Promise<void> = Promise.resolve();
   private eventError: unknown = null;
+  private readonly queuedInterventions = new Map<string, QueuedIntervention>();
+  private initializationReady: Promise<void> = Promise.resolve();
 
   constructor(sendFrame: SendFrame, onFinished: () => void) {
     this.sendFrame = sendFrame;
@@ -268,7 +281,8 @@ export class PiTurnHost {
       await this.fail("invalid Pi turn command");
       return;
     }
-    await this.initialize(turn, []);
+    this.initializationReady = this.initialize(turn, []);
+    await this.initializationReady;
     await this.lifecycle("turn.started", { turn_id: turn.turn_id });
     try {
       const agent = this.agent;
@@ -311,11 +325,16 @@ export class PiTurnHost {
     if (turn.session_id !== frame.session_id) {
       throw new Error("Pi restore correlation mismatch");
     }
-    await this.initialize(turn, messages.map(jsonObject));
+    this.initializationReady = this.initialize(turn, messages.map(jsonObject));
+    await this.initializationReady;
     this.toolBridge?.restore(invocation as JsonObject);
   }
 
   async handleFrame(frame: RuntimeFrame): Promise<boolean> {
+    if (frame.type === "runtime.enqueue_steering" || frame.type === "runtime.enqueue_followup") {
+      await this.enqueue(frame);
+      return true;
+    }
     const restored = this.toolBridge?.takeRestoredResult(frame);
     if (restored && this.agent) {
       const result = restored.result;
@@ -343,6 +362,86 @@ export class PiTurnHost {
     }
     if (this.toolBridge && await this.toolBridge.handleFrame(frame)) return true;
     return this.runner?.handleFrame(frame) || false;
+  }
+
+  /**
+   * Admit a committed queue command into Pi Core's native queue.  The host
+   * never appends a user message to state.messages here: Pi Core owns the
+   * steering/follow-up drain points and emits message_start for the exact
+   * queued object when it is actually consumed.
+   */
+  async enqueue(frame: RuntimeFrame): Promise<boolean> {
+    await this.initializationReady;
+    const turn = this.turn;
+    const agent = this.agent;
+    if (!turn || !agent) throw new Error("Pi turn is not active");
+    const payload = asRecord(frame.payload) || {};
+    const nested = asRecord(payload.steering || payload.followup);
+    const kind: "steering" | "followup" = frame.type === "runtime.enqueue_steering"
+      ? "steering"
+      : frame.type === "runtime.enqueue_followup"
+        ? "followup"
+        : (() => { throw new Error("invalid Pi intervention frame"); })();
+    if (!nested
+      || frame.session_id !== turn.session_id
+      || nested.session_id !== turn.session_id
+      || nested.operation_id !== frame.operation_id
+      || nested.command_id === undefined
+      || nested.queue_entry_id === undefined
+      || nested.idempotency_key === undefined
+      || nested.turn_id !== turn.turn_id) {
+      throw new Error("Pi intervention correlation is invalid");
+    }
+    const queueEntryId = textValue(nested.queue_entry_id);
+    const commandId = textValue(nested.command_id);
+    const idempotencyKey = textValue(nested.idempotency_key);
+    const text = textValue(nested.text);
+    const existing = this.queuedInterventions.get(queueEntryId);
+    if (existing) {
+      if (existing.commandId !== commandId
+        || existing.operationId !== frame.operation_id
+        || existing.idempotencyKey !== idempotencyKey
+        || existing.kind !== kind
+        || existing.text !== text) {
+        throw new Error("Pi intervention identity conflict");
+      }
+      return true;
+    }
+    const message = {
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp: Date.now(),
+    } as object;
+    const queued: QueuedIntervention = {
+      queueEntryId,
+      commandId,
+      idempotencyKey,
+      kind,
+      text,
+      operationId: frame.operation_id,
+      message,
+      consumed: false,
+    };
+    this.queuedInterventions.set(queueEntryId, queued);
+    if (kind === "steering") {
+      agent.steer(message as never);
+    } else {
+      agent.followUp(message as never);
+    }
+    await this.lifecycle(
+      "queue.accepted",
+      {
+        turn_id: turn.turn_id,
+        queue_entry_id: queueEntryId,
+        command_id: commandId,
+        idempotency_key: idempotencyKey,
+        kind,
+        state: "accepted",
+      },
+      queueEntryId,
+      frame.operation_id,
+    );
+    return true;
   }
 
   cancel(): void {
@@ -397,7 +496,7 @@ export class PiTurnHost {
     }
   }
 
-  private enqueueAgentEvent(event: AgentEvent): void {
+  private enqueueAgentEvent(event: AgentEvent): Promise<void> {
     // Pi's subscription callback is synchronous.  Returning an async handler
     // would leave its promise unobserved and could let turn.completed overtake
     // message/tool lifecycle frames.  Serialize them explicitly and surface
@@ -407,6 +506,7 @@ export class PiTurnHost {
       .catch((error) => {
         if (this.eventError === null) this.eventError = error;
       });
+    return this.eventQueue;
   }
 
   private async flushAgentEvents(): Promise<void> {
@@ -419,6 +519,25 @@ export class PiTurnHost {
     if (!turn) return;
     if (event.type === "message_start") {
       await this.lifecycle("message.started", { turn_id: turn.turn_id, message_id: `${turn.turn_id}-assistant` });
+      const queued = [...this.queuedInterventions.values()].find(
+        (entry) => !entry.consumed && entry.message === event.message,
+      );
+      if (queued) {
+        queued.consumed = true;
+        await this.lifecycle(
+          "queue.consumed",
+          {
+            turn_id: turn.turn_id,
+            queue_entry_id: queued.queueEntryId,
+            command_id: queued.commandId,
+            idempotency_key: queued.idempotencyKey,
+            kind: queued.kind,
+            state: "consumed",
+          },
+          queued.queueEntryId,
+          queued.operationId,
+        );
+      }
     } else if (event.type === "message_end") {
       await this.lifecycle("message.completed", {
         turn_id: turn.turn_id,
@@ -441,17 +560,19 @@ export class PiTurnHost {
   }
 
   private async lifecycle(
-    type: Extract<RuntimeFrame["type"], "turn.started" | "turn.completed" | "turn.failed" | "message.started" | "message.completed" | "tool.started" | "tool.completed">,
+    type: Extract<RuntimeFrame["type"], "turn.started" | "turn.completed" | "turn.failed" | "message.started" | "message.completed" | "tool.started" | "tool.completed" | "queue.accepted" | "queue.consumed">,
     payload: Record<string, unknown>,
+    correlationId?: string,
+    operationId?: string,
   ): Promise<void> {
     const turn = this.turn;
     if (!turn) return;
     const frame: RuntimeFrame = {
       schema_version: "agent.pi.runtime.v1",
       frame_id: id("pi-lifecycle"),
-      correlation_id: turn.turn_id,
+      correlation_id: correlationId || turn.turn_id,
       session_id: turn.session_id,
-      operation_id: turn.operation_id,
+      operation_id: operationId || turn.operation_id,
       sequence: this.sequence++,
       type,
       sent_at: now(),

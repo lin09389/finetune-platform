@@ -654,6 +654,11 @@ class SteeringCommand(RuntimeDomainModel):
     idempotency_key: NonEmptyId
     sequence: NonNegativeSequence
     queued_at: UtcDateTime
+    # Added for durable Task 8 queue correlation.  It remains optional on the
+    # wire contract so older command fixtures can still be decoded; the Pi
+    # intervention service always supplies it before dispatch.
+    queue_entry_id: NonEmptyId | None = None
+    turn_id: NonEmptyId | None = None
 
 
 class FollowUpCommand(RuntimeDomainModel):
@@ -665,6 +670,8 @@ class FollowUpCommand(RuntimeDomainModel):
     idempotency_key: NonEmptyId
     sequence: NonNegativeSequence
     queued_at: UtcDateTime
+    queue_entry_id: NonEmptyId | None = None
+    turn_id: NonEmptyId | None = None
 
 
 class CancellationRequest(RuntimeDomainModel):

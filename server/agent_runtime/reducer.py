@@ -108,6 +108,18 @@ def _status_from_payload(payload: Mapping[str, Any]) -> str | None:
     return value or None
 
 
+def _assert_queue_identity(existing: Mapping[str, Any], payload: Mapping[str, Any]) -> None:
+    for key in ("command_id", "idempotency_key", "kind", "turn_id"):
+        incoming = payload.get(key)
+        prior = existing.get(key)
+        if incoming is not None and prior is not None and str(incoming) != str(prior):
+            raise ReducerConflict(f"queue {key} identity conflict")
+    incoming_text = payload.get("text")
+    prior_text = existing.get("text")
+    if incoming_text and prior_text and str(incoming_text) != str(prior_text):
+        raise ReducerConflict("queue text identity conflict")
+
+
 def _apply_semantics(state: dict[str, Any], event_type: str, payload: dict[str, Any]) -> None:
     if event_type in {"turn.started", "runtime.turn_started"}:
         state["status"] = "running"
@@ -212,20 +224,78 @@ def _apply_semantics(state: dict[str, Any], event_type: str, payload: dict[str, 
         if queue_id is None or not str(queue_id):
             raise ReducerError("queue acceptance requires queue_entry_id")
         queue_id = str(queue_id)
-        state["queue"][queue_id] = {
-            "kind": str(payload.get("kind") or "steering"),
-            "state": "accepted",
-            "text": str(payload.get("text") or ""),
-        }
+        existing = state["queue"].get(queue_id)
+        if isinstance(existing, Mapping) and existing.get("state") in {"consumed", "cancelled"}:
+            raise ReducerConflict("terminal queue entry cannot be accepted again")
+        if isinstance(existing, Mapping):
+            _assert_queue_identity(existing, payload)
+        entry = dict(existing) if isinstance(existing, Mapping) else {}
+        entry.setdefault("kind", "steering")
+        entry.setdefault("text", "")
+        entry["state"] = "accepted"
+        if payload.get("kind") is not None:
+            entry["kind"] = str(payload["kind"])
+        if payload.get("text") is not None:
+            entry["text"] = str(payload["text"])
+        for key in ("command_id", "idempotency_key", "turn_id"):
+            if payload.get(key) is not None:
+                entry[key] = str(payload[key])
+        state["queue"][queue_id] = entry
         state["recovery"]["steering"] = "accepted_not_consumed"
     elif event_type in {"queue.consumed", "steering.consumed", "followup.consumed"}:
         queue_id = payload.get("queue_entry_id") or payload.get("command_id")
         if queue_id is None or not str(queue_id):
             raise ReducerError("queue consumption requires queue_entry_id")
         queue_id = str(queue_id)
-        state["queue"].setdefault(queue_id, {})["state"] = "consumed"
+        entry = state["queue"].setdefault(queue_id, {})
+        if entry.get("state") == "cancelled":
+            raise ReducerConflict("cancelled queue entry cannot be consumed")
+        _assert_queue_identity(entry, payload)
+        entry["state"] = "consumed"
+        for key in ("command_id", "idempotency_key", "kind", "turn_id"):
+            if payload.get(key) is not None:
+                entry[key] = str(payload[key])
         state["recovery"]["steering"] = "consumed"
         state["recovery"]["steering_replay"] = False
+    elif event_type in {"queue.cancelled", "steering.cancelled", "followup.cancelled"}:
+        queue_id = payload.get("queue_entry_id") or payload.get("command_id")
+        if queue_id is None or not str(queue_id):
+            raise ReducerError("queue cancellation requires queue_entry_id")
+        queue_id = str(queue_id)
+        entry = state["queue"].setdefault(queue_id, {})
+        if entry.get("state") == "consumed":
+            raise ReducerConflict("consumed queue entry cannot be cancelled")
+        _assert_queue_identity(entry, payload)
+        entry["state"] = "cancelled"
+        for key in ("command_id", "idempotency_key", "kind", "turn_id"):
+            if payload.get(key) is not None:
+                entry[key] = str(payload[key])
+        state["recovery"]["steering"] = "cancelled"
+        state["recovery"]["steering_replay"] = False
+    elif event_type in {"runtime.cancellation.applied", "cancellation.applied"}:
+        status = _status_from_payload(payload)
+        if status != "interrupted":
+            raise ReducerError("cancellation fact must be terminal interrupted")
+        turn_id = str(payload.get("turn_id") or "")
+        target_operation_id = str(payload.get("target_operation_id") or "")
+        if not turn_id or not target_operation_id:
+            raise ReducerError("cancellation fact requires turn and target operation")
+        state["status"] = "interrupted"
+        state["turn_id"] = turn_id
+        state["recovery"]["cancellation"] = copy.deepcopy(payload)
+        state["recovery"]["auto_retry"] = False
+        for queue_id in payload.get("queue_entry_ids") or []:
+            key = str(queue_id)
+            entry = state["queue"].setdefault(key, {})
+            if entry.get("state") != "consumed":
+                entry["state"] = "cancelled"
+        for invocation_id in payload.get("invocation_ids") or []:
+            key = str(invocation_id)
+            state["invocations"].setdefault(key, {})["status"] = (
+                "unknown" if key in {str(item) for item in payload.get("unknown_invocation_ids") or []} else "cancelled"
+            )
+        for approval_id in payload.get("approval_ids") or []:
+            state["approvals"].setdefault(str(approval_id), {})["decision"] = "reject"
     elif event_type in {"runtime.command.accepted", "command.accepted"}:
         status = _status_from_payload(payload)
         if status is not None:
