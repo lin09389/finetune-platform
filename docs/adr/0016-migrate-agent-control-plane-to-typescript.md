@@ -17,7 +17,7 @@ Complete the Pi-for-DeepAgents replacement first. After DeepAgents removal is ac
 1. reducer and protocol parity as a read-only shadow;
 2. Agent-only journal, snapshots, and outbox behind an exclusive-writer lease;
 3. session host, runtime binding, queues, cancellation, and approval orchestration;
-4. deterministic Goal Plan, Phase, and WorkUnit state;
+4. Pi Coding Agent session entries, trusted resource manifests, compaction, retry, and tree state;
 5. `agent.client.v2` termination and final Agent-host cutover.
 
 Python remains the capability plane for provider/model access, Canonical Tool Gateway execution, Workspace/path authorization, policy evaluation, artifacts, training, inference, RAG, and GPU work. TypeScript calls those capabilities through a strict, versioned, authenticated internal protocol. Provider credentials and unrestricted host paths do not enter the TypeScript Agent host.
@@ -28,7 +28,7 @@ The Agent journal has exactly one authoritative writer. Read-only shadow replay 
 
 ### Positive
 
-- Pi loop and long-term Agent session host share one language and runtime model.
+- Pi loop, Pi Coding Agent session behavior, and long-term Agent host share one language and runtime model.
 - Electron supervision, Workbench protocol, queues, and streaming can converge without porting AI/GPU services.
 - Cross-language surface shrinks to explicit capability-service contracts.
 - Replay parity and exclusive ownership make the migration measurable and reversible.
@@ -69,8 +69,9 @@ Rejected. Ordering, idempotency, terminal status, approval, and outbox facts wou
 
 - Depends on ADR-0015 being accepted and its DeepAgents removal being complete.
 - Does not change ADR-0015's Pi loop choice.
-- Preserves ADR-0012's separation between deterministic orchestration and model tool choice.
-- Preserves ADR-0013's typed WorkUnit authority and retry rules.
+- Preserves ADR-0012's separation between platform capability authority and model tool choice, but ADR-0017 retires its active Goal/Phase/WorkUnit control for new Pi Build sessions.
+- Preserves historical ADR-0013 facts as read-only migration data; it does not port typed WorkUnit authority to the TypeScript Pi host.
+- Depends on the SDK boundary and resource restrictions in ADR-0017.
 - This ADR becomes Accepted only after Task 20 acceptance evidence is recorded.
 
 ## References
@@ -78,3 +79,4 @@ Rejected. Ordering, idempotency, terminal status, approval, and outbox facts wou
 - `docs/plans/2026-08-01-pi-agent-runtime-rewrite.md`
 - `docs/plans/2026-08-01-pi-agent-runtime-rewrite-design.md`
 - `docs/adr/0015-replace-deepagents-with-pi-runtime.md`
+- `docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md`

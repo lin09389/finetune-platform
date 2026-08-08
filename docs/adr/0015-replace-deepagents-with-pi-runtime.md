@@ -10,7 +10,7 @@ The platform has completed a canonical Tool Platform, deterministic Goal Plan an
 
 The project is personal, local-first, and not yet published. It therefore has no external Agent-session compatibility requirement. Maintaining DeepAgents/LangGraph adapters, checkpoints, built-in tool exclusions, event translation, and resume semantics creates more complexity than replacing the remaining loop boundary.
 
-The local Pi repository exposes a small, tested model/tool loop with steering, follow-up, cancellation, tool hooks, deterministic tool-result ordering, and a custom model stream function. Pi's higher-level server and durable harness are still experimental or incomplete, so they cannot become the platform fact source.
+The local Pi repository exposes a small, tested model/tool loop with steering, follow-up, cancellation, tool hooks, deterministic tool-result ordering, and a custom model stream function. Tasks 1–8 proved that boundary. Subsequent review found that the published Pi Coding Agent SDK also exposes mature prompt/resource/Skill/compaction/session behavior that can be reused without adopting Pi Server or surrendering platform capability authority; ADR-0017 governs that refinement.
 
 ## Proposed Decision
 
@@ -65,6 +65,11 @@ Rejected because it retains the exact adapter and checkpoint burden this rewrite
 
 Rejected because their session, extension, permission, and transport assumptions do not match the platform's security and durability boundaries; Pi Server is experimental.
 
+ADR-0017 does not reverse the rejection of wholesale adoption. It proposes the
+published Pi Coding Agent SDK as a behavioral host with platform model, tool,
+resource, and persistence adapters; local operations, credentials, JSONL
+authority, unrestricted extensions, packages, and Pi Server remain excluded.
+
 ### Port Pi's loop to Python
 
 Rejected because it creates an untracked fork of the algorithm and forfeits upstream tests and fixes.
@@ -95,6 +100,7 @@ Rejected because it couples this runtime replacement to mature Tool Gateway, Wor
 - File restoration requires a durable mutation ledger; coding-diff evidence alone is not a restore mechanism.
 - ADR-0011 remains Accepted until the final acceptance record authorizes this ADR to become Accepted.
 - ADR-0016 remains Proposed and post-cutover; accepting this ADR does not transfer Agent journal ownership to TypeScript.
+- ADR-0017 supersedes this ADR's Pi Core-only session-host detail if its SDK gate passes; the provider/tool/security and single-writer guardrails remain in force.
 
 ## References
 
@@ -104,5 +110,6 @@ Rejected because it couples this runtime replacement to mature Tool Gateway, Wor
 - `docs/adr/0012-platform-owned-orchestration-around-deepagents.md`
 - `docs/adr/0013-use-typed-work-units-for-controlled-build-orchestration.md`
 - `docs/adr/0016-migrate-agent-control-plane-to-typescript.md`
-- `C:/Users/JHJ/Desktop/pi/packages/agent/src/agent-loop.ts`
-- `C:/Users/JHJ/Desktop/pi/packages/agent/docs/durable-harness.md`
+- `docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md`
+- `pi/packages/agent/src/agent-loop.ts`
+- `pi/packages/coding-agent/src/core/sdk.ts`

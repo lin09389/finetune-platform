@@ -1,0 +1,644 @@
+# Pi Coding Agent SDK Cutover Implementation Plan
+
+> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+
+**Goal:** Replace the post-Task-8 Pi Core-only Build host, DeepAgents, and duplicated platform planning/session behavior with a secure Pi Coding Agent SDK host while preserving platform-owned model, tool, approval, Workspace, persistence, and ML capabilities.
+
+**Architecture:** A supervised TypeScript host runs one Pi Coding Agent `AgentSession` per active Build session. Pi owns live prompt/resource/Skill/compaction/retry/tree behavior; Python initially remains the sole durable writer and capability authority through versioned model/tool protocols. After product cutover and DeepAgents removal, Agent-store ownership moves to TypeScript behind an exclusive-writer lease. Pi local operations, credential storage, JSONL authority, and unrestricted executable resources remain disabled.
+
+**Tech Stack:** Python 3.11, FastAPI WebSocket, Pydantic v2, SQLite, TypeScript, Electron 39/Node 22, React 18, `@earendil-works/pi-coding-agent` 0.83.x, `@earendil-works/pi-agent-core` 0.83.x, pytest, Node test runner, Vitest.
+
+---
+
+## Execution rules
+
+- This document is the authoritative continuation after accepted Task 8 in
+  `2026-08-01-pi-agent-runtime-rewrite.md`.
+- Use the untracked `pi/` checkout only for read-only source analysis. Never
+  stage it, modify it, vendor it, or depend on it at runtime.
+- Pin published Pi packages to one exact version. Dependency or lockfile changes
+  occur only in the task that explicitly owns them.
+- Build only. Train/Hybrid Agent creation stays disabled; standalone ML features
+  remain untouched.
+- One session uses one host and the Agent store has one writer. No Pi Core host
+  beside Pi Coding Agent, no DeepAgents fallback, and no Python/TypeScript dual
+  writes.
+- Python remains provider/model/secret authority and Canonical Tool Gateway
+  authority. Explicit Pi selection fails closed.
+- Use Pi native prompt, resource, Skill, compaction, retry, queue, and tree APIs.
+  Do not copy their implementations.
+- Production Pi tools have platform-backed operations. Never call
+  `createLocalBashOperations` or Pi direct local file operations.
+- Pi JSONL, auth files, model files, package execution, provider registration,
+  and arbitrary extensions are disabled.
+- New Pi Build sessions do not activate platform Goal/Phase/WorkUnit or legacy
+  async-subagent decision paths. Historical records remain read-only until the
+  cutover backup/clear step.
+- Every task starts with failing tests, uses focused validation, runs precise
+  Ruff/TypeScript checks and `git diff --check`, and ends with one atomic commit.
+- Do not proceed past a gate with a failed or skipped required check.
+
+## Milestone 4A — SDK feasibility and safe adapters
+
+### Task 8.5: Prove the Pi Coding Agent SDK adapter boundary
+
+**Files:**
+- Modify: `package.json`
+- Modify: `package-lock.json`
+- Create: `electron/pi-runtime/sdk-probe.ts`
+- Create: `electron/test/pi-coding-agent-sdk-gate.test.js`
+- Modify: `docs/plans/2026-08-08-pi-coding-agent-sdk-cutover.md`
+
+**Step 1: Write the failing published-package gate**
+
+Test the installed package, not `pi/`. Require exact version parity with
+`pi-agent-core` and `pi-ai`, Node-engine compatibility, and public exports for
+`AgentSession`, `createAgentSessionFromServices`, `SessionManager`,
+`DefaultResourceLoader`, Skills, compaction, and tool-definition factories.
+
+**Step 2: Prove the four adapter facts**
+
+Using disposable directories and fake protocol endpoints, prove:
+
+1. a model runtime can stream exclusively through the Python broker without
+   reading Pi auth/model files or receiving a credential;
+2. `noTools: "all"` plus custom tools exposes only Gateway-backed tools and no
+   local read/write/bash operation;
+3. a bounded trusted loader can reuse Pi prompt assembly, context files,
+   templates, and declarative Skills while loading zero executable extensions,
+   packages, or provider registrations;
+4. native compaction and session-tree operations can run with
+   `SessionManager.inMemory()` and emit enough normalized facts to restore from
+   the platform journal.
+
+**Step 3: Add the exact dependency and run the gate**
+
+```powershell
+npm install --save-exact @earendil-works/pi-coding-agent@0.83.0
+npm run build:pi-runtime
+node --test electron/test/pi-coding-agent-sdk-gate.test.js
+npm run test:package-policy
+git diff --check
+```
+
+Expected: all four facts pass, dependency source comes from root
+`node_modules`, and no runtime read touches `pi/`, Pi auth/model files, or local
+tool operations.
+
+**Step 4: Record GO/NO-GO and commit**
+
+```powershell
+git add package.json package-lock.json electron/pi-runtime/sdk-probe.ts electron/test/pi-coding-agent-sdk-gate.test.js docs/plans/2026-08-08-pi-coding-agent-sdk-cutover.md
+git commit -m "test(agent): prove pi coding agent sdk boundary"
+```
+
+Stop on NO-GO. The accepted Task 8 Pi Core host remains the rollback point.
+
+### Task 9: Implement platform model, tool, resource, and session adapters
+
+**Files:**
+- Create: `electron/pi-runtime/platform-model-runtime.ts`
+- Create: `electron/pi-runtime/platform-tool-operations.ts`
+- Create: `electron/pi-runtime/platform-resource-loader.ts`
+- Create: `electron/pi-runtime/platform-session-store.ts`
+- Modify: `electron/pi-runtime/session-runner.ts`
+- Test: `electron/test/pi-coding-agent-adapters.test.js`
+- Test: `server/tests/test_pi_sdk_adapter_contract.py`
+
+**Step 1: Write contract tests**
+
+Freeze the smallest adapter interfaces. Assert unknown methods/fields fail,
+model requests reuse `agent.pi.runtime.v1`, custom tool names exactly match the
+persisted projection, resource provenance has bounded canonical paths/digests,
+and normalized session entries contain no hidden reasoning or secrets.
+
+**Step 2: Implement the model adapter**
+
+Implement only the `ModelRuntime` behavior used by `AgentSession`. Sampling
+delegates to the existing Python broker stream. Auth/model discovery methods
+return server-authoritative facts and never load `auth.json`, `models.json`,
+environment credentials, or provider SDK credentials in Node.
+
+**Step 3: Implement tool operations**
+
+Reuse Pi tool definitions, prompt snippets, truncation, and edit-diff details,
+but supply operations that serialize a `CanonicalToolInvocation` to Python.
+Keep sequential execution. Missing projection, handler, approval, or Workspace
+fact exposes zero tools or returns a structured fail-closed error.
+
+**Step 4: Implement trusted resources and in-memory session persistence**
+
+Wrap the Pi `ResourceLoader` surface. Permit only bounded context files,
+platform append prompts, templates, and declarative Skills. Return empty
+extension/package/provider-registration sets. Use `SessionManager.inMemory()`;
+emit normalized entries and snapshot candidates to Python instead of writing
+Pi JSONL.
+
+**Step 5: Verify and commit**
+
+```powershell
+npm run build:pi-runtime
+node --test electron/test/pi-coding-agent-adapters.test.js
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_sdk_adapter_contract.py server\tests\test_pi_model_broker.py server\tests\test_tool_platform_gateway.py -q
+git diff --check
+git add electron/pi-runtime server/tests/test_pi_sdk_adapter_contract.py
+git commit -m "feat(agent): add secure pi coding agent adapters"
+```
+
+## Milestone 4B — Pi Coding Agent becomes the live Build host
+
+### Task 10: Replace the Core-only turn host with `AgentSession`
+
+**Files:**
+- Create: `electron/pi-runtime/coding-agent-host.ts`
+- Modify: `electron/pi-runtime/worker.ts`
+- Modify: `electron/pi-runtime/turn-host.ts`
+- Modify: `server/agent_runtime/pi_provider.py`
+- Test: `electron/test/pi-coding-agent-host.test.js`
+- Test: `server/tests/test_pi_coding_agent_host.py`
+
+**Step 1: Characterize the accepted Task 8 behavior**
+
+Freeze no-tool, read, approved write, approved command, result-ref,
+steering/follow-up, cancellation, disconnect, and exact approval restore traces.
+
+**Step 2: Create one `AgentSession` per active Build session**
+
+Construct it through the accepted Task 8.5 factory path with
+`SessionManager.inMemory()`, trusted resources, platform model runtime, and
+Gateway tools. `coding-agent-host.ts` owns subscriptions and maps native SDK
+events to existing runtime frames. It must not add a second Agent Core loop.
+
+**Step 3: Preserve exact intervention and approval semantics**
+
+Use `AgentSession.prompt(...streamingBehavior)`, native steering/follow-up,
+`abort()`, and exact restored tool results. Accepted commands remain committed
+before delivery. Old approvals and stale cancellations remain invalid.
+
+**Step 4: Switch the worker behind a rollback flag**
+
+Add `PI_SESSION_HOST=core|coding-agent`, defaulting to `core`. Explicit
+`coding-agent` selection fails closed when the SDK or an adapter is unavailable.
+No silent fallback is permitted.
+
+**Step 5: Verify and commit**
+
+```powershell
+npm run build:pi-runtime
+node --test electron/test/pi-coding-agent-host.test.js electron/test/pi-runtime-intervention.test.js electron/test/pi-runtime-worker.test.js
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_coding_agent_host.py server\tests\test_pi_durable_approval.py server\tests\test_pi_cancellation.py -q
+git diff --check
+git add electron/pi-runtime server/agent_runtime/pi_provider.py server/tests/test_pi_coding_agent_host.py
+git commit -m "feat(agent): host pi build sessions with coding agent sdk"
+```
+
+### Task 11: Enable native prompt engineering, context, templates, and Skills
+
+**Files:**
+- Modify: `electron/pi-runtime/platform-resource-loader.ts`
+- Modify: `electron/pi-runtime/coding-agent-host.ts`
+- Create: `server/agent_runtime/resource_manifest.py`
+- Create: `server/tests/test_pi_resource_manifest.py`
+- Create: `electron/test/pi-coding-agent-resources.test.js`
+- Modify: `server/agent_session/AGENTS.md`
+
+**Step 1: Define a trusted resource manifest**
+
+The Python authority resolves Workspace-relative context files, platform prompt
+appendices, templates, and Skills into a versioned manifest containing type,
+canonical reference, digest, size, precedence, and trust origin. Reject
+traversal, symlinks outside Workspace, executable resources, hidden credential
+files, oversize files, duplicate identities, and unknown versions.
+
+**Step 2: Feed the manifest into Pi's resource and prompt APIs**
+
+Reuse Pi's default `buildSystemPrompt`, context formatting, template expansion,
+`loadSkills`, and `formatSkillsForPrompt`. Do not maintain a copied platform
+system prompt. Platform safety guidance is an append prompt with its own digest.
+
+**Step 3: Keep executable resources disabled**
+
+Prove extensions, packages, custom provider registration, native modules, and
+project hooks are empty even when malicious files exist in the Workspace.
+
+**Step 4: Verify and commit**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_resource_manifest.py -q
+npm run build:pi-runtime
+node --test electron/test/pi-coding-agent-resources.test.js
+git diff --check
+git add electron/pi-runtime server/agent_runtime/resource_manifest.py server/tests/test_pi_resource_manifest.py server/agent_session/AGENTS.md
+git commit -m "feat(agent): load trusted pi prompts and skills"
+```
+
+### Task 12: Adopt native compaction, retry, and session-tree behavior
+
+**Files:**
+- Modify: `electron/pi-runtime/coding-agent-host.ts`
+- Modify: `electron/pi-runtime/platform-session-store.ts`
+- Modify: `server/agent_runtime/contracts.py`
+- Modify: `server/agent_runtime/protocol.py`
+- Modify: `server/agent_runtime/unit_of_work.py`
+- Modify: `server/agent_runtime/repository.py`
+- Test: `electron/test/pi-coding-agent-compaction.test.js`
+- Test: `server/tests/test_pi_session_tree_recovery.py`
+
+**Step 1: Write native behavior and restart tests**
+
+Cover automatic/manual compaction, retry exhaustion, branch/fork/tree changes,
+snapshot-before-compaction, restart from compacted state, duplicate frame
+delivery, corrupt/gapped state, and cancellation during compaction.
+
+**Step 2: Persist normalized Pi session facts**
+
+Version compaction and tree DTOs in `agent.pi.runtime.v1`. Commit transcript
+entries, compaction summary references, active branch, model/thinking changes,
+and resource-manifest digest through one UnitOfWork. Large content uses
+`ResultRef`; hidden reasoning and secrets are redacted before persistence.
+
+**Step 3: Restore an in-memory Pi session**
+
+Rebuild `SessionManager.inMemory()` from the latest platform snapshot plus
+journal tail. Never open or write a Pi JSONL file. Safe commands may replay;
+unknown mutations remain manual-review.
+
+**Step 4: Verify and commit**
+
+```powershell
+npm run build:pi-runtime
+node --test electron/test/pi-coding-agent-compaction.test.js
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_session_tree_recovery.py server\tests\test_agent_runtime_recovery.py server\tests\test_agent_runtime_unit_of_work.py -q
+git diff --check
+git add electron/pi-runtime server/agent_runtime server/tests/test_pi_session_tree_recovery.py
+git commit -m "feat(agent): persist pi session compaction and tree state"
+```
+
+### Task 13: Retire duplicate Goal, Phase, WorkUnit, and subagent control for Pi
+
+**Files:**
+- Modify: `server/agent_session/background_task_manager.py`
+- Modify: `server/agent_session/runtime_contract.py`
+- Modify: `server/agent_session/goal_planner.py`
+- Modify: `server/agent_session/phase_controller.py`
+- Modify: `server/agent_session/phase_tool_router.py`
+- Modify: `server/agent_session/subagent_orchestrator.py`
+- Modify: `server/agent_session/async_subagents.py`
+- Test: `server/tests/test_pi_single_session_authority.py`
+- Test: `server/tests/test_pi_legacy_orchestration_readonly.py`
+
+**Step 1: Prove the current duplicate activation fails**
+
+Add tests showing that a new Pi Build session must not call the bounded Goal
+Planner, compile phase tool projections, create typed WorkUnits, or expose
+legacy async-subagent decision tools.
+
+**Step 2: Gate legacy orchestration by runtime provider**
+
+DeepAgents sessions retain existing behavior until removal. Pi sessions use Pi
+prompt/Skill planning and the Gateway tool projection only. Historical
+Goal/Phase/WorkUnit facts remain readable and immutable; caller metadata cannot
+reactivate them.
+
+**Step 3: Do not add replacement subagents**
+
+Remove delegation tools from new Pi Build catalogs. Record subagents as
+deferred until an immutable-scope Pi-native design exists.
+
+**Step 4: Verify and commit**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_single_session_authority.py server\tests\test_pi_legacy_orchestration_readonly.py server\tests\test_agent_goal_plan.py server\tests\test_agent_phase_controller.py -q
+.\.venv\Scripts\python.exe -m ruff check server\agent_session server\tests\test_pi_single_session_authority.py server\tests\test_pi_legacy_orchestration_readonly.py
+git diff --check
+git add server/agent_session server/tests/test_pi_single_session_authority.py server/tests/test_pi_legacy_orchestration_readonly.py
+git commit -m "refactor(agent): make pi session the build control authority"
+```
+
+## Milestone 5 — Client protocol, Workbench, and default cutover
+
+### Task 14: Implement the incompatible `agent.client.v2` boundary
+
+**Files:**
+- Create: `server/agent_runtime/client_protocol.py`
+- Modify: `server/api/agent_sessions.py`
+- Modify: `server/agent_runtime/websocket.py`
+- Create: `client/src/agent/runtime/piClientProtocol.ts`
+- Test: `server/tests/test_agent_client_v2.py`
+- Test: `client/src/test/piClientProtocol.test.ts`
+
+**Step 1: Freeze strict server/client fixtures**
+
+Define session snapshot, ordered event batch, ack/resync, prompt, approval,
+steering, follow-up, cancel, tree/branch, compaction, diagnostics, and terminal
+frames. Enforce byte limits, safe integers, UTC timestamps, unknown-field
+rejection, sequence gaps, and secret/path redaction in Python and TypeScript.
+
+**Step 2: Add one bidirectional WebSocket**
+
+Authenticate and bind it to one user/session/Workspace. Persist commands before
+acknowledgement, apply bounded backpressure, support reconnect/resync from last
+sequence, and prohibit renderer access to runtime tokens or capability-service
+credentials.
+
+**Step 3: Run differential parity and commit**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest server\tests\test_agent_client_v2.py -q
+Set-Location client
+cmd /c npx vitest run src/test/piClientProtocol.test.ts
+cmd /c npm run typecheck
+Set-Location ..
+git diff --check
+git add server/agent_runtime/client_protocol.py server/api/agent_sessions.py server/agent_runtime/websocket.py client/src/agent/runtime/piClientProtocol.ts server/tests/test_agent_client_v2.py client/src/test/piClientProtocol.test.ts
+git commit -m "feat(agent): add agent client v2 protocol"
+```
+
+### Task 15: Rebuild the Workbench around Pi session semantics
+
+**Files:**
+- Modify: `client/src/agent/AgentWorkbench.tsx`
+- Modify: `client/src/agent/runtime/AgentRuntimeProvider.tsx`
+- Modify: `client/src/agent/store/agentStore.ts`
+- Create: `client/src/agent/components/PiSessionTimeline.tsx`
+- Create: `client/src/agent/components/PiContextStatus.tsx`
+- Create: `client/src/agent/components/PiSessionTree.tsx`
+- Test: `client/src/test/PiBuildWorkbench.test.tsx`
+- Test: `client/src/test/PiBuildApproval.test.tsx`
+- Test: `client/src/test/PiBuildSteering.test.tsx`
+
+**Step 1: Replace the old transport/store**
+
+Consume only `agent.client.v2`; remove SSE/polling compatibility from the new
+Workbench. Apply snapshots plus ordered events deterministically and ignore
+stale socket generations.
+
+**Step 2: Present Pi-native behavior**
+
+Show prompt/resource/Skill provenance, context usage and compaction, queued
+steering/follow-up, approvals, tool progress, diffs/evidence, retry state,
+session tree/branch, cancellation, recovery diagnostics, and terminal delivery.
+Do not expose hidden reasoning, absolute private paths, or secrets.
+
+**Step 3: Verify and commit**
+
+```powershell
+Set-Location client
+cmd /c npx vitest run src/test/PiBuildWorkbench.test.tsx src/test/PiBuildApproval.test.tsx src/test/PiBuildSteering.test.tsx
+cmd /c npm run typecheck
+cmd /c npm run build
+Set-Location ..
+git diff --check
+git add client/src/agent client/src/test/PiBuildWorkbench.test.tsx client/src/test/PiBuildApproval.test.tsx client/src/test/PiBuildSteering.test.tsx
+git commit -m "feat(agent): rebuild workbench for pi sessions"
+```
+
+### Task 16: Run SDK parity, recovery, security, and clean-desktop acceptance
+
+**Files:**
+- Create: `docs/acceptance/pi-coding-agent-sdk-cutover.md`
+- Create: `server/tests/test_pi_sdk_acceptance.py`
+- Create: `electron/test/pi-coding-agent-product.test.js`
+- Create: `scripts/check_pi_sdk_architecture.py`
+- Modify: `.github/workflows/ci.yml`
+
+**Step 1: Build the acceptance matrix**
+
+Cover real hosted/local model streams without credentials in Node; trusted
+prompt/context/template/Skill loading; no-tool/read/write/command turns;
+approval reject/approve/restart; mutation rollback/unknown outcome;
+compaction/retry/tree restore; steering/follow-up/cancel; client reconnect;
+multi-session isolation; corrupt DB/protocol/resource input; Worker crash;
+large result references; Windows utility-process startup and shutdown.
+
+**Step 2: Add the architecture inventory**
+
+Fail CI if production Pi Build imports DeepAgents/LangGraph, activates
+Goal/Phase/WorkUnit/subagent control, calls direct Pi local operations, loads Pi
+credential/JSONL authority, or enables executable resources. Require the pinned
+SDK and Gateway adapters.
+
+**Step 3: Run required acceptance**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest server\tests -k "pi_" -q
+npm run test:desktop
+Set-Location client
+cmd /c npx vitest run
+cmd /c npm run typecheck
+cmd /c npm run build
+Set-Location ..
+.\.venv\Scripts\python.exe scripts\check_pi_sdk_architecture.py
+git diff --check
+```
+
+Run and record a clean Windows desktop smoke. Any required failure blocks
+cutover.
+
+**Step 4: Commit evidence**
+
+```powershell
+git add docs/acceptance/pi-coding-agent-sdk-cutover.md server/tests/test_pi_sdk_acceptance.py electron/test/pi-coding-agent-product.test.js scripts/check_pi_sdk_architecture.py .github/workflows/ci.yml
+git commit -m "test(agent): accept pi coding agent sdk host"
+```
+
+### Task 17: Switch new Build sessions to the SDK and clear legacy Agent state
+
+**Files:**
+- Modify: `server/agent_session/runtime_contract.py`
+- Modify: `server/agent_session/repository.py`
+- Modify: `electron/pi-runtime/worker.ts`
+- Modify: `server/.env.example`
+- Create: `server/scripts/backup_and_clear_legacy_agent_state.py`
+- Test: `server/tests/test_pi_sdk_default_cutover.py`
+- Modify: `docs/adr/0015-replace-deepagents-with-pi-runtime.md`
+- Modify: `docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md`
+
+**Step 1: Back up and clear**
+
+Stop Agent writers, create a timestamped SQLite backup and manifest, clear old
+Agent sessions/checkpoints/runtime bindings only, and preserve Workspace,
+training, model, dataset, RAG, and user data. Make dry-run mandatory before
+apply.
+
+**Step 2: Change defaults**
+
+New Build sessions select Pi Coding Agent. Remove Core-only and DeepAgents
+fallback behavior. Missing SDK/runtime facts fail session creation with a safe
+diagnostic. Keep a Git/database rollback point, not a runtime dual-mode switch.
+
+**Step 3: Accept ADRs and verify**
+
+Mark ADR-0015 and ADR-0017 Accepted only after Task 16 evidence. Run clean
+desktop create/prompt/approval/restart/cancel/deliver smoke on the cleared DB.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_sdk_default_cutover.py -q
+npm run test:desktop
+git diff --check
+git add server/agent_session server/.env.example electron/pi-runtime/worker.ts server/scripts/backup_and_clear_legacy_agent_state.py server/tests/test_pi_sdk_default_cutover.py docs/adr/0015-replace-deepagents-with-pi-runtime.md docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md
+git commit -m "feat(agent): make pi coding agent the build default"
+```
+
+### Task 18: Remove DeepAgents and duplicate platform runtime slices
+
+**Files:**
+- Delete: `server/agent_session/deepagents_runtime.py`
+- Delete: `server/agent_session/deepagents_events.py`
+- Delete: `server/agent_session/deepagents_checkpoint.py`
+- Delete: DeepAgents-only tests and manifests identified by the architecture inventory
+- Modify: `server/agent_session/runtime_factory.py`
+- Modify: `pyproject.toml`
+- Modify: `uv.lock`
+- Modify: generated `server/requirements*.txt` through `uv export`
+- Modify: `README.md`
+- Modify: `README_EN.md`
+- Modify: `docs/architecture-reference.md`
+
+**Step 1: Remove one dependency slice at a time**
+
+Delete production DeepAgents/LangGraph paths, then inactive Goal/Phase/WorkUnit
+and legacy async-subagent execution code once no non-Agent consumer remains.
+Preserve versioned historical DTO readers only when acceptance fixtures need
+them. After each slice, run its focused tests.
+
+**Step 2: Regenerate dependencies**
+
+Use `uv lock` and `uv export`; never edit generated requirements manually.
+Update docs to describe Pi Coding Agent SDK and the remaining Python capability
+plane accurately.
+
+**Step 3: Run full acceptance and commit**
+
+```powershell
+uv lock
+uv export --extra all --no-dev --no-hashes --format requirements-txt -o server/requirements.txt
+.\.venv\Scripts\python.exe -m pytest server\tests -m "not integration and not e2e" -q
+npm run test:desktop
+Set-Location client
+cmd /c npx vitest run
+cmd /c npm run typecheck
+cmd /c npm run build
+Set-Location ..
+.\.venv\Scripts\python.exe scripts\check_pi_sdk_architecture.py
+git diff --check
+git add -A
+git commit -m "refactor(agent): remove legacy agent runtimes"
+```
+
+## Milestone 6 — Transfer Agent-store ownership to TypeScript
+
+### Task 19: Add the TypeScript Agent store behind an exclusive-writer lease
+
+**Files:**
+- Create: `electron/pi-runtime/store/schema.ts`
+- Create: `electron/pi-runtime/store/reducer.ts`
+- Create: `electron/pi-runtime/store/repository.ts`
+- Create: `electron/pi-runtime/store/writer-lease.ts`
+- Create: `electron/test/pi-agent-store.test.js`
+- Create: `server/tests/fixtures/pi_agent_store_parity.json`
+- Modify: `docs/adr/0016-migrate-agent-control-plane-to-typescript.md`
+
+**Step 1: Prove read-only replay parity**
+
+Replay shared snapshots, gaps, duplicates, approvals, interventions,
+cancellation, compaction/tree facts, and unknown mutations through Python and
+TypeScript. Require byte-equivalent normalized state.
+
+**Step 2: Implement the exclusive writer**
+
+Add migrations, journal, snapshots, outbox, idempotency, failure injection, and
+a process-bound writer lease. The second writer and unsafe stale-owner recovery
+must fail closed. Test only disposable database copies.
+
+**Step 3: Verify and commit**
+
+```powershell
+npm run build:pi-runtime
+node --test electron/test/pi-agent-store.test.js
+.\.venv\Scripts\python.exe -m pytest server\tests\test_agent_runtime_unit_of_work.py server\tests\test_agent_runtime_recovery.py -q
+git diff --check
+git add electron/pi-runtime/store electron/test/pi-agent-store.test.js server/tests/fixtures/pi_agent_store_parity.json docs/adr/0016-migrate-agent-control-plane-to-typescript.md
+git commit -m "feat(agent): add exclusive typescript agent store"
+```
+
+### Task 20: Transfer the live Agent host and `agent.client.v2` to TypeScript
+
+**Files:**
+- Modify: `electron/pi-runtime/coding-agent-host.ts`
+- Modify: `electron/pi-runtime/worker.ts`
+- Modify: `electron/main.js`
+- Modify: `electron/preload.js`
+- Modify: `server/apps/routers.py`
+- Delete: Python Agent runtime writers proven unused by inventory
+- Create: `electron/test/pi-agent-host-cutover.test.js`
+- Create: `docs/acceptance/pi-agent-host-typescript-cutover.md`
+- Modify: `docs/adr/0016-migrate-agent-control-plane-to-typescript.md`
+
+**Step 1: Freeze Python capability-service contracts**
+
+TypeScript may call authenticated, versioned services for model sampling,
+canonical tool execution, Workspace authorization, policy decisions, resources,
+and artifacts. Python validates every request independently. No credential or
+unrestricted path crosses the boundary.
+
+**Step 2: Perform the exclusive handoff**
+
+Stop Python Agent writes, back up the database, acquire the TypeScript writer
+lease, replay/verify state, then terminate `agent.client.v2` in the TypeScript
+host. Do not run both writers. Remove Python Agent writers only after the live
+smoke passes.
+
+**Step 3: Run final acceptance**
+
+```powershell
+npm run build:pi-runtime
+node --test electron/test/pi-agent-host-cutover.test.js
+npm run test:desktop
+.\.venv\Scripts\python.exe -m pytest server\tests -m "not integration and not e2e" -q
+Set-Location client
+cmd /c npx vitest run
+cmd /c npm run typecheck
+cmd /c npm run build
+Set-Location ..
+npm run test:runtime-pack
+npm run test:package-policy
+.\.venv\Scripts\python.exe scripts\check_pi_sdk_architecture.py
+git diff --check
+```
+
+Record clean Windows install/start/restart/approval/mutation/compaction/
+steering/delivery/data-retention evidence. Mark ADR-0016 Accepted only when all
+required checks pass.
+
+**Step 4: Commit**
+
+```powershell
+git add -A
+git commit -m "refactor(agent): cut over to the typescript pi host"
+```
+
+## Final rollback policy
+
+- Before Task 17, set the host back to the accepted Task 8 Pi Core path and
+  preserve the database; do not fall back to DeepAgents for an explicit Pi
+  session.
+- Task 17 creates the default-cutover database backup and Git rollback point.
+- Task 18 removal is reverted only from that rollback point, never through a
+  mixed runtime.
+- Before Task 20, Python remains the sole Agent-store writer.
+- Task 20 stops Python, backs up, acquires the TypeScript lease, and verifies
+  replay before accepting traffic. Rollback stops TypeScript before restoring
+  Python ownership and the backup.
+- The untracked `pi/` checkout is never part of rollback or release artifacts.
+
+## Deferred work
+
+- Train/Hybrid Agent migration;
+- subagents and delegated child sessions;
+- arbitrary Pi extensions/packages/provider registration;
+- parallel tool execution;
+- task-level Git worktrees;
+- Docker/WSL/remote sandbox providers;
+- public extension ecosystem;
+- automatic Trace-to-Train selection.
