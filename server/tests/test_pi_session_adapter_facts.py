@@ -58,6 +58,7 @@ def _service(
     *,
     configured: bool = True,
     models: list[str] | None = None,
+    capabilities: dict[str, object] | None = None,
 ) -> AgentSessionService:
     (tmp_path / "AGENTS.md").write_text("trusted workspace context\n", encoding="utf-8")
     monkeypatch.setattr(
@@ -67,11 +68,14 @@ def _service(
     def saved_model(_provider: str) -> dict[str, object]:
         if not configured:
             return {}
-        return {
+        result: dict[str, object] = {
             "api_key": "provider-secret",
             "default_model": "gpt-test",
             "models": models or ["gpt-test"],
         }
+        if capabilities is not None:
+            result["model_capabilities"] = capabilities
+        return result
 
     monkeypatch.setattr(
         "agent_session.services.session_lifecycle.cloud_provider_repository.get",
@@ -86,6 +90,7 @@ def _create(
     task_mode: str = "build",
     workspace_id: str | None = DEFAULT_WORKSPACE_ID,
     project_path: str | None = None,
+    model: str = "gpt-test",
 ) -> object:
     return service.create_session(
         AgentSessionCreate(
@@ -94,7 +99,7 @@ def _create(
             project_path=project_path,
             task_mode=task_mode,  # type: ignore[arg-type]
             provider="openai",
-            model="gpt-test",
+            model=model,
             metadata={"runtime_provider": "pi"},
         ),
         user_id="user-1",
@@ -147,6 +152,95 @@ async def test_create_session_compiles_facts_and_provider_accepts_coding_agent_t
         repository.list_journal(session.id), ensure_ascii=False
     )
     assert handle.operation_id == frame.operation_id
+
+
+def test_unknown_model_uses_conservative_capability_baseline_without_name_guessing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _service(tmp_path, monkeypatch, models=["vision-reasoning-model"])
+    session = _create(service, model="vision-reasoning-model")
+
+    persisted = service.repository.get_session(session.id)
+    assert persisted is not None
+    model_fact = persisted["metadata"]["pi_adapter_facts"]["model"]
+    assert model_fact["reasoning"] is False
+    assert model_fact["input"] == ["text"]
+    assert model_fact["contextWindow"] == 4096
+    assert model_fact["maxTokens"] == 512
+
+
+def test_persisted_model_capability_override_controls_pi_model_fact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _service(
+        tmp_path,
+        monkeypatch,
+        models=["vision-reasoning-model"],
+        capabilities={
+            "vision-reasoning-model": {
+                "reasoning": True,
+                "input": ["text", "image"],
+                "context_window": 8192,
+                "max_tokens": 2048,
+            }
+        },
+    )
+    session = _create(service, model="vision-reasoning-model")
+
+    persisted = service.repository.get_session(session.id)
+    assert persisted is not None
+    model_fact = persisted["metadata"]["pi_adapter_facts"]["model"]
+    assert model_fact["reasoning"] is True
+    assert model_fact["input"] == ["text", "image"]
+    assert model_fact["contextWindow"] == 8192
+    assert model_fact["maxTokens"] == 2048
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        {
+            "vision-reasoning-model": {
+                "reasoning": True,
+                "input": ["text"],
+                "context_window": 9_000_000,
+                "max_tokens": 2048,
+            }
+        },
+        {
+            "vision-reasoning-model": {
+                "reasoning": True,
+                "input": ["text"],
+                "context_window": 8192,
+                "max_tokens": 2048,
+                "api_key": "capability-secret",
+            }
+        },
+    ],
+)
+def test_malformed_or_secret_model_capability_override_falls_back_to_baseline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: dict[str, object],
+) -> None:
+    service = _service(
+        tmp_path,
+        monkeypatch,
+        models=["vision-reasoning-model"],
+        capabilities=capabilities,
+    )
+    session = _create(service, model="vision-reasoning-model")
+
+    persisted = service.repository.get_session(session.id)
+    assert persisted is not None
+    model_fact = persisted["metadata"]["pi_adapter_facts"]["model"]
+    assert model_fact["reasoning"] is False
+    assert model_fact["input"] == ["text"]
+    assert model_fact["contextWindow"] == 4096
+    assert model_fact["maxTokens"] == 512
+    assert "capability-secret" not in json.dumps(persisted, ensure_ascii=False)
 
 
 def test_create_session_replaces_caller_adapter_facts_with_server_facts(

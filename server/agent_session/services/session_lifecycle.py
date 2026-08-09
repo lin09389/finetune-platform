@@ -46,8 +46,16 @@ _PI_MODEL_FACT_SCHEMA = "platform.model.v1"
 _PI_APPROVAL_POLICY_VERSION = "approval.v1"
 _PI_MODEL_API_OPENAI = "openai-completions"
 _PI_MODEL_API_ANTHROPIC = "anthropic-messages"
-_PI_MODEL_CONTEXT_WINDOW = 128_000
-_PI_MODEL_MAX_TOKENS = 16_384
+# Optional server-maintained data in the secure provider record; it is not a
+# field accepted from AgentSessionCreate metadata.
+_PI_MODEL_CAPABILITIES_KEY = "model_capabilities"
+_PI_MODEL_CAPABILITY_KEYS = frozenset(
+    {"reasoning", "input", "context_window", "max_tokens"}
+)
+_PI_MODEL_CONTEXT_WINDOW_BASELINE = 4_096
+_PI_MODEL_MAX_TOKENS_BASELINE = 512
+_PI_MODEL_CONTEXT_WINDOW_MAX = 1_048_576
+_PI_MODEL_MAX_TOKENS_MAX = 131_072
 cloud_provider_repository = CloudProviderRepository(secure_storage)
 
 
@@ -237,10 +245,7 @@ class SessionLifecycleService:
                 "modelId": model_identity,
                 "api": self._pi_model_api(provider_identity),
                 "name": model_identity,
-                "reasoning": False,
-                "input": ["text"],
-                "contextWindow": _PI_MODEL_CONTEXT_WINDOW,
-                "maxTokens": _PI_MODEL_MAX_TOKENS,
+                **self._pi_model_capabilities(provider_identity, model_identity),
             },
             "workspace": {"workspaceId": workspace_id},
             "approval": {"policyVersion": _PI_APPROVAL_POLICY_VERSION},
@@ -268,6 +273,81 @@ class SessionLifecycleService:
         except ResourceManifestError:
             return None
         return facts
+
+    @staticmethod
+    def _pi_model_capability_baseline() -> dict[str, Any]:
+        """Return an explicit safe model capability baseline.
+
+        Unknown model capabilities must stay conservative.  In particular,
+        model names never imply reasoning or image support, and this baseline
+        is intentionally much smaller than the SDK's previous hard-coded
+        budget.
+        """
+
+        return {
+            "reasoning": False,
+            "input": ["text"],
+            "contextWindow": _PI_MODEL_CONTEXT_WINDOW_BASELINE,
+            "maxTokens": _PI_MODEL_MAX_TOKENS_BASELINE,
+        }
+
+    @staticmethod
+    def _validate_pi_model_capabilities(value: object) -> dict[str, Any] | None:
+        """Validate the non-secret capability override stored by the server."""
+
+        if not isinstance(value, Mapping) or set(value) != _PI_MODEL_CAPABILITY_KEYS:
+            return None
+        reasoning = value.get("reasoning")
+        modalities = value.get("input")
+        context_window = value.get("context_window")
+        max_tokens = value.get("max_tokens")
+        if not isinstance(reasoning, bool):
+            return None
+        if (
+            not isinstance(modalities, list | tuple)
+            or not modalities
+            or any(
+                not isinstance(item, str) or item not in {"text", "image"}
+                for item in modalities
+            )
+            or len(set(modalities)) != len(modalities)
+        ):
+            return None
+        if (
+            isinstance(context_window, bool)
+            or not isinstance(context_window, int)
+            or not 1 <= context_window <= _PI_MODEL_CONTEXT_WINDOW_MAX
+        ):
+            return None
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or not 1 <= max_tokens <= _PI_MODEL_MAX_TOKENS_MAX
+            or max_tokens > context_window
+        ):
+            return None
+        return {
+            "reasoning": reasoning,
+            "input": list(modalities),
+            "contextWindow": context_window,
+            "maxTokens": max_tokens,
+        }
+
+    @classmethod
+    def _pi_model_capabilities(cls, provider: str, model: str) -> dict[str, Any]:
+        """Resolve a selected model's server-persisted capability override."""
+
+        try:
+            config = cloud_provider_repository.get(provider)
+        except Exception:
+            return cls._pi_model_capability_baseline()
+        if not isinstance(config, Mapping):
+            return cls._pi_model_capability_baseline()
+        capability_records = config.get(_PI_MODEL_CAPABILITIES_KEY)
+        if not isinstance(capability_records, Mapping):
+            return cls._pi_model_capability_baseline()
+        override = cls._validate_pi_model_capabilities(capability_records.get(model))
+        return override or cls._pi_model_capability_baseline()
 
     @staticmethod
     def _pi_workspace_resource_declarations(project_path: str) -> list[dict[str, Any]]:
