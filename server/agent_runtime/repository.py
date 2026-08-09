@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -55,6 +56,14 @@ class RuntimeOutboxConflict(AgentRuntimeRepositoryError):
     """An outbox row cannot be acknowledged by the current delivery lease."""
 
 
+class AgentClientTicketError(AgentRuntimeRepositoryError):
+    """A public client ticket is invalid, expired, replayed, or out of scope."""
+
+
+class AgentClientCommandConflict(AgentRuntimeRepositoryError):
+    """A stable public command identity changed payload or scope."""
+
+
 @dataclass(frozen=True)
 class RuntimeWriteResult:
     """The durable rows produced by one command/event transaction."""
@@ -68,8 +77,47 @@ class RuntimeWriteResult:
         return getattr(self, key)
 
 
+class IssuedClientTicket:
+    """Opaque one-time ticket handle whose representation never reveals it."""
+
+    __slots__ = ("_value", "expires_at", "generation", "intent", "session_id", "workspace_id")
+
+    def __init__(
+        self,
+        *,
+        value: str,
+        generation: str,
+        workspace_id: str,
+        session_id: str | None,
+        intent: str,
+        expires_at: str,
+    ) -> None:
+        self._value = value
+        self.generation = generation
+        self.workspace_id = workspace_id
+        self.session_id = session_id
+        self.intent = intent
+        self.expires_at = expires_at
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return (
+            "IssuedClientTicket(value=[REDACTED], "
+            f"generation={self.generation!r}, intent={self.intent!r})"
+        )
+
+
 def utc_now() -> str:
     return datetime.now(UTC).strftime(_UTC_FORMAT)
+
+
+def _utc_timestamp(value: datetime | None = None) -> str:
+    current = value or datetime.now(UTC)
+    if current.tzinfo is None:
+        raise AgentClientTicketError("ticket time must be timezone-aware")
+    return current.astimezone(UTC).strftime(_UTC_FORMAT)
 
 
 def _as_json_value(value: Any) -> Any:
@@ -176,6 +224,13 @@ def _decode_outbox(row: Mapping[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _decode_client_command(row: Mapping[str, Any]) -> dict[str, Any]:
+    data = dict(row)
+    receipt = load_json(data.pop("receipt_json", None), {})
+    data["receipt"] = receipt if isinstance(receipt, dict) else {}
+    return data
+
+
 class AgentRuntimeRepository:
     """Read facade and UnitOfWork factory for one SQLite database path."""
 
@@ -199,6 +254,266 @@ class AgentRuntimeRepository:
             on_commit=on_commit,
             failure_injector=failure_injector,
         )
+
+    def issue_client_ticket(
+        self,
+        *,
+        user_id: str,
+        workspace_id: str,
+        session_id: str | None,
+        intent: str,
+        ttl_seconds: int = 30,
+        now: datetime | None = None,
+    ) -> IssuedClientTicket:
+        """Persist only a digest for one short-lived public WebSocket ticket."""
+
+        if intent not in {"bind", "create"}:
+            raise AgentClientTicketError("client ticket intent is invalid")
+        if intent == "bind" and not session_id:
+            raise AgentClientTicketError("bind ticket requires a session")
+        if intent == "create" and session_id is not None:
+            raise AgentClientTicketError("create ticket cannot bind an existing session")
+        if not user_id or not workspace_id or not 1 <= int(ttl_seconds) <= 120:
+            raise AgentClientTicketError("client ticket scope is invalid")
+        current = now or datetime.now(UTC)
+        expires = current + timedelta(seconds=int(ttl_seconds))
+        raw = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(raw.encode("ascii")).hexdigest()
+        generation = f"client-generation-{secrets.token_hex(16)}"
+        with get_db_pool(self.db_path).get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_client_tickets
+                    (ticket_digest, generation, user_id, workspace_id, session_id,
+                     intent, expires_at, consumed_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    digest,
+                    generation,
+                    user_id,
+                    workspace_id,
+                    session_id,
+                    intent,
+                    _utc_timestamp(expires),
+                    _utc_timestamp(current),
+                ),
+            )
+        return IssuedClientTicket(
+            value=raw,
+            generation=generation,
+            workspace_id=workspace_id,
+            session_id=session_id,
+            intent=intent,
+            expires_at=_utc_timestamp(expires),
+        )
+
+    def consume_client_ticket(
+        self,
+        ticket: str,
+        *,
+        expected_user_id: str | None = None,
+        expected_workspace_id: str | None = None,
+        expected_session_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically validate and consume one ticket digest exactly once."""
+
+        if not isinstance(ticket, str) or not 32 <= len(ticket) <= 128:
+            raise AgentClientTicketError("client ticket is invalid")
+        digest = hashlib.sha256(ticket.encode("utf-8")).hexdigest()
+        consumed_at = _utc_timestamp(now)
+        with get_db_pool(self.db_path).get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_client_tickets WHERE ticket_digest = ?",
+                (digest,),
+            ).fetchone()
+            if row is None:
+                raise AgentClientTicketError("client ticket is invalid")
+            data = dict(row)
+            if data.get("consumed_at") is not None or str(data.get("expires_at")) <= consumed_at:
+                raise AgentClientTicketError("client ticket is unavailable")
+            if expected_user_id is not None and data.get("user_id") != expected_user_id:
+                raise AgentClientTicketError("client ticket scope mismatch")
+            if expected_workspace_id is not None and data.get("workspace_id") != expected_workspace_id:
+                raise AgentClientTicketError("client ticket scope mismatch")
+            if expected_session_id is not None and data.get("session_id") != expected_session_id:
+                raise AgentClientTicketError("client ticket scope mismatch")
+            updated = conn.execute(
+                """
+                UPDATE agent_client_tickets
+                SET consumed_at = ?
+                WHERE ticket_digest = ? AND consumed_at IS NULL AND expires_at > ?
+                """,
+                (consumed_at, digest, consumed_at),
+            ).rowcount
+            if updated != 1:
+                raise AgentClientTicketError("client ticket is unavailable")
+        data["consumed_at"] = consumed_at
+        data.pop("ticket_digest", None)
+        return data
+
+    def begin_client_command(
+        self,
+        *,
+        command_id: str,
+        idempotency_key: str,
+        command_kind: str,
+        user_id: str,
+        workspace_id: str,
+        session_id: str | None,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Durably begin or recover one scope-bound client command receipt."""
+
+        from .client_protocol import CLIENT_COMMAND_KINDS
+
+        if command_kind not in CLIENT_COMMAND_KINDS:
+            raise AgentClientCommandConflict("client command kind is invalid")
+        digest = payload_digest(payload)
+        now = utc_now()
+        identity = (
+            command_id,
+            idempotency_key,
+            command_kind,
+            user_id,
+            workspace_id,
+            session_id,
+            digest,
+        )
+        with get_db_pool(self.db_path).get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM agent_client_commands
+                WHERE command_id = ? OR (user_id = ? AND workspace_id = ? AND idempotency_key = ?)
+                """,
+                (command_id, user_id, workspace_id, idempotency_key),
+            ).fetchone()
+            if row is not None:
+                data = _decode_client_command(row)
+                persisted = tuple(data.get(key) for key in (
+                    "command_id", "idempotency_key", "command_kind", "user_id",
+                    "workspace_id", "session_id", "payload_digest",
+                ))
+                if persisted != identity:
+                    raise AgentClientCommandConflict("client command identity conflict")
+                data["duplicate"] = True
+                return data
+            conn.execute(
+                """
+                INSERT INTO agent_client_commands
+                    (command_id, idempotency_key, command_kind, user_id, workspace_id,
+                     session_id, payload_digest, state, receipt_json, receipt_digest,
+                     error_code, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'begun', '{}', NULL, NULL, ?, ?)
+                """,
+                (*identity[:-1], digest, now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM agent_client_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+        data = _decode_client_command(row)
+        data["duplicate"] = False
+        return data
+
+    def bind_client_command_session(self, command_id: str, session_id: str) -> dict[str, Any]:
+        """Bind a creation receipt to its single resulting Session."""
+
+        with get_db_pool(self.db_path).get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_client_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            if row is None or (row["session_id"] is not None and row["session_id"] != session_id):
+                raise AgentClientCommandConflict("client command session conflict")
+            conn.execute(
+                "UPDATE agent_client_commands SET session_id = ?, updated_at = ? WHERE command_id = ?",
+                (session_id, utc_now(), command_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_client_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+        return _decode_client_command(updated)
+
+    def complete_client_command(self, command_id: str, *, receipt: Mapping[str, Any]) -> dict[str, Any]:
+        """Commit a bounded public receipt before any acknowledgement is sent."""
+
+        safe = sanitize_public_payload(receipt)
+        receipt_json = canonical_json(safe)
+        if len(receipt_json.encode("utf-8")) > 16_384:
+            raise AgentClientCommandConflict("client command receipt exceeds byte limit")
+        digest = hashlib.sha256(receipt_json.encode("utf-8")).hexdigest()
+        with get_db_pool(self.db_path).get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_client_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            if row is None:
+                raise AgentClientCommandConflict("client command was not begun")
+            if row["state"] == "completed":
+                if row["receipt_digest"] != digest:
+                    raise AgentClientCommandConflict("client command receipt conflict")
+                return _decode_client_command(row)
+            if row["state"] != "begun":
+                raise AgentClientCommandConflict("client command is terminal")
+            conn.execute(
+                """
+                UPDATE agent_client_commands
+                SET state = 'completed', receipt_json = ?, receipt_digest = ?,
+                    error_code = NULL, updated_at = ?
+                WHERE command_id = ? AND state = 'begun'
+                """,
+                (receipt_json, digest, utc_now(), command_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_client_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+        return _decode_client_command(updated)
+
+    def fail_client_command(self, command_id: str, *, error_code: str) -> dict[str, Any]:
+        if not error_code or len(error_code) > 100:
+            raise AgentClientCommandConflict("client command error code is invalid")
+        receipt = {"error_code": error_code}
+        receipt_json = canonical_json(receipt)
+        digest = hashlib.sha256(receipt_json.encode("utf-8")).hexdigest()
+        with get_db_pool(self.db_path).get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_client_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            if row is None:
+                raise AgentClientCommandConflict("client command was not begun")
+            if row["state"] == "failed":
+                if row["error_code"] != error_code:
+                    raise AgentClientCommandConflict("client command failure conflict")
+                return _decode_client_command(row)
+            if row["state"] != "begun":
+                raise AgentClientCommandConflict("client command is terminal")
+            conn.execute(
+                """
+                UPDATE agent_client_commands
+                SET state = 'failed', receipt_json = ?, receipt_digest = ?,
+                    error_code = ?, updated_at = ?
+                WHERE command_id = ? AND state = 'begun'
+                """,
+                (receipt_json, digest, error_code, utc_now(), command_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_client_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+        return _decode_client_command(updated)
+
+    def get_client_command(self, command_id: str) -> dict[str, Any] | None:
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_client_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+        return _decode_client_command(row) if row is not None else None
 
     def accept_command(self, **kwargs: Any) -> RuntimeWriteResult:
         with self.unit_of_work() as uow:
@@ -550,6 +865,8 @@ class AgentRuntimeRepository:
         session_id: str | None = None,
         *,
         statuses: set[str] | None = None,
+        after_sequence: int | None = None,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         query = "SELECT * FROM agent_runtime_public_outbox"
         params: list[Any] = []
@@ -561,9 +878,15 @@ class AgentRuntimeRepository:
             placeholders = ", ".join("?" for _ in statuses)
             clauses.append(f"status IN ({placeholders})")
             params.extend(sorted(statuses))
+        if after_sequence is not None:
+            clauses.append("sequence > ?")
+            params.append(int(after_sequence))
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY session_id ASC, sequence ASC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(max(1, min(int(limit), 512)))
         with get_db_pool(self.db_path).get_readonly_connection() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
         result: list[dict[str, Any]] = []
