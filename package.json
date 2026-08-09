@@ -54,6 +54,7 @@
       "!electron/**/*.ts",
       "!electron/**/*.d.ts",
       "!electron/pi-runtime/tsconfig.json",
+      "!electron/pi-runtime/dist/sdk-probe.js",
       "client/dist/**/*",
       "package.json"
     ],

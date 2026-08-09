@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const rootPackage = require('../../package.json');
 
 const inspectorPromise = import(pathToFileURL(path.resolve(__dirname, '../../scripts/desktop/inspect-package.mjs')).href);
 
@@ -22,6 +23,8 @@ const PRODUCT_FILES = [
   'node_modules/@earendil-works/pi-agent-core/package.json',
   'node_modules/@earendil-works/pi-ai/dist/index.js',
   'node_modules/@earendil-works/pi-ai/package.json',
+  'node_modules/@earendil-works/pi-coding-agent/dist/index.js',
+  'node_modules/@earendil-works/pi-coding-agent/package.json',
   'electron/pi-runtime/dist/protocol.js',
   'electron/pi-runtime/dist/session-runner.js',
   'electron/pi-runtime/dist/turn-host.js',
@@ -45,6 +48,8 @@ test('package policy accepts the desktop application code and runtime metadata',
     'node_modules/@earendil-works/pi-agent-core/package.json',
     'node_modules/@earendil-works/pi-ai/dist/index.js',
     'node_modules/@earendil-works/pi-ai/package.json',
+    'node_modules/@earendil-works/pi-coding-agent/dist/index.js',
+    'node_modules/@earendil-works/pi-coding-agent/package.json',
     'node_modules/ws/index.js',
     'node_modules/ws/package.json',
     'package.json',
@@ -69,6 +74,8 @@ test('package policy rejects mutable data and developer material', async () => {
     'electron/pi-runtime/protocol.ts',
     'electron/pi-runtime/session-runner.ts',
     'electron/pi-runtime/turn-host.ts',
+    'electron/pi-runtime/sdk-probe.ts',
+    'electron/pi-runtime/dist/sdk-probe.js',
     'electron/pi-runtime/tsconfig.json',
     'experiments/pi-runtime-spike/node_modules/@earendil-works/pi-agent-core/dist/index.js',
     'pi/packages/agent/src/agent-loop.ts',
@@ -80,6 +87,10 @@ test('package policy rejects mutable data and developer material', async () => {
       filePath,
     );
   }
+});
+
+test('desktop packaging excludes the SDK feasibility probe', () => {
+  assert.ok(rootPackage.build.files.includes('!electron/pi-runtime/dist/sdk-probe.js'));
 });
 
 test('package policy requires the root production Pi dependencies', async () => {

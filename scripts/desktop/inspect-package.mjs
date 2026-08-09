@@ -16,6 +16,8 @@ const REQUIRED_PATHS = Object.freeze([
   'node_modules/@earendil-works/pi-agent-core/package.json',
   'node_modules/@earendil-works/pi-ai/dist/index.js',
   'node_modules/@earendil-works/pi-ai/package.json',
+  'node_modules/@earendil-works/pi-coding-agent/dist/index.js',
+  'node_modules/@earendil-works/pi-coding-agent/package.json',
   'electron/pi-runtime/dist/protocol.js',
   'electron/pi-runtime/dist/session-runner.js',
   'electron/pi-runtime/dist/turn-host.js',
@@ -39,6 +41,8 @@ const SOURCE_ONLY_PATHS = new Set([
   'electron/pi-runtime/session-runner.ts',
   'electron/pi-runtime/turn-host.ts',
   'electron/pi-runtime/worker.ts',
+  'electron/pi-runtime/sdk-probe.ts',
+  'electron/pi-runtime/dist/sdk-probe.js',
   'electron/pi-runtime/ws.d.ts',
   'electron/pi-runtime/tsconfig.json',
 ]);
