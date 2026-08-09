@@ -26,6 +26,7 @@ from agent_session.phase_tool_router import (
     bootstrap_build_phase_routing,
     compile_work_unit_tool_inputs,
 )
+from agent_session.repository import PromptLeaseIdentityConflict
 from agent_session.runtime_contract import resolve_orchestration_mode, resolve_runtime_provider
 from agent_session.runtime_policy import build_agent_runtime_policy
 from agent_session.services.utils import ensure_failed_metadata
@@ -53,6 +54,10 @@ class BackgroundTaskManagerService:
         self._shutdown_started = threading.Event()
         self._session_start_locks: dict[str, threading.Lock] = {}
         self._session_start_locks_lock = threading.Lock()
+        # Process/service scoped identity.  It is persisted in the lease row;
+        # local task dictionaries remain handle-only optimizations.
+        self._owner_instance_id = f"agent-instance-{uuid.uuid4().hex}"
+        self._prompt_lease_seconds = 60.0
 
     def _session_start_lock(self, session_id: str) -> threading.Lock:
         with self._session_start_locks_lock:
@@ -61,6 +66,191 @@ class BackgroundTaskManagerService:
                 lock = threading.Lock()
                 self._session_start_locks[session_id] = lock
             return lock
+
+    @staticmethod
+    def _prompt_admission_payload(
+        request: AgentPromptRequest,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "content": request.content,
+            "provider": provider if provider is not None else request.provider,
+            "model": model if model is not None else request.model,
+            "active_context": request.active_context,
+            "explicit_context": request.explicit_context,
+            "scope_paths": request.scope_paths,
+            "scope_notes": request.scope_notes,
+            "clear_scope": request.clear_scope,
+        }
+
+    @staticmethod
+    def _prompt_command_id(request: AgentPromptRequest) -> str:
+        if (
+            request.command_id
+            and request.idempotency_key
+            and request.command_id != request.idempotency_key
+        ):
+            raise PromptLeaseIdentityConflict(
+                "command_id and idempotency_key must identify the same prompt"
+            )
+        return str(
+            request.command_id
+            or request.idempotency_key
+            or f"agcmd_{uuid.uuid4().hex}"
+        )
+
+    def _prompt_busy_response(self, session_id: str, *, reason_code: str) -> AgentSessionResponse:
+        self.service.repository.add_event(
+            session_id,
+            "prompt_already_running",
+            "Agent 正在处理当前任务，未重复启动。",
+            {
+                "session_id": session_id,
+                "reason_code": reason_code,
+                "summary": "Agent 正在处理当前任务，未重复启动。",
+            },
+        )
+        response = self.service.lifecycle.get_session(session_id)
+        response.metadata["prompt_admission_status"] = "busy"
+        response.metadata["prompt_admission_reason"] = reason_code
+        return response
+
+    def _ensure_prompt_lease_for_background_task(
+        self,
+        session_id: str,
+        request: AgentPromptRequest,
+        prompt_id: str,
+        command_id: str | None,
+        attempt: int | None,
+    ) -> tuple[str, int] | None:
+        """Bind legacy/direct task entrypoints to durable ownership first."""
+
+        repository = self.service.repository
+        lease = repository.get_prompt_lease(session_id)
+        if lease is not None:
+            if lease.get("prompt_id") != prompt_id:
+                return None
+            if lease.get("owner_instance_id") != self._owner_instance_id:
+                return None
+            if command_id is not None and lease.get("command_id") != command_id:
+                return None
+            if attempt is not None and int(lease.get("attempt") or 0) != int(attempt):
+                return None
+            return str(lease["command_id"]), int(lease.get("attempt") or attempt or 1)
+
+        session = repository.get_session(session_id)
+        if not session:
+            return None
+        metadata = dict(session.get("metadata") or {})
+        if metadata.get("active_prompt_id") != prompt_id:
+            return None
+        effective_command_id = command_id or f"agcmd_legacy_{prompt_id}"
+        result = repository.acquire_prompt_lease(
+            session_id=session_id,
+            prompt_id=prompt_id,
+            command_id=effective_command_id,
+            owner_instance_id=self._owner_instance_id,
+            payload=self._prompt_admission_payload(request),
+            lease_seconds=self._prompt_lease_seconds,
+        )
+        if result.get("status") not in {"acquired", "idempotent", "reclaimed"}:
+            return None
+        lease = result.get("lease") or {}
+        if lease.get("owner_instance_id") != self._owner_instance_id:
+            return None
+        return str(lease["command_id"]), int(lease.get("attempt") or attempt or 1)
+
+    async def _renew_prompt_lease_loop(
+        self,
+        session_id: str,
+        prompt_id: str,
+        command_id: str,
+        attempt: int,
+        owner_task: asyncio.Task[Any],
+    ) -> None:
+        interval = max(0.25, min(self._prompt_lease_seconds / 3.0, 30.0))
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                result = await asyncio.to_thread(
+                    self.service.repository.renew_prompt_lease,
+                    session_id=session_id,
+                    prompt_id=prompt_id,
+                    command_id=command_id,
+                    owner_instance_id=self._owner_instance_id,
+                    attempt=attempt,
+                    lease_seconds=self._prompt_lease_seconds,
+                )
+                if result.get("status") != "renewed":
+                    if not owner_task.done():
+                        owner_task.cancel()
+                    return
+        except asyncio.CancelledError:
+            raise
+
+    async def _stop_prompt_lease_renewal(self, renewal_task: asyncio.Task[Any] | None) -> None:
+        if renewal_task is None:
+            return
+        renewal_task.cancel()
+        try:
+            await asyncio.gather(renewal_task, return_exceptions=True)
+        except asyncio.CancelledError:
+            # The owner task may already be in cancellation delivery.  The
+            # child has received cancel(); do not let cleanup itself strand
+            # the task handle or skip durable terminalization.
+            return
+
+    @staticmethod
+    def _lease_terminal_state(session: dict[str, Any] | None, current_lease: dict[str, Any]) -> str | None:
+        if current_lease.get("state") != "active":
+            return str(current_lease.get("state") or "released")
+        status = str((session or {}).get("status") or "")
+        return {
+            "completed": "completed",
+            "failed": "failed",
+            "needs_manual_review": "manual_review",
+            "interrupted": "interrupted",
+            "cancelled": "cancelled",
+        }.get(status, None if status == "waiting_approval" else "released")
+
+    def _finish_prompt_lease(
+        self,
+        session_id: str,
+        prompt_id: str,
+        command_id: str,
+        attempt: int,
+    ) -> None:
+        lease = self.service.repository.get_prompt_lease(session_id)
+        if not lease:
+            return
+        if (
+            lease.get("prompt_id") != prompt_id
+            or lease.get("command_id") != command_id
+            or lease.get("owner_instance_id") != self._owner_instance_id
+            or int(lease.get("attempt") or 0) != int(attempt)
+        ):
+            return
+        session = self.service.repository.get_session(session_id)
+        terminal_state = self._lease_terminal_state(session, lease)
+        if terminal_state is None:
+            return
+        result = self.service.repository.release_prompt_lease(
+            session_id=session_id,
+            prompt_id=prompt_id,
+            command_id=command_id,
+            owner_instance_id=self._owner_instance_id,
+            attempt=attempt,
+            state=terminal_state,
+        )
+        if result.get("status") not in {"released", "idempotent"}:
+            return
+        self.service.state_machine.clear_active_prompt(
+            session_id,
+            prompt_id,
+            release_lease=False,
+        )
 
     @staticmethod
     def _typed_work_unit_orchestration_active(metadata: dict[str, Any]) -> bool:
@@ -251,6 +441,9 @@ class BackgroundTaskManagerService:
         session_id: str,
         *,
         recover_running: bool = False,
+        prompt_id: str | None = None,
+        command_id: str | None = None,
+        attempt: int | None = None,
     ) -> None:
         """Run bounded event-driven reconciliation for one durable graph."""
 
@@ -258,11 +451,35 @@ class BackgroundTaskManagerService:
             reconcile_work_unit_phase_boundary,
         )
 
-        with self._prompt_tasks_lock:
-            if session_id in self._work_unit_active_sessions:
-                self._work_unit_pending_sessions.add(session_id)
+        current_task = asyncio.current_task()
+        renewal_task: asyncio.Task[Any] | None = None
+        if prompt_id is not None:
+            if command_id is None or attempt is None or not self._is_active_prompt(session_id, prompt_id):
                 return
-            self._work_unit_active_sessions.add(session_id)
+            if current_task is not None:
+                with self._prompt_tasks_lock:
+                    self._prompt_tasks[session_id] = (asyncio.get_running_loop(), current_task)
+                renewal_task = asyncio.create_task(
+                    self._renew_prompt_lease_loop(
+                        session_id,
+                        prompt_id,
+                        command_id,
+                        attempt,
+                        current_task,
+                    ),
+                    name=f"agent-work-unit-lease-renew-{session_id}",
+                )
+
+        with self._prompt_tasks_lock:
+            already_active = session_id in self._work_unit_active_sessions
+            if already_active:
+                self._work_unit_pending_sessions.add(session_id)
+            else:
+                self._work_unit_active_sessions.add(session_id)
+        if already_active:
+            if renewal_task is not None:
+                await self._stop_prompt_lease_renewal(renewal_task)
+            return
         try:
             recovering = recover_running
             for _ in range(24):
@@ -290,6 +507,14 @@ class BackgroundTaskManagerService:
             with self._prompt_tasks_lock:
                 self._work_unit_active_sessions.discard(session_id)
                 self._work_unit_pending_sessions.discard(session_id)
+            if renewal_task is not None:
+                await self._stop_prompt_lease_renewal(renewal_task)
+                if prompt_id is not None and command_id is not None and attempt is not None:
+                    self._finish_prompt_lease(session_id, prompt_id, command_id, attempt)
+                with self._prompt_tasks_lock:
+                    record = self._prompt_tasks.get(session_id)
+                    if record and record[1] is current_task:
+                        self._prompt_tasks.pop(session_id, None)
 
     def schedule_work_unit_reconcile(
         self,
@@ -361,18 +586,20 @@ class BackgroundTaskManagerService:
             session = repository.get_session(session_id)
             if not session:
                 raise ValueError("Agent session not found")
-
-            if str(session.get("status") or "") in self.service.ACTIVE_STATUSES or self._has_running_prompt_task(session_id):
-                repository.add_event(
-                    session_id,
-                    "prompt_already_running",
-                    "Agent 正在处理当前任务，未重复启动。",
-                    {"session_id": session_id, "status": session.get("status"), "summary": "Agent 正在处理当前任务，未重复启动。"},
-                )
-                return self.service.lifecycle.get_session(session_id)
-
             metadata = ensure_session_state(dict(session.get("metadata") or {}))
+            current_lease = repository.get_prompt_lease(session_id)
+            if (
+                str(session.get("status") or "") in self.service.ACTIVE_STATUSES
+                or self._has_running_prompt_task(session_id)
+            ) and current_lease is None:
+                # A legacy/stale active metadata record without durable
+                # ownership is fail-closed rather than a reason to start.
+                return self._prompt_busy_response(
+                    session_id,
+                    reason_code="prompt_lease_missing",
+                )
             prompt_id = f"agprompt_{uuid.uuid4().hex}"
+            command_id = self._prompt_command_id(request)
             now = datetime.now().isoformat()
             agent_id = str(session.get("agent_id") or "build")
             effective_provider, effective_model, model_configured = self.service.lifecycle.resolve_session_model_availability(
@@ -407,12 +634,7 @@ class BackgroundTaskManagerService:
                 or effective_model != session.get("model")
                 or pi_runtime
             ):
-                session = repository.update_session(
-                    session_id,
-                    provider=effective_provider,
-                    model=effective_model,
-                    metadata=metadata,
-                )
+                session = {**session, "provider": effective_provider, "model": effective_model, "metadata": metadata}
             if (
                 not self._is_pi_runtime(metadata)
                 and self.service.model_call is None
@@ -428,6 +650,52 @@ class BackgroundTaskManagerService:
                 )
                 repository.update_session(session_id, metadata=metadata)
                 raise AgentConfigurationError(metadata["latest_error"])
+
+            admission = repository.acquire_prompt_lease(
+                session_id=session_id,
+                prompt_id=prompt_id,
+                command_id=command_id,
+                owner_instance_id=self._owner_instance_id,
+                payload=self._prompt_admission_payload(
+                    request,
+                    provider=effective_provider,
+                    model=effective_model,
+                ),
+                lease_seconds=self._prompt_lease_seconds,
+            )
+            if admission.get("status") in {
+                "busy",
+                "idempotent",
+                "attempt_exhausted",
+                "missing",
+                "not_expired",
+            }:
+                if admission.get("status") == "busy":
+                    return self._prompt_busy_response(
+                        session_id,
+                        reason_code=str(admission.get("reason_code") or "prompt_lease_busy"),
+                    )
+                response = self.service.lifecycle.get_session(session_id)
+                response.metadata["prompt_admission_status"] = str(admission.get("status"))
+                response.metadata["prompt_admission_reason"] = str(
+                    admission.get("reason_code") or "prompt_lease_idempotent"
+                )
+                return response
+            lease = admission.get("lease") or {}
+            prompt_id = str(lease.get("prompt_id") or prompt_id)
+            command_id = str(lease.get("command_id") or command_id)
+            lease_attempt = int(lease.get("attempt") or 1)
+            if (
+                effective_provider != session.get("provider")
+                or effective_model != session.get("model")
+                or pi_runtime
+            ):
+                session = repository.update_session(
+                    session_id,
+                    provider=effective_provider,
+                    model=effective_model,
+                    metadata=metadata,
+                )
 
             metadata["active_prompt_id"] = prompt_id
             metadata["background_run"] = True
@@ -455,12 +723,23 @@ class BackgroundTaskManagerService:
                     metadata=metadata,
                 )
                 if background_tasks is not None:
-                    background_tasks.add_task(
-                        self._run_pi_prompt_background,
-                        session_id,
-                        request,
-                        prompt_id,
-                    )
+                    try:
+                        background_tasks.add_task(
+                            self._run_pi_prompt_background,
+                            session_id,
+                            request,
+                            prompt_id,
+                            command_id,
+                            lease_attempt,
+                        )
+                    except Exception:
+                        self._finish_prompt_lease(
+                            session_id,
+                            prompt_id,
+                            command_id,
+                            lease_attempt,
+                        )
+                        raise
                 session["parts"] = repository.list_parts(session_id)
                 return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(session))
             policy = build_agent_runtime_policy(
@@ -601,15 +880,32 @@ class BackgroundTaskManagerService:
                 },
             )
             if background_tasks is not None:
-                if self._typed_work_unit_orchestration_active(metadata):
-                    background_tasks.add_task(self.reconcile_work_units, session_id)
-                else:
-                    background_tasks.add_task(
-                        self._run_prompt_background,
+                try:
+                    if self._typed_work_unit_orchestration_active(metadata):
+                        background_tasks.add_task(
+                            self.reconcile_work_units,
+                            session_id,
+                            prompt_id=prompt_id,
+                            command_id=command_id,
+                            attempt=lease_attempt,
+                        )
+                    else:
+                        background_tasks.add_task(
+                            self._run_prompt_background,
+                            session_id,
+                            request,
+                            prompt_id,
+                            command_id,
+                            lease_attempt,
+                        )
+                except Exception:
+                    self._finish_prompt_lease(
                         session_id,
-                        request,
                         prompt_id,
+                        command_id,
+                        lease_attempt,
                     )
+                    raise
             session["parts"] = repository.list_parts(session_id)
             return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(session))
 
@@ -620,7 +916,14 @@ class BackgroundTaskManagerService:
     ) -> AgentSessionResponse:
         response = await run_sync(self.start_prompt_background, session_id, request, None)
         prompt_id = response.metadata.get("active_prompt_id") if isinstance(response.metadata, dict) else None
-        if response.status == "running" and prompt_id:
+        if (
+            response.status == "running"
+            and prompt_id
+            and response.metadata.get("prompt_admission_status") not in {"busy", "idempotent"}
+        ):
+            lease = self.service.repository.get_prompt_lease(session_id) or {}
+            command_id = str(lease.get("command_id") or self._prompt_command_id(request))
+            lease_attempt = int(lease.get("attempt") or 1)
             typed_work_units = self._typed_work_unit_orchestration_active(
                 dict(response.metadata or {})
             )
@@ -633,18 +936,27 @@ class BackgroundTaskManagerService:
                     else self._run_prompt_thread_entry
                 ),
                 args=(
-                    (session_id,)
+                    (session_id, str(prompt_id), command_id, lease_attempt)
                     if typed_work_units
-                    else (session_id, request, str(prompt_id))
+                    else (session_id, request, str(prompt_id), command_id, lease_attempt)
                     if str(response.metadata.get("runtime_provider") or "") == "pi"
-                    else (session_id, request, str(prompt_id))
+                    else (session_id, request, str(prompt_id), command_id, lease_attempt)
                 ),
                 name=f"agent-prompt-{session_id}",
                 daemon=False,
             )
             with self._prompt_tasks_lock:
                 self._prompt_threads[session_id] = thread
-            thread.start()
+            try:
+                thread.start()
+            except Exception:
+                self._finish_prompt_lease(
+                    session_id,
+                    str(prompt_id),
+                    command_id,
+                    lease_attempt,
+                )
+                raise
         return response
 
     async def prompt(self, session_id: str, request: AgentPromptRequest) -> AgentSessionResponse:
@@ -881,12 +1193,27 @@ class BackgroundTaskManagerService:
 
         return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(result))
 
-    def _run_prompt_thread_entry(self, session_id: str, request: AgentPromptRequest, prompt_id: str) -> None:
+    def _run_prompt_thread_entry(
+        self,
+        session_id: str,
+        request: AgentPromptRequest,
+        prompt_id: str,
+        command_id: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
         loop = asyncio.new_event_loop()
         task: asyncio.Task[Any] | None = None
         try:
             asyncio.set_event_loop(loop)
-            task = loop.create_task(self._run_prompt_background(session_id, request, prompt_id))
+            task = loop.create_task(
+                self._run_prompt_background(
+                    session_id,
+                    request,
+                    prompt_id,
+                    command_id,
+                    attempt,
+                )
+            )
             loop.run_until_complete(task)
         except Exception:
             logger.exception("Agent prompt background thread failed for session %s", session_id)
@@ -904,12 +1231,27 @@ class BackgroundTaskManagerService:
                     if self._prompt_threads.get(session_id) is threading.current_thread():
                         self._prompt_threads.pop(session_id, None)
 
-    def _run_pi_prompt_thread_entry(self, session_id: str, request: AgentPromptRequest, prompt_id: str) -> None:
+    def _run_pi_prompt_thread_entry(
+        self,
+        session_id: str,
+        request: AgentPromptRequest,
+        prompt_id: str,
+        command_id: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
         loop = asyncio.new_event_loop()
         task: asyncio.Task[Any] | None = None
         try:
             asyncio.set_event_loop(loop)
-            task = loop.create_task(self._run_pi_prompt_background(session_id, request, prompt_id))
+            task = loop.create_task(
+                self._run_pi_prompt_background(
+                    session_id,
+                    request,
+                    prompt_id,
+                    command_id,
+                    attempt,
+                )
+            )
             loop.run_until_complete(task)
         except Exception:
             logger.exception("Pi prompt background thread failed for session %s", session_id)
@@ -927,12 +1269,25 @@ class BackgroundTaskManagerService:
                     if self._prompt_threads.get(session_id) is threading.current_thread():
                         self._prompt_threads.pop(session_id, None)
 
-    def _run_work_unit_thread_entry(self, session_id: str) -> None:
+    def _run_work_unit_thread_entry(
+        self,
+        session_id: str,
+        prompt_id: str | None = None,
+        command_id: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
         loop = asyncio.new_event_loop()
         task: asyncio.Task[Any] | None = None
         try:
             asyncio.set_event_loop(loop)
-            task = loop.create_task(self.reconcile_work_units(session_id))
+            task = loop.create_task(
+                self._run_work_unit_background(
+                    session_id,
+                    prompt_id,
+                    command_id,
+                    attempt,
+                )
+            )
             loop.run_until_complete(task)
         except Exception:
             logger.exception(
@@ -984,22 +1339,59 @@ class BackgroundTaskManagerService:
                 f"(AGENT_SESSION_MAX_SECONDS)."
             ) from exc
 
-    async def _run_prompt_background(self, session_id: str, request: AgentPromptRequest, prompt_id: str) -> None:
+    async def _run_prompt_background(
+        self,
+        session_id: str,
+        request: AgentPromptRequest,
+        prompt_id: str,
+        command_id: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
         loop = asyncio.get_running_loop()
         current_task = asyncio.current_task()
         if current_task is not None:
             with self._prompt_tasks_lock:
                 self._prompt_tasks[session_id] = (loop, current_task)
+        lease_identity = self._ensure_prompt_lease_for_background_task(
+            session_id,
+            request,
+            prompt_id,
+            command_id,
+            attempt,
+        )
+        renewal_task: asyncio.Task[Any] | None = None
+        effective_command_id = command_id
+        effective_attempt = attempt
         try:
+            if lease_identity is None:
+                return
+            effective_command_id, effective_attempt = lease_identity
             if not self._is_active_prompt(session_id, prompt_id):
                 return
+            if current_task is not None:
+                renewal_task = asyncio.create_task(
+                    self._renew_prompt_lease_loop(
+                        session_id,
+                        prompt_id,
+                        effective_command_id,
+                        effective_attempt,
+                        current_task,
+                    ),
+                    name=f"agent-prompt-lease-renew-{session_id}",
+                )
             await self._await_with_session_timeout(self.service.prompt(session_id, request), label="prompt")
-            session = self.service.repository.get_session(session_id)
-            if session:
-                self.service.state_machine.clear_active_prompt(session_id, prompt_id)
         except asyncio.CancelledError:
             session = self.service.repository.get_session(session_id)
-            if session and str(session.get("status") or "") not in self.service.TERMINAL_STATUSES:
+            owns_active_lease = bool(
+                effective_command_id
+                and effective_attempt is not None
+                and self._is_active_prompt(session_id, prompt_id)
+            )
+            if (
+                owns_active_lease
+                and session
+                and str(session.get("status") or "") not in self.service.TERMINAL_STATUSES
+            ):
                 self.interrupt_session(session_id, "Agent 后台任务已取消。")
             raise
         except TimeoutError as exc:
@@ -1017,7 +1409,15 @@ class BackgroundTaskManagerService:
                 if self._is_active_prompt(session_id, prompt_id):
                     self._record_background_failure_fallback(session_id, exc, failure_exc)
         finally:
+            await self._stop_prompt_lease_renewal(renewal_task)
             self.service.recovery_service._clear_recovery_latch_for_prompt(session_id, prompt_id)
+            if effective_command_id is not None and effective_attempt is not None:
+                self._finish_prompt_lease(
+                    session_id,
+                    prompt_id,
+                    effective_command_id,
+                    effective_attempt,
+                )
             with self._prompt_tasks_lock:
                 record = self._prompt_tasks.get(session_id)
                 if record and record[1] is current_task:
@@ -1027,25 +1427,58 @@ class BackgroundTaskManagerService:
             with self._session_start_locks_lock:
                 self._session_start_locks.pop(session_id, None)
 
-    async def _run_pi_prompt_background(self, session_id: str, request: AgentPromptRequest, prompt_id: str) -> None:
+    async def _run_pi_prompt_background(
+        self,
+        session_id: str,
+        request: AgentPromptRequest,
+        prompt_id: str,
+        command_id: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
         loop = asyncio.get_running_loop()
         current_task = asyncio.current_task()
         if current_task is not None:
             with self._prompt_tasks_lock:
                 self._prompt_tasks[session_id] = (loop, current_task)
+        lease_identity = self._ensure_prompt_lease_for_background_task(
+            session_id,
+            request,
+            prompt_id,
+            command_id,
+            attempt,
+        )
+        renewal_task: asyncio.Task[Any] | None = None
+        effective_command_id = command_id
+        effective_attempt = attempt
         try:
+            if lease_identity is None:
+                return
+            effective_command_id, effective_attempt = lease_identity
             if not self._is_active_prompt(session_id, prompt_id):
                 return
+            if current_task is not None:
+                renewal_task = asyncio.create_task(
+                    self._renew_prompt_lease_loop(
+                        session_id,
+                        prompt_id,
+                        effective_command_id,
+                        effective_attempt,
+                        current_task,
+                    ),
+                    name=f"agent-pi-prompt-lease-renew-{session_id}",
+                )
             await self._await_with_session_timeout(
                 self._pi_runtime_provider().run_turn(session_id, request.content),
                 label="Pi prompt",
             )
-            session = self.service.repository.get_session(session_id)
-            if session:
-                self.service.state_machine.clear_active_prompt(session_id, prompt_id)
         except asyncio.CancelledError:
             with suppress(Exception):
-                await self._pi_runtime_provider().cancel_turn(session_id)
+                if (
+                    effective_command_id
+                    and effective_attempt is not None
+                    and self._is_active_prompt(session_id, prompt_id)
+                ):
+                    await self._pi_runtime_provider().cancel_turn(session_id)
             raise
         except TimeoutError as exc:
             if self._is_active_prompt(session_id, prompt_id):
@@ -1054,7 +1487,91 @@ class BackgroundTaskManagerService:
             if self._is_active_prompt(session_id, prompt_id):
                 self.service.record_prompt_failure(session_id, exc)
         finally:
+            await self._stop_prompt_lease_renewal(renewal_task)
             self.service.recovery_service._clear_recovery_latch_for_prompt(session_id, prompt_id)
+            if effective_command_id is not None and effective_attempt is not None:
+                self._finish_prompt_lease(
+                    session_id,
+                    prompt_id,
+                    effective_command_id,
+                    effective_attempt,
+                )
+            with self._prompt_tasks_lock:
+                record = self._prompt_tasks.get(session_id)
+                if record and record[1] is current_task:
+                    self._prompt_tasks.pop(session_id, None)
+            with self._session_start_locks_lock:
+                self._session_start_locks.pop(session_id, None)
+
+    async def _run_work_unit_background(
+        self,
+        session_id: str,
+        prompt_id: str | None = None,
+        command_id: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
+        lease = self.service.repository.get_prompt_lease(session_id)
+        if lease is None:
+            return
+        effective_prompt_id = prompt_id or str(lease.get("prompt_id") or "")
+        if not effective_prompt_id:
+            return
+        if command_id is None:
+            command_id = str(lease.get("command_id") or "")
+        if attempt is None:
+            attempt = int(lease.get("attempt") or 1)
+        loop = asyncio.get_running_loop()
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            with self._prompt_tasks_lock:
+                self._prompt_tasks[session_id] = (loop, current_task)
+        renewal_task: asyncio.Task[Any] | None = None
+        try:
+            if not self._is_active_prompt(session_id, effective_prompt_id):
+                return
+            if current_task is not None:
+                renewal_task = asyncio.create_task(
+                    self._renew_prompt_lease_loop(
+                        session_id,
+                        effective_prompt_id,
+                        command_id,
+                        attempt,
+                        current_task,
+                    ),
+                    name=f"agent-work-unit-lease-renew-{session_id}",
+                )
+            await self._await_with_session_timeout(
+                self.reconcile_work_units(session_id),
+                label="WorkUnit reconciliation",
+            )
+        except asyncio.CancelledError:
+            session = self.service.repository.get_session(session_id)
+            owns_active_lease = bool(
+                command_id
+                and attempt is not None
+                and self._is_active_prompt(session_id, effective_prompt_id)
+            )
+            if (
+                owns_active_lease
+                and session
+                and str(session.get("status") or "") not in self.service.TERMINAL_STATUSES
+            ):
+                self.interrupt_session(session_id, "Agent WorkUnit 后台任务已取消。")
+            raise
+        except TimeoutError as exc:
+            if self._is_active_prompt(session_id, effective_prompt_id):
+                self._record_session_timeout(session_id, exc)
+        except Exception as exc:
+            if self._is_active_prompt(session_id, effective_prompt_id):
+                self.service.record_prompt_failure(session_id, exc)
+        finally:
+            await self._stop_prompt_lease_renewal(renewal_task)
+            self._finish_prompt_lease(
+                session_id,
+                effective_prompt_id,
+                command_id,
+                attempt,
+            )
             with self._prompt_tasks_lock:
                 record = self._prompt_tasks.get(session_id)
                 if record and record[1] is current_task:
@@ -1145,7 +1662,21 @@ class BackgroundTaskManagerService:
         if not session:
             return False
         metadata = dict(session.get("metadata") or {})
-        return metadata.get("active_prompt_id") == prompt_id
+        if metadata.get("active_prompt_id") != prompt_id:
+            return False
+        lease = self.service.repository.get_prompt_lease(session_id)
+        if not lease:
+            return False
+        if lease.get("prompt_id") != prompt_id or lease.get("owner_instance_id") != self._owner_instance_id:
+            return False
+        if lease.get("state") != "active":
+            return False
+        try:
+            from agent_session.repository import _prompt_lease_time
+
+            return _prompt_lease_time(lease.get("expires_at")) > _prompt_lease_time()
+        except (TypeError, ValueError):
+            return False
 
     def interrupt_session(self, session_id: str, reason: str | None = None) -> AgentSessionResponse:
         repository = self.service.repository
@@ -1156,6 +1687,13 @@ class BackgroundTaskManagerService:
             return self.service.lifecycle.get_session(session_id)
 
         message = reason or "用户已中断 Agent 任务。"
+        lease = repository.get_prompt_lease(session_id)
+        if lease and lease.get("state") == "active":
+            repository.cancel_prompt_lease(
+                session_id=session_id,
+                prompt_id=str(lease.get("prompt_id") or ""),
+                command_id=str(lease.get("command_id") or ""),
+            )
         is_pi = self._is_pi_runtime(dict(session.get("metadata") or {}))
         if is_pi:
             with suppress(Exception):

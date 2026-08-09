@@ -108,13 +108,36 @@ class AgentSessionStateMachine:
         next_metadata = sync_execution_plan_status(next_metadata, "interrupted", error=reason)
         return self.repository.update_session(session_id, status="interrupted", metadata=next_metadata)
 
-    def clear_active_prompt(self, session_id: str, prompt_id: str) -> dict[str, Any] | None:
+    def clear_active_prompt(
+        self,
+        session_id: str,
+        prompt_id: str,
+        *,
+        owner_instance_id: str | None = None,
+        command_id: str | None = None,
+        attempt: int | None = None,
+        lease_state: str = "released",
+        release_lease: bool = True,
+    ) -> dict[str, Any] | None:
         session = self.repository.get_session(session_id)
         if not session:
             return None
         metadata = ensure_session_state(dict(session.get("metadata") or {}))
         if metadata.get("active_prompt_id") != prompt_id:
             return session
+        if release_lease and owner_instance_id and command_id:
+            result = self.repository.release_prompt_lease(
+                session_id=session_id,
+                prompt_id=prompt_id,
+                command_id=command_id,
+                owner_instance_id=owner_instance_id,
+                attempt=attempt,
+                state=lease_state,
+            )
+            if result.get("status") not in {"released", "idempotent"}:
+                # A reclaimed lease belongs to another prompt attempt.  Do
+                # not let an old owner clear its active metadata.
+                return session
         metadata["last_prompt_completed_at"] = datetime.now().isoformat()
         metadata["active_prompt_id"] = None
         return self.repository.update_session(session_id, metadata=metadata)

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
 import time
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from agent_session.work_unit import (
@@ -44,8 +45,63 @@ class WorkUnitEventConflict(WorkUnitRepositoryError):
     """Raised when a durable event ID is reused for different content."""
 
 
+class PromptLeasePayloadConflict(ValueError):
+    """Raised when a stable prompt command is reused with another payload."""
+
+
+class PromptLeaseIdentityConflict(ValueError):
+    """Raised when a prompt lease identity is malformed or cannot be bound."""
+
+
+PROMPT_LEASE_ACTIVE = "active"
+PROMPT_LEASE_TERMINAL_STATES = frozenset(
+    {"released", "completed", "failed", "interrupted", "cancelled", "manual_review"}
+)
+PROMPT_LEASE_MAX_ATTEMPTS = 8
+_PROMPT_LEASE_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
 def _now() -> str:
     return datetime.now().isoformat()
+
+
+def _prompt_lease_time(value: datetime | str | None = None) -> datetime:
+    if value is None:
+        return datetime.now(UTC)
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+    raw = str(value).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _prompt_lease_timestamp(value: datetime | str | None = None) -> str:
+    return _prompt_lease_time(value).strftime(_PROMPT_LEASE_TIME_FORMAT)
+
+
+def _prompt_lease_payload_digest(payload: Any) -> str:
+    try:
+        canonical = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+            default=str,
+        )
+    except (TypeError, ValueError) as exc:
+        raise PromptLeaseIdentityConflict("prompt lease payload is not canonical JSON") from exc
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _prompt_lease_row(row: Any | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
 
 
 def _json(value: Any) -> str:
@@ -244,6 +300,26 @@ class AgentSessionRepository:
         self._ensure_subtask_columns()
         self._ensure_subtask_event_columns()
         self._ensure_training_link_columns()
+        self._ensure_prompt_lease_schema()
+
+    def _ensure_prompt_lease_schema(self) -> None:
+        """Install the checksum-managed prompt lease migration for direct users.
+
+        Application startup already runs the canonical storage migration pass.
+        AgentSessionRepository is also used directly by tests and local
+        workers, so it performs the same pass only when the new table is not
+        present yet.  The SQL file remains the sole schema definition.
+        """
+
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_prompt_leases'"
+            ).fetchone()
+        if row is not None:
+            return
+        from core.storage import run_schema_migrations
+
+        run_schema_migrations(self.db_path)
 
     def _ensure_training_link_columns(self) -> None:
         with get_db_pool(self.db_path).get_connection() as conn:
@@ -335,6 +411,414 @@ class AgentSessionRepository:
         with get_db_pool(self.db_path).get_readonly_connection() as conn:
             row = conn.execute("SELECT * FROM agent_sessions WHERE id = ?", (session_id,)).fetchone()
         return _row(row)
+
+    @staticmethod
+    def _prompt_lease_identity_matches(
+        lease: dict[str, Any],
+        *,
+        prompt_id: str,
+        command_id: str,
+        owner_instance_id: str,
+        attempt: int | None,
+    ) -> bool:
+        return bool(
+            lease.get("prompt_id") == prompt_id
+            and lease.get("command_id") == command_id
+            and lease.get("owner_instance_id") == owner_instance_id
+            and (attempt is None or int(lease.get("attempt") or 0) == int(attempt))
+        )
+
+    @staticmethod
+    def _prompt_lease_result(
+        status: str,
+        lease: dict[str, Any] | None,
+        *,
+        reason_code: str | None = None,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {"status": status, "lease": lease}
+        if reason_code:
+            result["reason_code"] = reason_code
+        return result
+
+    def get_prompt_lease(self, session_id: str) -> dict[str, Any] | None:
+        """Read the one durable prompt lease bound to ``session_id``."""
+
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return _prompt_lease_row(row)
+
+    def inspect_prompt_lease(self, session_id: str) -> dict[str, Any] | None:
+        """Compatibility name for callers that treat lease reads as inspection."""
+
+        return self.get_prompt_lease(session_id)
+
+    def acquire_prompt_lease(
+        self,
+        *,
+        session_id: str,
+        prompt_id: str,
+        command_id: str,
+        owner_instance_id: str,
+        payload: Any,
+        lease_seconds: float = 60.0,
+        now: datetime | str | None = None,
+        max_attempts: int = PROMPT_LEASE_MAX_ATTEMPTS,
+        _reclaim_only: bool = False,
+    ) -> dict[str, Any]:
+        """CAS-admit one prompt using one ``BEGIN IMMEDIATE`` transaction.
+
+        The session row is the sole lease key.  A matching command/payload is
+        idempotent; a different payload for the same command is a durable
+        identity conflict.  A live owner is reported as a stable ``busy``
+        result so callers do not need to inspect process-local task maps.
+        """
+
+        identifiers = (session_id, prompt_id, command_id, owner_instance_id)
+        if any(not str(value).strip() for value in identifiers):
+            raise PromptLeaseIdentityConflict("prompt lease identifiers are required")
+        if lease_seconds <= 0:
+            raise PromptLeaseIdentityConflict("prompt lease duration must be positive")
+        if max_attempts < 1 or max_attempts > PROMPT_LEASE_MAX_ATTEMPTS:
+            raise PromptLeaseIdentityConflict("prompt lease max_attempts is outside the bounded range")
+
+        moment = _prompt_lease_time(now)
+        acquired_at = _prompt_lease_timestamp(moment)
+        expires_at = _prompt_lease_timestamp(moment + timedelta(seconds=float(lease_seconds)))
+        digest = _prompt_lease_payload_digest(payload)
+        with get_db_pool(self.db_path).get_connection() as conn:
+            current = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            lease = _prompt_lease_row(current)
+            if lease is None:
+                if _reclaim_only:
+                    return self._prompt_lease_result(
+                        "missing",
+                        None,
+                        reason_code="prompt_lease_missing",
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO agent_prompt_leases (
+                        session_id, prompt_id, command_id, owner_instance_id,
+                        state, payload_digest, attempt, acquired_at,
+                        renewed_at, expires_at, terminal_at
+                    ) VALUES (?, ?, ?, ?, 'active', ?, 1, ?, ?, ?, NULL)
+                    """,
+                    (
+                        session_id,
+                        prompt_id,
+                        command_id,
+                        owner_instance_id,
+                        digest,
+                        acquired_at,
+                        acquired_at,
+                        expires_at,
+                    ),
+                )
+                created = conn.execute(
+                    "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                return self._prompt_lease_result(
+                    "acquired",
+                    _prompt_lease_row(created),
+                    reason_code="prompt_lease_acquired",
+                )
+
+            same_command = lease.get("command_id") == command_id
+            if same_command and lease.get("payload_digest") != digest:
+                raise PromptLeasePayloadConflict(
+                    "prompt lease command is already bound to a different payload"
+                )
+
+            is_active = lease.get("state") == PROMPT_LEASE_ACTIVE
+            is_expired = _prompt_lease_time(lease.get("expires_at")) <= moment
+            if _reclaim_only and (not is_active or not is_expired):
+                return self._prompt_lease_result(
+                    "busy" if is_active else "not_expired",
+                    lease,
+                    reason_code=(
+                        "prompt_lease_busy" if is_active else "prompt_lease_not_expired"
+                    ),
+                )
+            if is_active and not is_expired:
+                return self._prompt_lease_result(
+                    "idempotent" if same_command else "busy",
+                    lease,
+                    reason_code=(
+                        "prompt_lease_idempotent"
+                        if same_command
+                        else "prompt_lease_busy"
+                    ),
+                )
+            if same_command and not is_active:
+                return self._prompt_lease_result(
+                    "idempotent",
+                    lease,
+                    reason_code="prompt_lease_idempotent",
+                )
+
+            reclaimed = is_active and is_expired
+            next_attempt = int(lease.get("attempt") or 0) + 1 if reclaimed else 1
+            if reclaimed and next_attempt > max_attempts:
+                return self._prompt_lease_result(
+                    "attempt_exhausted",
+                    lease,
+                    reason_code="prompt_lease_attempt_limit",
+                )
+            conn.execute(
+                """
+                UPDATE agent_prompt_leases
+                SET prompt_id = ?, command_id = ?, owner_instance_id = ?,
+                    state = 'active', payload_digest = ?, attempt = ?,
+                    acquired_at = ?, renewed_at = ?, expires_at = ?, terminal_at = NULL
+                WHERE session_id = ?
+                  AND ((state = 'active' AND expires_at <= ?) OR state != 'active')
+                """,
+                (
+                    prompt_id,
+                    command_id,
+                    owner_instance_id,
+                    digest,
+                    next_attempt,
+                    acquired_at,
+                    acquired_at,
+                    expires_at,
+                    session_id,
+                    acquired_at,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            status = "reclaimed" if reclaimed else "acquired"
+            return self._prompt_lease_result(
+                status,
+                _prompt_lease_row(updated),
+                reason_code=(
+                    "prompt_lease_reclaimed"
+                    if reclaimed
+                    else "prompt_lease_acquired"
+                ),
+            )
+
+    def reclaim_expired_prompt_lease(self, **kwargs: Any) -> dict[str, Any]:
+        """Take over only an expired active lease; never create a new one."""
+
+        kwargs["_reclaim_only"] = True
+        return self.acquire_prompt_lease(**kwargs)
+
+    def renew_prompt_lease(
+        self,
+        *,
+        session_id: str,
+        prompt_id: str,
+        command_id: str,
+        owner_instance_id: str,
+        attempt: int | None = None,
+        lease_seconds: float = 60.0,
+        now: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        if lease_seconds <= 0:
+            raise PromptLeaseIdentityConflict("prompt lease duration must be positive")
+        moment = _prompt_lease_time(now)
+        timestamp = _prompt_lease_timestamp(moment)
+        expires_at = _prompt_lease_timestamp(moment + timedelta(seconds=float(lease_seconds)))
+        with get_db_pool(self.db_path).get_connection() as conn:
+            current = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            lease = _prompt_lease_row(current)
+            if lease is None:
+                return self._prompt_lease_result(
+                    "not_found", None, reason_code="prompt_lease_missing"
+                )
+            if not self._prompt_lease_identity_matches(
+                lease,
+                prompt_id=prompt_id,
+                command_id=command_id,
+                owner_instance_id=owner_instance_id,
+                attempt=attempt,
+            ):
+                return self._prompt_lease_result(
+                    "stale", lease, reason_code="prompt_lease_not_owner"
+                )
+            if lease.get("state") != PROMPT_LEASE_ACTIVE:
+                return self._prompt_lease_result(
+                    "terminal", lease, reason_code="prompt_lease_terminal"
+                )
+            if _prompt_lease_time(lease.get("expires_at")) <= moment:
+                return self._prompt_lease_result(
+                    "expired", lease, reason_code="prompt_lease_expired"
+                )
+            conn.execute(
+                """
+                UPDATE agent_prompt_leases
+                SET renewed_at = ?, expires_at = ?
+                WHERE session_id = ? AND prompt_id = ? AND command_id = ?
+                  AND owner_instance_id = ? AND attempt = ? AND state = 'active'
+                """,
+                (
+                    timestamp,
+                    expires_at,
+                    session_id,
+                    prompt_id,
+                    command_id,
+                    owner_instance_id,
+                    int(lease.get("attempt") or 0),
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return self._prompt_lease_result(
+                "renewed",
+                _prompt_lease_row(updated),
+                reason_code="prompt_lease_renewed",
+            )
+
+    def release_prompt_lease(
+        self,
+        *,
+        session_id: str,
+        prompt_id: str,
+        command_id: str,
+        owner_instance_id: str,
+        attempt: int | None = None,
+        state: str = "released",
+        now: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        if state not in PROMPT_LEASE_TERMINAL_STATES:
+            raise PromptLeaseIdentityConflict(f"unsupported prompt lease terminal state: {state}")
+        timestamp = _prompt_lease_timestamp(now)
+        with get_db_pool(self.db_path).get_connection() as conn:
+            current = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            lease = _prompt_lease_row(current)
+            if lease is None:
+                return self._prompt_lease_result(
+                    "not_found", None, reason_code="prompt_lease_missing"
+                )
+            if not self._prompt_lease_identity_matches(
+                lease,
+                prompt_id=prompt_id,
+                command_id=command_id,
+                owner_instance_id=owner_instance_id,
+                attempt=attempt,
+            ):
+                return self._prompt_lease_result(
+                    "stale", lease, reason_code="prompt_lease_not_owner"
+                )
+            if lease.get("state") == state:
+                return self._prompt_lease_result(
+                    "idempotent", lease, reason_code="prompt_lease_idempotent"
+                )
+            if lease.get("state") != PROMPT_LEASE_ACTIVE:
+                return self._prompt_lease_result(
+                    "stale", lease, reason_code="prompt_lease_terminal"
+                )
+            if _prompt_lease_time(lease.get("expires_at")) <= _prompt_lease_time(timestamp):
+                return self._prompt_lease_result(
+                    "expired", lease, reason_code="prompt_lease_expired"
+                )
+            conn.execute(
+                """
+                UPDATE agent_prompt_leases
+                SET state = ?, renewed_at = ?, terminal_at = ?
+                WHERE session_id = ? AND prompt_id = ? AND command_id = ?
+                  AND owner_instance_id = ? AND attempt = ? AND state = 'active'
+                """,
+                (
+                    state,
+                    timestamp,
+                    timestamp,
+                    session_id,
+                    prompt_id,
+                    command_id,
+                    owner_instance_id,
+                    int(lease.get("attempt") or 0),
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return self._prompt_lease_result(
+                "released",
+                _prompt_lease_row(updated),
+                reason_code="prompt_lease_released",
+            )
+
+    def cancel_prompt_lease(
+        self,
+        *,
+        session_id: str,
+        prompt_id: str | None = None,
+        command_id: str | None = None,
+        now: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel the current session prompt without trusting a local owner."""
+
+        timestamp = _prompt_lease_timestamp(now)
+        with get_db_pool(self.db_path).get_connection() as conn:
+            current = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            lease = _prompt_lease_row(current)
+            if lease is None:
+                return self._prompt_lease_result(
+                    "not_found", None, reason_code="prompt_lease_missing"
+                )
+            if prompt_id is not None and lease.get("prompt_id") != prompt_id:
+                return self._prompt_lease_result(
+                    "stale", lease, reason_code="prompt_lease_not_current"
+                )
+            if command_id is not None and lease.get("command_id") != command_id:
+                return self._prompt_lease_result(
+                    "stale", lease, reason_code="prompt_lease_not_current"
+                )
+            if lease.get("state") == "cancelled":
+                return self._prompt_lease_result(
+                    "idempotent", lease, reason_code="prompt_lease_idempotent"
+                )
+            if lease.get("state") != PROMPT_LEASE_ACTIVE:
+                return self._prompt_lease_result(
+                    "stale", lease, reason_code="prompt_lease_terminal"
+                )
+            conn.execute(
+                """
+                UPDATE agent_prompt_leases
+                SET state = 'cancelled', renewed_at = ?, terminal_at = ?
+                WHERE session_id = ? AND prompt_id = ? AND command_id = ? AND state = 'active'
+                """,
+                (
+                    timestamp,
+                    timestamp,
+                    session_id,
+                    lease.get("prompt_id"),
+                    lease.get("command_id"),
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_prompt_leases WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return self._prompt_lease_result(
+                "cancelled",
+                _prompt_lease_row(updated),
+                reason_code="prompt_lease_cancelled",
+            )
 
     @staticmethod
     def get_session_with_connection(

@@ -37,6 +37,10 @@ class AgentSessionCreate(BaseModel):
 
 class AgentPromptRequest(BaseModel):
     content: str
+    # Optional durable command identity.  Existing callers remain compatible;
+    # the admission layer generates an opaque command when omitted.
+    command_id: str | None = Field(default=None, min_length=1, max_length=200)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
     provider: str | None = None
     model: str | None = None
     active_context: dict[str, Any] | None = None
