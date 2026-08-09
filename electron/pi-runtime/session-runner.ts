@@ -35,6 +35,8 @@ export interface PiSessionRunnerOptions {
   sessionId: string;
   operationId?: string;
   turnId?: string;
+  /** Opaque Python-authoritative model reference; legacy callers keep provider:id. */
+  modelRef?: string;
   sendFrame: SendFrame;
   cancelRequest?: CancelRequest;
 }
@@ -247,6 +249,7 @@ export class PiSessionRunner {
   private readonly sessionId: string;
   private readonly operationId: string;
   private readonly turnId: string;
+  private readonly modelRef?: string;
   private readonly sendFrame: SendFrame;
   private readonly cancelRequest?: CancelRequest;
   private readonly pending = new Map<string, PendingRequest>();
@@ -259,6 +262,7 @@ export class PiSessionRunner {
     this.sessionId = options.sessionId;
     this.operationId = options.operationId || id("pi-operation");
     this.turnId = options.turnId || id("pi-turn");
+    this.modelRef = options.modelRef || undefined;
     this.sendFrame = options.sendFrame;
     this.cancelRequest = options.cancelRequest;
     this.streamFn = (model, context, streamOptions) => this.openStream(model, context, streamOptions);
@@ -354,7 +358,7 @@ export class PiSessionRunner {
       operation_id: operationId,
       session_id: this.sessionId,
       turn_id: this.turnId,
-      model_ref: `${model.provider}:${model.id}`,
+      model_ref: this.modelRef || `${model.provider}:${model.id}`,
       messages: protocolMessages(context.messages),
       tools: protocolTools(context),
       idempotency_key: requestId,

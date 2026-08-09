@@ -171,6 +171,24 @@ git add electron/pi-runtime server/tests/test_pi_sdk_adapter_contract.py
 git commit -m "feat(agent): add secure pi coding agent adapters"
 ```
 
+**Task 9 acceptance record (2026-08-09):** Implemented the four platform
+adapters with strict unknown-field validation and fail-closed boundaries. The
+model adapter delegates sampling through `agent.pi.runtime.v1` to the existing
+Python broker and forwards no credential options; tool operations preserve the
+persisted canonical projection and serialize sequential Gateway invocations;
+resource loading is manifest-bounded with empty extensions/provider
+registrations; session state uses only `SessionManager.inMemory()` and emits
+normalized journal/snapshot facts without Pi JSONL, hidden reasoning, or
+secrets. The published SDK `AgentSession` composition was exercised in the
+adapter test. Verification: `npm run build:pi-runtime` passed; `node --test
+electron/test/pi-coding-agent-adapters.test.js` passed 10 tests;
+`C:\Users\JHJ\Desktop\finetune-platform\.venv\Scripts\python.exe -m pytest
+server\tests\test_pi_sdk_adapter_contract.py server\tests\test_pi_model_broker.py
+server\tests\test_tool_platform_gateway.py -q` passed 37 tests; `npm run
+test:package-policy` passed 8 tests; `git diff --check` passed; the precise
+credential-store/environment/child-process/local-tool and credential-forwarding
+scan found 0 matches. Task 10 and production runtime cutover remain unstarted.
+
 ## Milestone 4B — Pi Coding Agent becomes the live Build host
 
 ### Task 10: Replace the Core-only turn host with `AgentSession`

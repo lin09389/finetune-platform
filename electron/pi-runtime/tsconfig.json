@@ -14,5 +14,16 @@
     "sourceMap": false,
     "noEmitOnError": true
   },
-  "include": ["protocol.ts", "worker.ts", "session-runner.ts", "turn-host.ts", "sdk-probe.ts", "ws.d.ts"]
+  "include": [
+    "protocol.ts",
+    "worker.ts",
+    "session-runner.ts",
+    "turn-host.ts",
+    "sdk-probe.ts",
+    "platform-model-runtime.ts",
+    "platform-tool-operations.ts",
+    "platform-resource-loader.ts",
+    "platform-session-store.ts",
+    "ws.d.ts"
+  ]
 }
