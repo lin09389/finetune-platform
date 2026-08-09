@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -21,6 +22,8 @@ router = APIRouter(prefix="/files", tags=["文件解析"])
 
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
 _MAX_BATCH_FILES = 10
+_PARSER_WORK_LOCK = threading.Lock()
+_VECTOR_WORK_LOCK = threading.Lock()
 
 
 class _UploadTooLarge(Exception):
@@ -60,6 +63,32 @@ async def _run_off_loop(func: Any, *args: Any, **kwargs: Any) -> Any:
     return await _await_cancellation_safely(
         asyncio.to_thread(_run_async_callable_in_thread, func, *args, **kwargs)
     )
+
+
+def _parse_and_save_file_in_thread(
+    parser: Any,
+    file_path: str,
+    filename: str,
+) -> Any:
+    """Serialize parser state changes while keeping lock waits off the event loop."""
+    with _PARSER_WORK_LOCK:
+        parsed_file = _run_async_callable_in_thread(
+            parser.parse_file,
+            file_path,
+            filename,
+        )
+        _run_async_callable_in_thread(
+            parser.save_file_content,
+            parsed_file.file_id,
+            parsed_file.content,
+        )
+        return parsed_file
+
+
+def _index_file_in_thread(vector_service: Any, parsed_file: Any) -> Any:
+    """Serialize access to the shared vector service and its lazy dependencies."""
+    with _VECTOR_WORK_LOCK:
+        return _run_async_callable_in_thread(vector_service.index_file, parsed_file)
 
 
 def _safe_filename(filename: str | None) -> str:
@@ -216,15 +245,19 @@ async def upload_file(
         except _UploadTooLarge as exc:
             raise _upload_too_large_error(settings.max_upload_size) from exc
 
-        parsed_file = await _run_off_loop(parser.parse_file, temp_file_path, filename)
-
-        await _run_off_loop(parser.save_file_content, parsed_file.file_id, parsed_file.content)
+        parsed_file = await _run_off_loop(
+            _parse_and_save_file_in_thread,
+            parser,
+            temp_file_path,
+            filename,
+        )
 
         if enable_vectorization:
             try:
                 vector_service = get_file_vector_service()
                 collection_name, _doc_ids = await _run_off_loop(
-                    vector_service.index_file,
+                    _index_file_in_thread,
+                    vector_service,
                     parsed_file,
                 )
                 parsed_file.vector_collection = collection_name
@@ -280,18 +313,28 @@ async def upload_multiple_files(
                 logger.warning("跳过不支持的文件类型")
                 continue
 
+            if file.size is not None and file.size > settings.max_upload_size:
+                failed_count += 1
+                logger.warning("跳过超过大小限制的文件")
+                continue
+
             temp_dir = tempfile.mkdtemp()
             temp_file_path = os.path.join(temp_dir, filename)
 
             await _write_upload_in_chunks(file, temp_file_path, settings.max_upload_size)
 
-            parsed_file = await _run_off_loop(parser.parse_file, temp_file_path, filename)
-            await _run_off_loop(parser.save_file_content, parsed_file.file_id, parsed_file.content)
+            parsed_file = await _run_off_loop(
+                _parse_and_save_file_in_thread,
+                parser,
+                temp_file_path,
+                filename,
+            )
 
             if vector_service:
                 try:
                     collection_name, _doc_ids = await _run_off_loop(
-                        vector_service.index_file,
+                        _index_file_in_thread,
+                        vector_service,
                         parsed_file,
                     )
                     parsed_file.vector_collection = collection_name
@@ -311,8 +354,9 @@ async def upload_multiple_files(
             )
             success_count += 1
 
-        except _UploadTooLarge as exc:
-            raise _upload_too_large_error(settings.max_upload_size) from exc
+        except _UploadTooLarge:
+            logger.warning("跳过超过大小限制的文件")
+            failed_count += 1
         except Exception as exc:
             logger.error("文件处理失败: %s", type(exc).__name__)
             failed_count += 1

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -68,6 +70,61 @@ class FakeVectorService:
     async def index_file(self, parsed_file: ParsedFile) -> tuple[str, list[str]]:
         self.thread_id = threading.get_ident()
         return "files-test", [parsed_file.file_id]
+
+
+class ConcurrentParser(FakeParser):
+    """Parser double that detects overlap across parse and save operations."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._state_lock = threading.Lock()
+        self._parse_barrier = threading.Barrier(2)
+        self.active_operations = 0
+        self.max_active_operations = 0
+
+    async def parse_file(self, file_path: str, filename: str) -> ParsedFile:
+        with self._state_lock:
+            self.active_operations += 1
+            self.max_active_operations = max(
+                self.max_active_operations,
+                self.active_operations,
+            )
+        with contextlib.suppress(threading.BrokenBarrierError):
+            self._parse_barrier.wait(timeout=0.25)
+        time.sleep(0.01)
+        return await super().parse_file(file_path, filename)
+
+    def save_file_content(self, file_id: str, content: str) -> None:
+        time.sleep(0.01)
+        try:
+            super().save_file_content(file_id, content)
+        finally:
+            with self._state_lock:
+                self.active_operations -= 1
+
+
+class ConcurrentVectorService(FakeVectorService):
+    """Vector service double that detects concurrent index calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._state_lock = threading.Lock()
+        self._index_barrier = threading.Barrier(2)
+        self.active_calls = 0
+        self.max_active_calls = 0
+
+    async def index_file(self, parsed_file: ParsedFile) -> tuple[str, list[str]]:
+        with self._state_lock:
+            self.active_calls += 1
+            self.max_active_calls = max(self.max_active_calls, self.active_calls)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            self._index_barrier.wait(timeout=0.25)
+        try:
+            time.sleep(0.01)
+            return await super().index_file(parsed_file)
+        finally:
+            with self._state_lock:
+                self.active_calls -= 1
 
 
 def _upload(content: bytes, filename: str = "notes.txt") -> TrackingUploadFile:
@@ -159,6 +216,49 @@ async def test_single_upload_preserves_extension_semantics_and_offloads_work(
 
 
 @pytest.mark.asyncio
+async def test_concurrent_uploads_serialize_shared_parser_parse_and_save(
+    monkeypatch: pytest.MonkeyPatch,
+    temp_directories: list[Path],
+) -> None:
+    parser = ConcurrentParser()
+    monkeypatch.setattr(core_file_parser, "get_file_parser", lambda: parser)
+    monkeypatch.setattr(file_parser_api.settings, "max_upload_size", 20)
+
+    responses = await asyncio.gather(
+        file_parser_api.upload_file(_upload(b"first", "first.txt"), enable_vectorization=False),
+        file_parser_api.upload_file(_upload(b"second", "second.txt"), enable_vectorization=False),
+    )
+
+    assert parser.max_active_operations == 1
+    assert {response.filename for response in responses} == {"first.txt", "second.txt"}
+    assert {content for _, content in parser.saved} == {"first", "second"}
+    assert len(temp_directories) == 2
+    assert all(not path.exists() for path in temp_directories)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_uploads_serialize_shared_vector_indexing(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_parser: FakeParser,
+    temp_directories: list[Path],
+) -> None:
+    vector_service = ConcurrentVectorService()
+    monkeypatch.setattr(core_file_parser, "get_file_vector_service", lambda: vector_service)
+    monkeypatch.setattr(file_parser_api.settings, "max_upload_size", 20)
+
+    responses = await asyncio.gather(
+        file_parser_api.upload_file(_upload(b"first", "first.txt"), enable_vectorization=True),
+        file_parser_api.upload_file(_upload(b"second", "second.txt"), enable_vectorization=True),
+    )
+
+    assert vector_service.max_active_calls == 1
+    assert {response.filename for response in responses} == {"first.txt", "second.txt"}
+    assert len(fake_parser.saved) == 2
+    assert len(temp_directories) == 2
+    assert all(not path.exists() for path in temp_directories)
+
+
+@pytest.mark.asyncio
 async def test_single_upload_uses_real_parser_and_persists_success(
     monkeypatch: pytest.MonkeyPatch,
     temp_directories: list[Path],
@@ -181,19 +281,29 @@ async def test_single_upload_uses_real_parser_and_persists_success(
 
 
 @pytest.mark.asyncio
-async def test_batch_upload_returns_413_for_a_file_over_the_limit_and_sanitizes_name(
+async def test_batch_upload_counts_known_oversize_as_failed_item_and_sanitizes_name(
     monkeypatch: pytest.MonkeyPatch,
     fake_parser: FakeParser,
     temp_directories: list[Path],
 ) -> None:
     monkeypatch.setattr(file_parser_api.settings, "max_upload_size", 5)
-    files = [_upload(b"ok", "nested/ok.txt"), _upload(b"123456", "too-large.txt")]
+    oversize = _upload(b"123456", "too-large.txt")
+    oversize.size = 6
 
-    with pytest.raises(HTTPException) as raised:
-        await file_parser_api.upload_multiple_files(files, enable_vectorization=False)
+    response = await file_parser_api.upload_multiple_files(
+        [
+            _upload(b"ok", "nested/ok.txt"),
+            oversize,
+            _upload(b"later", "later.txt"),
+        ],
+        enable_vectorization=False,
+    )
 
-    assert raised.value.status_code == 413
-    assert fake_parser.seen_filenames == ["ok.txt"]
+    assert response.total_files == 3
+    assert response.success_count == 2
+    assert response.failed_count == 1
+    assert [item.filename for item in response.files] == ["ok.txt", "later.txt"]
+    assert fake_parser.seen_filenames == ["ok.txt", "later.txt"]
     assert len(temp_directories) == 2
     assert all(not path.exists() for path in temp_directories)
 
