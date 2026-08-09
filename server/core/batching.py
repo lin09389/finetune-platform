@@ -99,7 +99,6 @@ class DynamicBatcher:
 
         self._queue: asyncio.Queue[BatchRequest] = asyncio.Queue(maxsize=max_queue_size)
         self._pending: dict[str, asyncio.Future] = {}
-        self._results: dict[str, BatchResult] = {}
 
         self._is_running = False
         self._worker_task: asyncio.Task | None = None
@@ -135,6 +134,13 @@ class DynamicBatcher:
             self._worker_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._worker_task
+            self._worker_task = None
+
+        while True:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
 
         for future in self._pending.values():
             if not future.done():
@@ -168,10 +174,10 @@ class DynamicBatcher:
         future: asyncio.Future = asyncio.get_event_loop().create_future()
         self._pending[request_id] = future
 
-        await self._queue.put(request)
-        self._stats["total_requests"] += 1
-
         try:
+            await self._queue.put(request)
+            self._stats["total_requests"] += 1
+
             timeout_val = timeout or self.timeout
             result = await asyncio.wait_for(future, timeout=timeout_val)
             return result
@@ -181,6 +187,8 @@ class DynamicBatcher:
             return {"error": "timeout", "request_id": request_id}
         finally:
             self._pending.pop(request_id, None)
+            if not future.done():
+                future.cancel()
 
     async def _worker_loop(self):
         """工作循环"""
@@ -225,7 +233,6 @@ class DynamicBatcher:
         if not batch:
             return
 
-        batch_id = str(uuid.uuid4())
         start_time = time.time()
 
         for request in batch:
@@ -266,15 +273,6 @@ class DynamicBatcher:
             (self._stats["avg_batch_size"] * (self._stats["total_batches"] - 1) + len(batch))
             / self._stats["total_batches"]
         )
-
-        batch_result = BatchResult(
-            batch_id=batch_id,
-            requests=batch,
-            total_time=total_time,
-            success_count=sum(1 for r in batch if r.status == BatchRequestStatus.COMPLETED),
-            failed_count=sum(1 for r in batch if r.status == BatchRequestStatus.FAILED),
-        )
-        self._results[batch_id] = batch_result
 
         logger.debug(f"批处理完成: {len(batch)} 个请求, 耗时 {total_time:.3f}s")
 
