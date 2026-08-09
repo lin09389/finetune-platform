@@ -11,7 +11,7 @@ const test = require('node:test');
 const { WebSocketServer } = require('ws');
 
 const { CodingAgentHost, PI_RUNTIME_ADAPTER_FACTS_KEY } = require('../pi-runtime/dist/coding-agent-host');
-const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
+const { MAX_INLINE_TEXT_BYTES, decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
 const { computePlatformManifestDigest } = require('../pi-runtime/dist/platform-resource-loader');
 
 const workerPath = path.join(__dirname, '..', 'pi-runtime', 'dist', 'worker.js');
@@ -390,6 +390,38 @@ test('coding-agent session reuses one AgentSession and store across turns while 
   assert.deepEqual(hostB.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
 });
 
+test('coding-agent host permits individually legal historical messages whose aggregate exceeds the inline budget', async () => {
+  const requests = [];
+  let host;
+  let responseNumber = 0;
+  host = new CodingAgentHost((outbound) => {
+    if (outbound.type !== 'model.sample') return;
+    requests.push(outbound.payload.request);
+    responseNumber += 1;
+    host.handleFrame(completionFor(outbound.payload.request, `history-response-${responseNumber}`));
+  }, () => {});
+
+  try {
+    for (let index = 0; index < 4; index += 1) {
+      await host.start(startFrameValue({
+        operationId: `history-operation-${index}`,
+        turnId: `history-turn-${index}`,
+        promptText: `${index}:${'h'.repeat(20 * 1024)}`,
+      }));
+    }
+
+    const request = requests.at(-1);
+    assert.ok(request);
+    assert.ok(Buffer.byteLength(JSON.stringify(request.messages), 'utf8') > MAX_INLINE_TEXT_BYTES);
+    assert.ok(request.messages.every((message) => (
+      Buffer.byteLength(JSON.stringify(message), 'utf8') <= MAX_INLINE_TEXT_BYTES
+    )));
+    assert.equal(requests.length, 4);
+  } finally {
+    await host.close();
+  }
+});
+
 test('coding-agent host composes trusted resources into the native model request and rejects resource drift', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'pi-host-resources-'));
   const secret = 'host-resource-secret-must-not-leak';
@@ -453,20 +485,15 @@ test('coding-agent host rejects a multi-resource UTF-8 message over the frozen w
   const root = await mkdtemp(path.join(tmpdir(), 'pi-host-budget-'));
   const secret = 'budget-resource-secret-must-not-leak';
   try {
-    await mkdir(path.join(root, 'skills', 'budget'), { recursive: true });
-    const context = Buffer.alloc(8 * 1024, 'c');
-    const append = Buffer.alloc(8 * 1024, 'a');
-    const skillHeader = Buffer.from('---\nname: budget-skill\ndescription: bounded\n---\n', 'utf8');
-    const skill = Buffer.concat([skillHeader, Buffer.alloc(8 * 1024 - skillHeader.byteLength, 's')]);
-    await writeFile(path.join(root, 'context.md'), context);
-    await writeFile(path.join(root, 'append.md'), append);
-    await writeFile(path.join(root, 'skills', 'budget', 'SKILL.md'), skill);
+    const resources = [];
+    for (let index = 0; index < 128; index += 1) {
+      const canonicalReference = `${'😀'.repeat(62)}-${String(index).padStart(3, '0')}.md`;
+      const content = Buffer.alloc(256, 97 + (index % 26));
+      await writeFile(path.join(root, canonicalReference), content);
+      resources.push(resourceEntry('context', canonicalReference, content, index, 'workspace'));
+    }
     await writeFile(path.join(root, 'secret.txt'), secret, 'utf8');
-    const resources = resourceManifest([
-      resourceEntry('context', 'context.md', context, 0, 'workspace'),
-      resourceEntry('append_prompt', 'append.md', append, 1, 'workspace'),
-      resourceEntry('skill', 'skills/budget/SKILL.md', skill, 2, 'workspace'),
-    ]);
+    const manifest = resourceManifest(resources);
     const sent = [];
     let host;
     host = new CodingAgentHost((outbound) => {
@@ -475,17 +502,16 @@ test('coding-agent host rejects a multi-resource UTF-8 message over the frozen w
         host.handleFrame(completionFor(outbound.payload.request, 'unexpected response'));
       }
     }, () => {});
-    const oversizedPrompt = `用户 ${'界'.repeat(16_000)}`;
 
     await assert.rejects(
-      host.start(startFrameValue({ promptText: oversizedPrompt, resourceFacts: { ...resources, workspaceRoot: root } })),
+      host.start(startFrameValue({ promptText: 'resource budget probe', resourceFacts: { ...manifest, workspaceRoot: root } })),
       /coding-agent host failed/,
     );
     assert.equal(sent.some((item) => item.type === 'model.sample'), false);
     const serialized = JSON.stringify(sent);
     assert.equal(serialized.includes(secret), false);
     assert.equal(serialized.includes(root), false);
-    assert.equal(serialized.includes('界'), false);
+    assert.equal(serialized.includes('😀'), false);
     await host.close();
   } finally {
     await rm(root, { recursive: true, force: true });

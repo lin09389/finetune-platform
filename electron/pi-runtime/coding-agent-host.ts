@@ -330,9 +330,11 @@ function protocolMessageForBudget(message: Message): Record<string, unknown> {
 }
 
 function assertBrokerMessageBudget(messages: readonly Message[]): void {
-  const serialized = JSON.stringify(messages.map((message) => protocolMessageForBudget(message)));
-  if (Buffer.byteLength(serialized, "utf8") > MAX_INLINE_TEXT_BYTES) {
-    throw new Error("coding-agent model messages exceed inline byte budget");
+  for (const message of messages) {
+    const serialized = JSON.stringify(protocolMessageForBudget(message));
+    if (Buffer.byteLength(serialized, "utf8") > MAX_INLINE_TEXT_BYTES) {
+      throw new Error("coding-agent model message exceeds inline byte budget");
+    }
   }
 }
 
