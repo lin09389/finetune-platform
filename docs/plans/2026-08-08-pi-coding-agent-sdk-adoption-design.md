@@ -64,8 +64,10 @@ used directly; no upstream source is copied.
 
 ```mermaid
 flowchart TD
-    UI["Electron Workbench"] --> WS["agent.client.v2"]
-    WS --> HOST["TypeScript Agent Host"]
+    UI["Electron Workbench"] --> CLIENT["Public agent.client.v2"]
+    CLIENT --> PYCLIENT["Python Client Gateway during Tasks 14–19"]
+    PYCLIENT --> STORE["Python single-writer Agent journal · snapshots · outbox"]
+    STORE --> HOST["Supervised TypeScript Pi Host"]
     HOST --> SESSION["Pi Coding Agent AgentSession"]
     SESSION --> RES["Trusted Resource Adapter"]
     RES --> PROMPT["Pi prompt assembly · context · templates · Skills"]
@@ -75,10 +77,15 @@ flowchart TD
     MODEL --> PYMODEL["Python Model Broker"]
     TOOLS --> GATEWAY["Python Canonical Tool Gateway"]
     GATEWAY --> POLICY["Workspace · policy · HITL · mutation ledger"]
-    HOST --> STORE["Single-writer Agent journal · snapshots · outbox"]
     PYMODEL --> CAP["Models · secrets · cloud/local inference"]
     POLICY --> CAP2["Files · commands · artifacts · tests"]
 ```
+
+`agent.client.v2` is never mounted on the private loopback
+`agent.pi.runtime.v1` Worker router. During Tasks 14–19 Python terminates the
+public client connection and remains the sole Agent-store writer. Task 20 moves
+the same protocol and store ownership together to the TypeScript host after
+stopping Python; it does not run two listeners or two writers.
 
 ## Ownership boundaries
 
@@ -90,9 +97,9 @@ host paths, process spawning, approval authority, or durable application state.
 The platform initially keeps SQLite as the sole durable fact source. Pi
 `SessionManager.inMemory()` is used behind a persistence adapter; normalized Pi
 session entries and snapshot candidates are committed through the existing
-runtime UnitOfWork. Pi JSONL is disabled. Task 17 may transfer the same Agent
-store to a TypeScript exclusive writer, but it does not introduce a second
-store.
+runtime UnitOfWork. Pi JSONL is disabled. Task 19 proves a TypeScript store only
+against disposable databases; Task 20 may transfer the same live Agent store
+behind an exclusive-writer lease, but it does not introduce a second store.
 
 Python owns provider/model resolution and streams through `model_broker.py`.
 The SDK receives a model-runtime adapter that implements sampling over
@@ -138,8 +145,10 @@ immutable scope and no nested delegation.
 - Tool/approval unknown outcome: keep the existing manual-review semantics.
 - Host restart: restore from the platform snapshot/journal, rebuild an in-memory
   Pi session, and replay only safe accepted commands.
-- Before default cutover, rollback selects the Task 8 Pi Core provider. After
-  DeepAgents removal, rollback uses the preserved Git tag and database backup.
+- During Tasks 14–15, rollback restores the accepted Task 13 Python-hosted SDK
+  authority and legacy Agent SSE revision; it does not select Pi Core or
+  DeepAgents for an explicit Pi Session. Task 17 and later rollback uses the
+  matching preserved Git revision and verified database backup.
 - During writer transfer, stop the old writer, back up, acquire the exclusive
   lease, replay/verify, then start the new writer. Dual writers are forbidden.
 

@@ -23,13 +23,14 @@ A later Agent-only TypeScript control-plane migration is governed separately by 
 Use two versioned bidirectional WebSocket protocols:
 
 - `agent.pi.runtime.v1` between Python and the Pi worker;
-- `agent.client.v2` between Python and Workbench.
+- `agent.client.v2` initially between Python and Workbench, then between the
+  TypeScript Agent host and Workbench only after ADR-0016's exclusive handoff.
 
 Use append-only SQLite runtime events plus periodic snapshots. Do not use Pi JSONL sessions as a second fact source.
 
 All Pi tools are generated adapters over the Canonical Tool Gateway. Pi built-in filesystem, shell, extension, and package execution paths are disabled in production.
 
-The first and final migrated product mode is Build. Train/Hybrid task creation is temporarily disabled. Old Agent sessions and LangGraph checkpoints are backed up and cleared at final cutover. No frontend or session compatibility shim is retained.
+The first and final migrated product mode is Build. Train/Hybrid task creation is temporarily disabled. Old Agent sessions and LangGraph checkpoints are backed up and cleared at final cutover. No frontend or session compatibility shim is retained after Task 17; Tasks 14–16 may keep dormant rollback code until acceptance.
 
 ## Consequences
 
@@ -101,6 +102,8 @@ Rejected because it couples this runtime replacement to mature Tool Gateway, Wor
 - ADR-0011 remains Accepted until the final acceptance record authorizes this ADR to become Accepted.
 - ADR-0016 remains Proposed and post-cutover; accepting this ADR does not transfer Agent journal ownership to TypeScript.
 - ADR-0017 supersedes this ADR's Pi Core-only session-host detail if its SDK gate passes; the provider/tool/security and single-writer guardrails remain in force.
+- ADR-0019 governs the separate public `agent.client.v2` and private
+  `agent.pi.runtime.v1` transport boundaries.
 
 ## References
 
@@ -111,5 +114,6 @@ Rejected because it couples this runtime replacement to mature Tool Gateway, Wor
 - `docs/adr/0013-use-typed-work-units-for-controlled-build-orchestration.md`
 - `docs/adr/0016-migrate-agent-control-plane-to-typescript.md`
 - `docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md`
+- `docs/adr/0019-separate-public-agent-client-and-private-pi-worker-transports.md`
 - `pi/packages/agent/src/agent-loop.ts`
 - `pi/packages/coding-agent/src/core/sdk.ts`

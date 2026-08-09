@@ -72,6 +72,9 @@ Rejected. Ordering, idempotency, terminal status, approval, and outbox facts wou
 - Preserves ADR-0012's separation between platform capability authority and model tool choice, but ADR-0017 retires its active Goal/Phase/WorkUnit control for new Pi Build sessions.
 - Preserves historical ADR-0013 facts as read-only migration data; it does not port typed WorkUnit authority to the TypeScript Pi host.
 - Depends on the SDK boundary and resource restrictions in ADR-0017.
+- Preserves ADR-0019's public/private transport split. Task 20 transfers the
+  public listener together with the exclusive Agent-store writer; it does not
+  move or merge the private Pi Worker protocol.
 - This ADR becomes Accepted only after Task 20 acceptance evidence is recorded.
 
 ## References
@@ -80,3 +83,4 @@ Rejected. Ordering, idempotency, terminal status, approval, and outbox facts wou
 - `docs/plans/2026-08-01-pi-agent-runtime-rewrite-design.md`
 - `docs/adr/0015-replace-deepagents-with-pi-runtime.md`
 - `docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md`
+- `docs/adr/0019-separate-public-agent-client-and-private-pi-worker-transports.md`

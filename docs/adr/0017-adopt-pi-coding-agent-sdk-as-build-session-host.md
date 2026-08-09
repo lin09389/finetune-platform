@@ -101,6 +101,8 @@ Rejected by ADR-0015 and the completed Pi feasibility/runtime work.
 - ADR-0015 and ADR-0016 remain Proposed until their respective acceptance
   gates; this ADR supersedes ADR-0015's rejection of the Pi Coding Agent SDK
   and ADR-0016's requirement to port Goal/Phase/WorkUnit orchestration.
+- ADR-0019 governs the Workbench connection and keeps it separate from the
+  private Pi Worker transport used by this SDK host.
 
 ## References
 
@@ -109,5 +111,6 @@ Rejected by ADR-0015 and the completed Pi feasibility/runtime work.
 - `docs/plans/2026-08-01-pi-agent-runtime-rewrite.md`
 - `docs/adr/0015-replace-deepagents-with-pi-runtime.md`
 - `docs/adr/0016-migrate-agent-control-plane-to-typescript.md`
+- `docs/adr/0019-separate-public-agent-client-and-private-pi-worker-transports.md`
 - `pi/packages/coding-agent/src/index.ts`
 - `pi/packages/coding-agent/src/core/sdk.ts`

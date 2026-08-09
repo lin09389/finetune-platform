@@ -34,6 +34,14 @@
 - New Pi Build sessions do not activate platform Goal/Phase/WorkUnit or legacy
   async-subagent decision paths. Historical records remain read-only until the
   cutover backup/clear step.
+- The Task 14–20 section was recalibrated after Task 13 against the current
+  repository layout. Public `agent.client.v2` and private
+  `agent.pi.runtime.v1` are separate transports under ADR-0019.
+- Tasks 14–15 do not delete the legacy Agent SSE rollback path. Task 16 is the
+  acceptance gate; Task 17 atomically clears old Agent state and removes Agent
+  SSE. Unrelated Training/evaluation streams are not in scope.
+- Never use broad staging commands that could capture the untracked `pi/`
+  reference checkout or unrelated local review documents.
 - Every task starts with failing tests, uses focused validation, runs precise
   Ruff/TypeScript checks and `git diff --check`, and ends with one atomic commit.
 - Do not proceed past a gate with a failed or skipped required check.
@@ -559,75 +567,173 @@ session-tree, lease, approval, and resource-manifest facts remain unchanged.
 
 **Files:**
 - Create: `server/agent_runtime/client_protocol.py`
-- Modify: `server/api/agent_sessions.py`
-- Modify: `server/agent_runtime/websocket.py`
-- Create: `client/src/agent/runtime/piClientProtocol.ts`
-- Test: `server/tests/test_agent_client_v2.py`
+- Create: `server/agent_runtime/client_gateway.py`
+- Create: `server/api/agent_client.py`
+- Create: `server/core/migrations/020_agent_client_protocol.sql`
+- Create: `server/agent_runtime/fixtures/agent.client.v2.golden.json`
+- Modify: `server/agent_runtime/repository.py`
+- Modify: `server/apps/routers.py`
+- Create: `client/src/services/agentClientApi.ts`
+- Create: `client/src/agent/protocol/piClientProtocol.ts`
+- Create: `client/src/agent/transport/piClientTransport.ts`
+- Test: `server/tests/test_agent_client_protocol.py`
+- Test: `server/tests/test_agent_client_websocket.py`
 - Test: `client/src/test/piClientProtocol.test.ts`
 
-**Step 1: Freeze strict server/client fixtures**
+Do not modify `server/agent_runtime/websocket.py` in this task. It is the
+loopback-only, Runtime-Token-authenticated `agent.pi.runtime.v1` Worker
+transport. `agent.client.v2` is a separate public product boundary with a
+different peer, credential, rate limit, lifecycle, and eventual owner.
 
-Define session snapshot, ordered event batch, ack/resync, prompt, approval,
-steering, follow-up, cancel, tree/branch, compaction, diagnostics, and terminal
-frames. Enforce byte limits, safe integers, UTC timestamps, unknown-field
-rejection, sequence gaps, and secret/path redaction in Python and TypeScript.
+**Step 1: Write failing cross-language contract tests**
 
-**Step 2: Add one bidirectional WebSocket**
+Create a single shared golden fixture covering client hello, heartbeat, ordered
+batch acknowledgement, resync, command envelopes, authoritative snapshots,
+ordered event batches, command receipts, backpressure, and terminal frames.
+Commands cover session creation/binding, prompt, approval, steering,
+follow-up, cancellation, branch, compaction, and diagnostics.
 
-Authenticate and bind it to one user/session/Workspace. Persist commands before
-acknowledgement, apply bounded backpressure, support reconnect/resync from last
-sequence, and prohibit renderer access to runtime tokens or capability-service
-credentials.
+Python and TypeScript must accept and reject the same valid and invalid cases.
+Enforce UTF-8 byte limits before JSON parsing, safe integers, UTC timestamps,
+exact user/Session/Workspace correlation, and credential/private-path
+redaction. Unknown versions, frame types, command kinds, and fields fail
+closed.
 
-**Step 3: Run differential parity and commit**
+**Step 2: Add the durable client command boundary**
+
+Write migration tests first, then add `agent_client_tickets` and
+`agent_client_commands`. Store only ticket digests and exact identity/scope
+facts. Persist command id, idempotency key, payload digest, state, and a bounded
+public receipt.
+
+Reuse `agent_runtime_workbench_projection` as the authoritative snapshot and
+the retained `agent_runtime_public_outbox` sequence as the client-safe append
+log. Existing outbox delivery status is publisher bookkeeping, not client ACK
+authority. Reconnect must be able to read previously delivered rows by
+sequence; do not create a second event journal.
+
+**Step 3: Add a one-time WebSocket ticket**
+
+Add an authenticated REST endpoint that issues a short-lived, single-use
+ticket for either an existing Session or a Build-session creation intent. The
+browser sends the opaque ticket in the WebSocket subprotocol header alongside
+`agent.client.v2`; never place JWTs, Runtime Tokens, or tickets in a URL. Reject
+replay, expiry, cross-user, cross-Session, and cross-Workspace use, and
+rate-limit ticket issue and connection attempts.
+
+**Step 4: Implement the Python client gateway**
+
+Mount a new `api.agent_client` router through `server/apps/routers.py`. Keep the
+router thin; `client_gateway.py` owns connection state, command dispatch,
+bounded queues, and resync. Dispatch to existing Session, Pi, approval,
+intervention, cancellation, tree, compaction, and diagnostics services rather
+than reimplementing their state machines.
+
+For every command, validate scope, durably begin or recover its receipt, invoke
+the existing idempotent domain operation with the same command id, commit the
+domain fact, durably complete the receipt, and only then acknowledge. A crash
+after domain commit but before acknowledgement must not apply the operation
+twice. A creation-intent connection may create one Session and then becomes
+permanently bound to that Session and Workspace for its socket generation.
+
+**Step 5: Add ordered delivery, acknowledgement, and resync**
+
+Send one authoritative snapshot followed by bounded ordered event batches.
+Track an in-memory per-connection acknowledgement window for backpressure, but
+never treat it as domain authority. A gap, invalid cursor, queue overflow, or
+projection digest mismatch stops incremental delivery and requires a full
+snapshot resync. Reject stale socket generations and close slow consumers with
+a stable recoverable diagnostic.
+
+**Step 6: Implement the strict client protocol and transport**
+
+`piClientProtocol.ts` mirrors Python validation. `piClientTransport.ts` obtains
+a ticket through `agentClientApi.ts`, owns one WebSocket generation, sends
+commands with stable idempotency keys, applies bounded reconnect backoff, and
+exposes snapshot/batch/receipt callbacks. It does not yet replace
+`agentTransport.ts` or switch the Workbench; that occurs in Task 15 so the old
+SSE path remains a tested rollback until UI parity.
+
+**Step 7: Run focused and compatibility verification**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest server\tests\test_agent_client_v2.py -q
+.\.venv\Scripts\python.exe -m pytest server\tests\test_agent_client_protocol.py server\tests\test_agent_client_websocket.py server\tests\test_agent_runtime_unit_of_work.py server\tests\test_agent_session_auth_optional.py server\tests\test_application_profiles.py -q
 Set-Location client
 cmd /c npx vitest run src/test/piClientProtocol.test.ts
 cmd /c npm run typecheck
 Set-Location ..
 git diff --check
-git add server/agent_runtime/client_protocol.py server/api/agent_sessions.py server/agent_runtime/websocket.py client/src/agent/runtime/piClientProtocol.ts server/tests/test_agent_client_v2.py client/src/test/piClientProtocol.test.ts
+git add server/agent_runtime/client_protocol.py server/agent_runtime/client_gateway.py server/agent_runtime/repository.py server/agent_runtime/fixtures/agent.client.v2.golden.json server/api/agent_client.py server/apps/routers.py server/core/migrations/020_agent_client_protocol.sql client/src/services/agentClientApi.ts client/src/agent/protocol/piClientProtocol.ts client/src/agent/transport/piClientTransport.ts server/tests/test_agent_client_protocol.py server/tests/test_agent_client_websocket.py client/src/test/piClientProtocol.test.ts
 git commit -m "feat(agent): add agent client v2 protocol"
 ```
 
 ### Task 15: Rebuild the Workbench around Pi session semantics
 
 **Files:**
-- Modify: `client/src/agent/AgentWorkbench.tsx`
-- Modify: `client/src/agent/runtime/AgentRuntimeProvider.tsx`
-- Modify: `client/src/agent/store/agentStore.ts`
+- Modify: `client/src/agent/workbench/AgentWorkbenchPage.tsx`
+- Modify: `client/src/agent/workbench/AgentWorkbenchShell.tsx`
+- Modify: `client/src/agent/workbench/AgentWorkbenchRoute.tsx`
+- Create: `client/src/agent/runtime/piWorkbenchRuntime.ts`
+- Create: `client/src/agent/runtime/usePiWorkbench.ts`
 - Create: `client/src/agent/components/PiSessionTimeline.tsx`
 - Create: `client/src/agent/components/PiContextStatus.tsx`
 - Create: `client/src/agent/components/PiSessionTree.tsx`
+- Create: `client/src/agent/components/PiConnectionRecovery.tsx`
 - Test: `client/src/test/PiBuildWorkbench.test.tsx`
 - Test: `client/src/test/PiBuildApproval.test.tsx`
 - Test: `client/src/test/PiBuildSteering.test.tsx`
+- Test: `client/src/test/PiBuildReconnect.test.tsx`
 
-**Step 1: Replace the old transport/store**
+**Step 1: Write reducer and reconnection failure tests**
 
-Consume only `agent.client.v2`; remove SSE/polling compatibility from the new
-Workbench. Apply snapshots plus ordered events deterministically and ignore
-stale socket generations.
+Freeze Pi Workbench fixtures for initial snapshot, ordered batches, duplicate
+batches, sequence gaps, command receipt replay, stale socket generations,
+approval resume, steering/follow-up queues, cancellation, tree restore,
+compaction, terminal delivery, and full resync. Assert that a batch is
+acknowledged only after the reducer commits it.
 
-**Step 2: Present Pi-native behavior**
+**Step 2: Build a new Pi reducer and hook**
+
+Do not keep extending the SSE-shaped `agentRuntime.ts`. Build a Pi-native state
+model around authoritative snapshots, cursor/generation, Goal and context,
+active turn, tool invocations, approvals, intervention queues, mutation/diff
+evidence, compaction, session tree, recovery state, and terminal delivery.
+
+`usePiWorkbench.ts` owns the active Session connection and deterministic command
+receipts. Ignore frames from stale generations. On gaps or digest mismatch,
+freeze incremental rendering, request a full resync, replace state from the
+snapshot, then resume.
+
+**Step 3: Rebuild the Workbench composition**
 
 Show prompt/resource/Skill provenance, context usage and compaction, queued
 steering/follow-up, approvals, tool progress, diffs/evidence, retry state,
 session tree/branch, cancellation, recovery diagnostics, and terminal delivery.
 Do not expose hidden reasoning, absolute private paths, or secrets.
 
-**Step 3: Verify and commit**
+The task composer sends prompt, approval, steering, follow-up, cancel, branch,
+and compaction commands through the single active `agent.client.v2` connection.
+Session listing and ticket creation may remain authenticated REST operations;
+there is no second active event stream for a Pi Build Session.
+
+**Step 4: Switch the Pi Build route, but retain rollback code**
+
+Route Pi Build sessions to `usePiWorkbench` and the new components. Keep the
+legacy `agentTransport.ts`, SSE decoder, and server SSE endpoints dormant and
+covered until Task 16 acceptance. Do not mix SSE events into the Pi reducer and
+do not silently fall back to SSE when the WebSocket fails.
+
+**Step 5: Verify behavior, accessibility, performance, and bundle size**
 
 ```powershell
 Set-Location client
-cmd /c npx vitest run src/test/PiBuildWorkbench.test.tsx src/test/PiBuildApproval.test.tsx src/test/PiBuildSteering.test.tsx
+cmd /c npx vitest run src/test/piClientProtocol.test.ts src/test/PiBuildWorkbench.test.tsx src/test/PiBuildApproval.test.tsx src/test/PiBuildSteering.test.tsx src/test/PiBuildReconnect.test.tsx
+cmd /c npm run lint
 cmd /c npm run typecheck
 cmd /c npm run build
 Set-Location ..
 git diff --check
-git add client/src/agent client/src/test/PiBuildWorkbench.test.tsx client/src/test/PiBuildApproval.test.tsx client/src/test/PiBuildSteering.test.tsx
+git add client/src/agent/workbench client/src/agent/runtime/piWorkbenchRuntime.ts client/src/agent/runtime/usePiWorkbench.ts client/src/agent/components/PiSessionTimeline.tsx client/src/agent/components/PiContextStatus.tsx client/src/agent/components/PiSessionTree.tsx client/src/agent/components/PiConnectionRecovery.tsx client/src/test/PiBuildWorkbench.test.tsx client/src/test/PiBuildApproval.test.tsx client/src/test/PiBuildSteering.test.tsx client/src/test/PiBuildReconnect.test.tsx
 git commit -m "feat(agent): rebuild workbench for pi sessions"
 ```
 
@@ -636,6 +742,7 @@ git commit -m "feat(agent): rebuild workbench for pi sessions"
 **Files:**
 - Create: `docs/acceptance/pi-coding-agent-sdk-cutover.md`
 - Create: `server/tests/test_pi_sdk_acceptance.py`
+- Create: `server/tests/test_agent_client_v2_acceptance.py`
 - Create: `electron/test/pi-coding-agent-product.test.js`
 - Create: `scripts/check_pi_sdk_architecture.py`
 - Modify: `.github/workflows/ci.yml`
@@ -649,17 +756,28 @@ compaction/retry/tree restore; steering/follow-up/cancel; client reconnect;
 multi-session isolation; corrupt DB/protocol/resource input; Worker crash;
 large result references; Windows utility-process startup and shutdown.
 
+Add public-client failure injection for ticket expiry/replay/cross-owner use,
+invalid subprotocol, duplicate commands, a crash between domain commit and
+command acknowledgement, duplicate and missing event batches, stale socket
+generations, reconnect races, slow-consumer backpressure, projection digest
+mismatch, authoritative resync, and terminal-state replay. Verify that the
+renderer never receives JWTs, Runtime Tokens, ticket digests, provider secrets,
+or absolute private paths.
+
 **Step 2: Add the architecture inventory**
 
 Fail CI if production Pi Build imports DeepAgents/LangGraph, activates
 Goal/Phase/WorkUnit/subagent control, calls direct Pi local operations, loads Pi
 credential/JSONL authority, or enables executable resources. Require the pinned
-SDK and Gateway adapters.
+SDK and Gateway adapters. Also fail if public client code imports or mounts the
+private `agent.pi.runtime.v1` Worker router, if the renderer uses the internal
+Runtime Token, or if Pi Build has more than one live client event transport.
 
 **Step 3: Run required acceptance**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest server\tests -k "pi_" -q
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_sdk_acceptance.py server\tests\test_agent_client_v2_acceptance.py -q
+.\.venv\Scripts\python.exe -m pytest server\tests -k "pi_ or agent_client_v2" -q
 npm run test:desktop
 Set-Location client
 cmd /c npx vitest run
@@ -671,12 +789,14 @@ git diff --check
 ```
 
 Run and record a clean Windows desktop smoke. Any required failure blocks
-cutover.
+cutover. Record exact package/runtime versions, commands, test counts, skipped
+cases, data backup/restore result, and known limitations. Focused success is
+not a production acceptance claim.
 
 **Step 4: Commit evidence**
 
 ```powershell
-git add docs/acceptance/pi-coding-agent-sdk-cutover.md server/tests/test_pi_sdk_acceptance.py electron/test/pi-coding-agent-product.test.js scripts/check_pi_sdk_architecture.py .github/workflows/ci.yml
+git add docs/acceptance/pi-coding-agent-sdk-cutover.md server/tests/test_pi_sdk_acceptance.py server/tests/test_agent_client_v2_acceptance.py electron/test/pi-coding-agent-product.test.js scripts/check_pi_sdk_architecture.py .github/workflows/ci.yml
 git commit -m "test(agent): accept pi coding agent sdk host"
 ```
 
@@ -685,10 +805,15 @@ git commit -m "test(agent): accept pi coding agent sdk host"
 **Files:**
 - Modify: `server/agent_session/runtime_contract.py`
 - Modify: `server/agent_session/repository.py`
+- Modify: `server/api/agent_sessions.py`
 - Modify: `electron/pi-runtime/worker.ts`
+- Modify: `client/src/agent/transport/agentTransport.ts`
+- Modify: `client/src/AGENTS.md`
+- Delete: `client/src/utils/agentSessionStream.ts`
 - Modify: `server/.env.example`
 - Create: `server/scripts/backup_and_clear_legacy_agent_state.py`
 - Test: `server/tests/test_pi_sdk_default_cutover.py`
+- Test: `client/src/test/PiBuildNoLegacyTransport.test.tsx`
 - Modify: `docs/adr/0015-replace-deepagents-with-pi-runtime.md`
 - Modify: `docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md`
 
@@ -697,7 +822,9 @@ git commit -m "test(agent): accept pi coding agent sdk host"
 Stop Agent writers, create a timestamped SQLite backup and manifest, clear old
 Agent sessions/checkpoints/runtime bindings only, and preserve Workspace,
 training, model, dataset, RAG, and user data. Make dry-run mandatory before
-apply.
+apply. Refuse apply while Agent prompts, runtime connections, client sockets,
+or writer leases are active. Verify the backup by opening it read-only and
+checking its manifest before deleting any row.
 
 **Step 2: Change defaults**
 
@@ -705,16 +832,28 @@ New Build sessions select Pi Coding Agent. Remove Core-only and DeepAgents
 fallback behavior. Missing SDK/runtime facts fail session creation with a safe
 diagnostic. Keep a Git/database rollback point, not a runtime dual-mode switch.
 
+Atomically make `agent.client.v2` the only Pi Build product transport. Remove
+the Agent Session SSE endpoints and query-token URL path, then remove the
+frontend SSE subscription/decoder entrypoints. Do not remove unrelated
+Training or evaluation SSE. A WebSocket failure is visible and recoverable; it
+never activates a legacy transport.
+
 **Step 3: Accept ADRs and verify**
 
 Mark ADR-0015 and ADR-0017 Accepted only after Task 16 evidence. Run clean
 desktop create/prompt/approval/restart/cancel/deliver smoke on the cleared DB.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_sdk_default_cutover.py -q
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_sdk_default_cutover.py server\tests\test_agent_client_v2_acceptance.py -q
 npm run test:desktop
+Set-Location client
+cmd /c npx vitest run src/test/PiBuildNoLegacyTransport.test.tsx src/test/PiBuildReconnect.test.tsx
+cmd /c npm run typecheck
+cmd /c npm run build
+Set-Location ..
 git diff --check
-git add server/agent_session server/.env.example electron/pi-runtime/worker.ts server/scripts/backup_and_clear_legacy_agent_state.py server/tests/test_pi_sdk_default_cutover.py docs/adr/0015-replace-deepagents-with-pi-runtime.md docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md
+git add server/agent_session server/api/agent_sessions.py server/.env.example electron/pi-runtime/worker.ts client/src/agent/transport/agentTransport.ts client/src/AGENTS.md client/src/test/PiBuildNoLegacyTransport.test.tsx server/scripts/backup_and_clear_legacy_agent_state.py server/tests/test_pi_sdk_default_cutover.py docs/adr/0015-replace-deepagents-with-pi-runtime.md docs/adr/0017-adopt-pi-coding-agent-sdk-as-build-session-host.md
+git add -u client/src/utils/agentSessionStream.ts
 git commit -m "feat(agent): make pi coding agent the build default"
 ```
 
@@ -725,32 +864,47 @@ git commit -m "feat(agent): make pi coding agent the build default"
 - Delete: `server/agent_session/deepagents_events.py`
 - Delete: `server/agent_session/deepagents_checkpoint.py`
 - Delete: DeepAgents-only tests and manifests identified by the architecture inventory
+- Create: `docs/acceptance/pi-legacy-runtime-removal-inventory.md`
 - Modify: `server/agent_session/runtime_factory.py`
 - Modify: `pyproject.toml`
 - Modify: `uv.lock`
 - Modify: generated `server/requirements*.txt` through `uv export`
 - Modify: `README.md`
 - Modify: `README_EN.md`
+- Modify: `AGENTS.md`
+- Modify: `client/src/AGENTS.md`
+- Modify: `server/agent_session/AGENTS.md`
 - Modify: `docs/architecture-reference.md`
 
 **Step 1: Remove one dependency slice at a time**
 
-Delete production DeepAgents/LangGraph paths, then inactive Goal/Phase/WorkUnit
-and legacy async-subagent execution code once no non-Agent consumer remains.
-Preserve versioned historical DTO readers only when acceptance fixtures need
-them. After each slice, run its focused tests.
+Generate a tracked architecture inventory before deleting anything. Delete
+production DeepAgents/LangGraph paths first. Delete inactive
+Goal/Phase/WorkUnit and legacy async-subagent execution code only after imports,
+application assembly, migrations, historical read APIs, and acceptance fixtures
+prove that no live consumer remains. Preserve the smallest read-only DTO and
+projection compatibility needed to inspect backups and historical evidence;
+historical compatibility must never reactivate execution.
 
 **Step 2: Regenerate dependencies**
 
 Use `uv lock` and `uv export`; never edit generated requirements manually.
+Regenerate every tracked requirements profile whose source extra changed, not
+only the all-in-one profile. Run `uv sync --frozen --extra all --extra dev`
+after lock generation to prove the lock is installable.
 Update docs to describe Pi Coding Agent SDK and the remaining Python capability
-plane accurately.
+plane accurately, including root `AGENTS.md`, subtree guidance, README badges,
+architecture reference, dependency profiles, and accepted/superseded ADRs.
 
 **Step 3: Run full acceptance and commit**
 
 ```powershell
 uv lock
 uv export --extra all --no-dev --no-hashes --format requirements-txt -o server/requirements.txt
+uv export --extra agent --extra rag --extra cua --extra modelhub --extra model-ops --no-dev --no-hashes --format requirements-txt -o server/requirements-api.txt
+uv export --extra training --extra gpu --no-dev --no-hashes --format requirements-txt -o server/requirements-training.txt
+uv export --extra inference --no-dev --no-hashes --format requirements-txt -o server/requirements-inference.txt
+uv sync --frozen --extra all --extra dev
 .\.venv\Scripts\python.exe -m pytest server\tests -m "not integration and not e2e" -q
 npm run test:desktop
 Set-Location client
@@ -760,7 +914,8 @@ cmd /c npm run build
 Set-Location ..
 .\.venv\Scripts\python.exe scripts\check_pi_sdk_architecture.py
 git diff --check
-git add -A
+git add -u server/agent_session server/tests
+git add pyproject.toml uv.lock server/requirements.txt server/requirements-api.txt server/requirements-training.txt server/requirements-inference.txt README.md README_EN.md AGENTS.md client/src/AGENTS.md server/agent_session/AGENTS.md docs/architecture-reference.md docs/acceptance/pi-legacy-runtime-removal-inventory.md
 git commit -m "refactor(agent): remove legacy agent runtimes"
 ```
 
@@ -775,19 +930,25 @@ git commit -m "refactor(agent): remove legacy agent runtimes"
 - Create: `electron/pi-runtime/store/writer-lease.ts`
 - Create: `electron/test/pi-agent-store.test.js`
 - Create: `server/tests/fixtures/pi_agent_store_parity.json`
+- Create: `server/core/migrations/021_agent_typescript_writer_lease.sql`
 - Modify: `docs/adr/0016-migrate-agent-control-plane-to-typescript.md`
 
 **Step 1: Prove read-only replay parity**
 
 Replay shared snapshots, gaps, duplicates, approvals, interventions,
 cancellation, compaction/tree facts, and unknown mutations through Python and
-TypeScript. Require byte-equivalent normalized state.
+TypeScript. Include `agent.client.v2` command receipts, ticket scope facts,
+public event cursors, projection digests, and terminal replay. Require
+byte-equivalent normalized state before enabling any TypeScript write path.
 
 **Step 2: Implement the exclusive writer**
 
 Add migrations, journal, snapshots, outbox, idempotency, failure injection, and
 a process-bound writer lease. The second writer and unsafe stale-owner recovery
-must fail closed. Test only disposable database copies.
+must fail closed. Use the repository's shared ordered SQL migration files; do
+not introduce a second schema lineage. Test writes only on disposable database
+copies. Python remains the sole production Agent writer throughout Task 19;
+the TypeScript writer is feature-gated and cannot open the live database.
 
 **Step 3: Verify and commit**
 
@@ -796,7 +957,7 @@ npm run build:pi-runtime
 node --test electron/test/pi-agent-store.test.js
 .\.venv\Scripts\python.exe -m pytest server\tests\test_agent_runtime_unit_of_work.py server\tests\test_agent_runtime_recovery.py -q
 git diff --check
-git add electron/pi-runtime/store electron/test/pi-agent-store.test.js server/tests/fixtures/pi_agent_store_parity.json docs/adr/0016-migrate-agent-control-plane-to-typescript.md
+git add electron/pi-runtime/store electron/test/pi-agent-store.test.js server/tests/fixtures/pi_agent_store_parity.json server/core/migrations/021_agent_typescript_writer_lease.sql docs/adr/0016-migrate-agent-control-plane-to-typescript.md
 git commit -m "feat(agent): add exclusive typescript agent store"
 ```
 
@@ -808,6 +969,8 @@ git commit -m "feat(agent): add exclusive typescript agent store"
 - Modify: `electron/main.js`
 - Modify: `electron/preload.js`
 - Modify: `server/apps/routers.py`
+- Modify: `server/api/agent_client.py`
+- Create: `server/agent_runtime/capability_service.py`
 - Delete: Python Agent runtime writers proven unused by inventory
 - Create: `electron/test/pi-agent-host-cutover.test.js`
 - Create: `docs/acceptance/pi-agent-host-typescript-cutover.md`
@@ -818,14 +981,34 @@ git commit -m "feat(agent): add exclusive typescript agent store"
 TypeScript may call authenticated, versioned services for model sampling,
 canonical tool execution, Workspace authorization, policy decisions, resources,
 and artifacts. Python validates every request independently. No credential or
-unrestricted path crosses the boundary.
+unrestricted path crosses the boundary. Reuse `agent.pi.runtime.v1` for the
+already-frozen model/tool operation path. Add only missing narrow capability
+operations; do not create a second general RPC surface.
 
 **Step 2: Perform the exclusive handoff**
 
-Stop Python Agent writes, back up the database, acquire the TypeScript writer
-lease, replay/verify state, then terminate `agent.client.v2` in the TypeScript
-host. Do not run both writers. Remove Python Agent writers only after the live
+Stop Python Agent and client-protocol writes, reject new tickets, drain or close
+public sockets, back up the database, acquire the TypeScript writer lease, and
+replay/verify state. Only then start the TypeScript `agent.client.v2` listener
+and expose its loopback endpoint to the renderer through narrow Electron IPC.
+The renderer still obtains a short-lived ticket from authenticated Python REST.
+At handoff, Python signs a one-time capability ticket with a process-scoped
+private key; the TypeScript host validates it with the corresponding public key
+and atomically consumes its identifier in the TypeScript-owned replay ledger.
+The public ticket wire remains opaque and unchanged. The signing key, JWTs, and
+Runtime Tokens never enter TypeScript, the renderer, a command line, or the
+Agent database.
+
+The TypeScript host reuses the exact Task 14 `agent.client.v2` fixture and
+semantics; there is no v3 protocol and no simultaneous Python listener. Session
+creation intent, command receipts, event batches, snapshots, acknowledgements,
+resync, and backpressure move as one ownership unit. Do not run both writers or
+both public WebSocket listeners. Remove Python writers only after the live
 smoke passes.
+
+Electron is the supported product host after this transfer. A web-only Agent
+profile without a supervised TypeScript host must fail closed as unavailable;
+it must not silently restart the Python listener or a legacy transport.
 
 **Step 3: Run final acceptance**
 
@@ -847,27 +1030,35 @@ git diff --check
 
 Record clean Windows install/start/restart/approval/mutation/compaction/
 steering/delivery/data-retention evidence. Mark ADR-0016 Accepted only when all
-required checks pass.
+required checks pass. Also verify endpoint discovery, one-time-ticket consume,
+old-listener refusal, writer-lease exclusivity, rollback ordering, and Python
+capability-process restart while the TypeScript host remains fail-closed.
 
 **Step 4: Commit**
 
 ```powershell
-git add -A
+git add -u server/agent_runtime
+git add electron/pi-runtime/coding-agent-host.ts electron/pi-runtime/worker.ts electron/pi-runtime/store electron/main.js electron/preload.js electron/test/pi-agent-host-cutover.test.js server/apps/routers.py server/api/agent_client.py server/agent_runtime/capability_service.py docs/acceptance/pi-agent-host-typescript-cutover.md docs/adr/0016-migrate-agent-control-plane-to-typescript.md
 git commit -m "refactor(agent): cut over to the typescript pi host"
 ```
 
 ## Final rollback policy
 
-- Before Task 17, set the host back to the accepted Task 8 Pi Core path and
-  preserve the database; do not fall back to DeepAgents for an explicit Pi
-  session.
+- Tasks 14–15 preserve the legacy Agent SSE implementation only as dormant
+  rollback code. Pi Build never silently falls back to SSE or DeepAgents.
+- Task 16 acceptance is the last gate before destructive state clearing and
+  transport removal.
 - Task 17 creates the default-cutover database backup and Git rollback point.
+- Rolling back Task 17 stops all Agent writers/listeners, restores the verified
+  backup and matching Git revision, then restarts the old stack. It is not a
+  runtime toggle.
 - Task 18 removal is reverted only from that rollback point, never through a
   mixed runtime.
 - Before Task 20, Python remains the sole Agent-store writer.
-- Task 20 stops Python, backs up, acquires the TypeScript lease, and verifies
-  replay before accepting traffic. Rollback stops TypeScript before restoring
-  Python ownership and the backup.
+- Task 20 stops the Python client listener and writer, backs up, acquires the
+  TypeScript lease, verifies replay, then opens the TypeScript listener. A
+  rollback closes TypeScript first, releases/verifies its lease, restores the
+  backup and Python ownership, and only then reopens Python traffic.
 - The untracked `pi/` checkout is never part of rollback or release artifacts.
 
 ## Deferred work
