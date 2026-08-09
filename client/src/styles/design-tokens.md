@@ -8,12 +8,12 @@
 
 ### 1.1 字体族 (Font Families)
 
-| 令牌 | 值 | 用途 |
-|------|-----|------|
-| `--font-display` | Newsreader → Georgia → 系统中文衬线（Noto Serif SC / Source Han Serif SC / Songti SC / SimSun） | 页面标题、统计数值等展示性文本 |
-| `--font-sans` | Poppins → system-ui | UI 正文与控件 |
-| `--font-serif` / `--font-reading` | Lora → Georgia → 系统中文衬线 | 阅读性长文本 |
-| `--font-mono` | Geist Mono → ui-monospace | 代码、日志、终端 |
+| 令牌                              | 值                                                                                              | 用途                           |
+| --------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------ |
+| `--font-display`                  | Newsreader → Georgia → 系统中文衬线（Noto Serif SC / Source Han Serif SC / Songti SC / SimSun） | 页面标题、统计数值等展示性文本 |
+| `--font-sans`                     | Poppins → system-ui                                                                             | UI 正文与控件                  |
+| `--font-serif` / `--font-reading` | Lora → Georgia → 系统中文衬线                                                                   | 阅读性长文本                   |
+| `--font-mono`                     | Geist Mono → ui-monospace                                                                       | 代码、日志、终端               |
 
 西文字体经 `index.html` 由 Google Fonts 非阻塞加载（`display=swap`）；中文衬线依赖本地系统字体回退，不加载 web 中文字体（体积考量）。
 
@@ -99,22 +99,72 @@
 共享组件位于 `src/components/shared/`：
 
 ### 7.1 GlassCard（纸质卡片）
+
 - **用途**: 容器、面板；语义已是纸质卡片而非玻璃拟态。
 - **属性**: `intensity` ('low' | 'medium' | 'high')、`noHover`。
 
 ### 7.2 PageHeader（页面标题区）
+
 - **用途**: 页面级标题 + 图标 + 帮助提示 + 右侧操作区，全站统一标题排版（`--font-display`）。
 
 ### 7.3 StatCard（统计卡片）
+
 - **用途**: 数值统计卡；icon 40px、value 20px font-display。
 - **属性**: `tone` ('default' | 'success' | 'warning' | 'error' | 'purple' | 'cyan')，底色由 `color-mix(语义色 12%, transparent)` 派生。
 
 ### 7.4 SectionTitle（区块标题）
+
 - **用途**: 卡片内区块标题。
 - **属性**: `variant` ('body' 14px 半粗 | 'eyebrow' 小号大写字距标签)、`as` ('div' | 'span' | 'h3')。
 
 ### 7.5 MotionWrapper（动效收敛层）
+
 - **用途**: `MotionList`（容器 stagger 入场）、`MotionItem`（子项入场/退出）、`MotionPresence`（删除型列表退出动效，AnimatePresence 封装）。
 
 ### 7.6 AnimatedLayout（页面过渡容器）
+
 - **用途**: 页面级包装，提供平滑的入场和退场动画。
+
+### 7.7 EmptyState / LoadingState / StatusBadge（状态三件套）
+
+- **EmptyState**：统一空状态；`type` ∈ `default | data | search | error | network`，可选 `compact`。衍生 `DataEmpty` / `SearchEmpty` / `ErrorEmpty` / `SimpleEmpty`。
+- **LoadingState**：统一加载态；`type` ∈ `spinner | skeleton | dots | card | page`。衍生 `Spinner` / `SkeletonCard` / `SkeletonTable` / `SkeletonList` / `InlineLoading`。
+- **StatusBadge**：统一状态徽章；`status` 覆盖 success/error/warning/info/processing/running/pending/stopped/paused/cancelled/completed/failed，色值全部来自语义令牌。衍生 `TrainingStatusBadge` / `ConnectionStatusBadge`。
+
+## 8. 组件状态规范 (Component States)
+
+所有交互组件必须覆盖以下状态，且色值取自令牌而非硬编码：
+
+| 状态                 | 令牌 / 派生规则                                                                        | 视觉表现     |
+| -------------------- | -------------------------------------------------------------------------------------- | ------------ |
+| **default**          | `--bg-secondary` + `--border-color`                                                    | 静止基线     |
+| **hover**            | `--bg-hover` / `--bg-elevated` + `--border-hover` + `translateY(-1px)` + `--shadow-md` | 轻微抬升     |
+| **active/press**     | `scale(0.97~0.98)` + `--shadow-xs`                                                     | 按压回弹     |
+| **focus-visible**    | `--focus-ring`（accent 双环）或 `--shadow-focus-glow`                                  | 键盘焦点可见 |
+| **disabled**         | `opacity: 0.45` + `cursor: not-allowed` + 去除阴影/位移                                | 不可交互     |
+| **loading**          | antd `loading` 态或 `LoadingState` 组件                                                | 占位反馈     |
+| **error**            | `--error` 边框 + `--error-light` 底 + `--error` 文字                                   | 校验失败     |
+| **selected/checked** | `--accent-primary` 填充 + `--text-inverse` 文字                                        | 选中态       |
+
+### 8.1 空间状态模式（页面级）
+
+- **空数据**：`EmptyState`（非 antd `Empty` 裸用），含图标 + 标题 + 描述 + 可选主操作按钮。
+- **加载中**：`LoadingState`；列表/表格用 `skeleton`，全屏用 `page`，行内用 `spinner` + `InlineLoading`。
+- **错误**：`ErrorEmpty`（可重试）或 `Alert type="error"`；错误信息经 `extractApiErrorMessage` 归一。
+- **骨架屏**：`PageSkeleton`（页面级）、`SkeletonCard/Table/List`（区块级）。
+
+## 9. Token 命名与别名 (Aliases)
+
+### 9.1 语义别名
+
+部分令牌提供语义别名以兼容历史引用，二者等价：
+
+| 别名           | 指向                                         | 说明                                      |
+| -------------- | -------------------------------------------- | ----------------------------------------- |
+| `--text-muted` | `--muted-foreground`（= `--text-secondary`） | 组件 `.module.css` 中常用的次要文字色别名 |
+
+### 9.2 禁止事项
+
+- **禁止**引用未定义的令牌名（如历史上的 `--bg-100` / `--bg-200`）。容器底色用 `--bg-secondary`，悬停用 `--bg-elevated`。
+- **禁止**用白色 alpha（`rgba(255,255,255,…)`）假设深色主题；用 `--surface-subtle` / `--surface-muted` / `--surface-emphasis` 语义透明层。
+- **禁止**新增与 `variables.css` 漂移的静态色值；antd 种子色集中在 `theme/palette.ts`（TS 镜像层，修改须两处同步）。

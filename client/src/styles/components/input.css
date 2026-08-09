@@ -5,7 +5,7 @@
 .ant-select .ant-select-selector {
   border-radius: var(--radius-md);
   border-color: color-mix(in srgb, var(--border-color) 75%, transparent);
-  background: var(--bg-100);
+  background: var(--bg-secondary);
   transition:
     border-color 0.16s ease,
     box-shadow 0.16s ease,

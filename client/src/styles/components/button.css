@@ -31,11 +31,11 @@
 /* Default: subtle surface with warm border */
 .ant-btn-default {
   border-color: color-mix(in srgb, var(--border-color) 80%, transparent);
-  background: var(--bg-100);
+  background: var(--bg-secondary);
 }
 .ant-btn-default:hover {
   border-color: var(--border-hover);
-  background: var(--bg-200);
+  background: var(--bg-elevated);
   color: var(--text-primary);
   box-shadow: var(--shadow-sm);
   transform: translateY(-1px);
