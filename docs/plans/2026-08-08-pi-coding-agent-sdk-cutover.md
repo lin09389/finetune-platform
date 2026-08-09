@@ -516,6 +516,43 @@ git add server/agent_session server/tests/test_pi_single_session_authority.py se
 git commit -m "refactor(agent): make pi session the build control authority"
 ```
 
+**Main-thread integration record (2026-08-10):** Task 13 was integrated into
+`master` as `dd79c06`, followed by the fail-closed recovery correction
+`4532289`. New Pi Build prompts already branched before the legacy bounded Goal
+Planner; this task froze that production boundary and closed the remaining
+secondary entrypoints. Detached prompt dispatch, restart recovery, execution
+and phase event replay, WorkUnit reconciliation, and async-subagent recovery
+now refuse legacy control whenever the persisted runtime provider is Pi or
+invalid. Historical Goal/Phase/WorkUnit/subtask facts remain queryable and are
+not rewritten.
+
+Pi runtime contracts no longer carry legacy phase/WorkUnit authority or
+delegation prompts/catalog entries, and the DeepAgents factory still rejects
+an explicit Pi contract. The Pi Gateway ignores historical
+`phase_tool_projection` and no longer accepts the caller-oriented
+`pi_allowed_tools` fallback; only the server-owned Pi/Gateway projection or the
+safe read-only default can select tools. DeepAgents sessions retain their
+existing Goal, Phase, WorkUnit, and subagent behavior. No Pi-native subagent
+replacement was introduced.
+
+Main-thread verification passed:
+
+- Task 13 authority/readonly tests: 17 passed.
+- Goal/Phase/WorkUnit plus Pi recovery and managed-tool suite: 130 passed.
+- All `test_pi_*.py`: 240 passed, 2 skipped. The skips are the existing Windows
+  link-capability and TypeScript parity-compiler cases.
+- DeepAgents rollback, Goal/Phase/WorkUnit, subagent, permission, and tool
+  binding suite: 284 passed.
+- Exact changed-file Ruff, Python byte compilation, and `git diff --check`
+  passed.
+
+No frontend, Electron, Docker, or full backend suite was run because Task 13
+changes only the server-side Agent/Pi authority boundary. No dependency or
+lockfile changed, nothing was pushed, and the untracked `pi/` checkout and
+`docs/performance-review-2026-08-08.md` were not staged. Rollback requires
+reverting `4532289` and then `dd79c06`; Task 12 journal, snapshot, compaction,
+session-tree, lease, approval, and resource-manifest facts remain unchanged.
+
 ## Milestone 5 — Client protocol, Workbench, and default cutover
 
 ### Task 14: Implement the incompatible `agent.client.v2` boundary
