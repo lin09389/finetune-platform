@@ -56,12 +56,12 @@ function turn(tools = []) {
   };
 }
 
-function frame(type, sequence, correlationId, payload, operationId = 'operation-1') {
+function frameForSession(sessionId, type, sequence, correlationId, payload, operationId = 'operation-1') {
   return decodeFrame(encodeFrame({
     schema_version: 'agent.pi.runtime.v1',
     frame_id: `python-${sequence}-${type}`,
     correlation_id: correlationId,
-    session_id: 'session-1',
+    session_id: sessionId,
     operation_id: operationId,
     sequence,
     type,
@@ -70,8 +70,12 @@ function frame(type, sequence, correlationId, payload, operationId = 'operation-
   }));
 }
 
+function frame(type, sequence, correlationId, payload, operationId = 'operation-1') {
+  return frameForSession('session-1', type, sequence, correlationId, payload, operationId);
+}
+
 function completionFor(request, text = 'broker response') {
-  return frame('model.completion', request.sequence + 1, request.request_id, {
+  return frameForSession(request.session_id, 'model.completion', request.sequence + 1, request.request_id, {
     completion: {
       contract_kind: 'result',
       request_id: request.request_id,
@@ -92,11 +96,11 @@ function completionFor(request, text = 'broker response') {
       },
       completed_at: NOW,
     },
-  });
+  }, request.operation_id);
 }
 
 function completionWithTool(request) {
-  return frame('model.completion', request.sequence + 1, request.request_id, {
+  return frameForSession(request.session_id, 'model.completion', request.sequence + 1, request.request_id, {
     completion: {
       contract_kind: 'result',
       request_id: request.request_id,
@@ -110,11 +114,26 @@ function completionWithTool(request) {
       usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
       completed_at: NOW,
     },
-  });
+  }, request.operation_id);
+}
+
+function startFrameValue({
+  sessionId = 'session-1',
+  operationId = 'operation-1',
+  turnId = 'turn-1',
+  promptText = 'hello',
+  tools = [],
+} = {}) {
+  const value = turn(tools);
+  value.session_id = sessionId;
+  value.operation_id = operationId;
+  value.turn_id = turnId;
+  value.prompt_text = promptText;
+  return frameForSession(sessionId, 'runtime.start_turn', 0, turnId, { turn: value }, operationId);
 }
 
 function startFrame(tools = []) {
-  return frame('runtime.start_turn', 0, 'turn-1', { turn: turn(tools) });
+  return startFrameValue({ tools });
 }
 
 function cancelFrameValue({ correlationId = 'turn-1', operationId = 'cancel-operation-1', targetOperationId = 'operation-1' } = {}) {
@@ -289,6 +308,9 @@ test('coding-agent host uses one published AgentSession and disposes its platfor
   const manager = host.getSessionManager();
   assert.equal(manager.getSessionFile(), undefined);
   assert.ok(journal.length >= 0);
+  assert.deepEqual(host.getDisposeCounts(), { agentSession: 0, platformStore: 0 });
+
+  await host.close();
   assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
 
   // A disposed observer must not remain attached to the SDK SessionManager.
@@ -296,6 +318,87 @@ test('coding-agent host uses one published AgentSession and disposes its platfor
   manager.appendMessage({ role: 'user', content: 'after close', timestamp: Date.now() });
   assert.equal(host.getJournalEntryCount(), before);
   host.dispose();
+  assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+});
+
+test('coding-agent session reuses one AgentSession and store across turns while isolating sessions', async () => {
+  const sentA = [];
+  const sentB = [];
+  let hostA;
+  let hostB;
+  hostA = new CodingAgentHost((outbound) => {
+    sentA.push(outbound);
+    if (outbound.type === 'model.sample') {
+      hostA.handleFrame(completionFor(outbound.payload.request, 'session-a-response'));
+    }
+  }, () => {});
+  await hostA.start(startFrameValue({ promptText: 'session-a-first' }));
+  const managerA = hostA.getSessionManager();
+  assert.deepEqual(hostA.getDisposeCounts(), { agentSession: 0, platformStore: 0 });
+
+  await hostA.start(startFrameValue({ operationId: 'operation-2', turnId: 'turn-2', promptText: 'session-a-second' }));
+  assert.equal(hostA.getSessionManager(), managerA);
+  const secondRequest = sentA.filter((item) => item.type === 'model.sample').at(-1).payload.request;
+  assert.ok(JSON.stringify(secondRequest.messages).includes('session-a-first'));
+  assert.ok(JSON.stringify(secondRequest.messages).includes('session-a-response'));
+  assert.ok(JSON.stringify(secondRequest.messages).includes('session-a-second'));
+
+  hostB = new CodingAgentHost((outbound) => {
+    sentB.push(outbound);
+    if (outbound.type === 'model.sample') {
+      hostB.handleFrame(completionFor(outbound.payload.request, 'session-b-response'));
+    }
+  }, () => {});
+  await hostB.start(startFrameValue({ sessionId: 'session-2', operationId: 'operation-b', turnId: 'turn-b', promptText: 'session-b-first' }));
+  assert.notEqual(hostB.getSessionManager(), managerA);
+  const firstRequestB = sentB.find((item) => item.type === 'model.sample').payload.request;
+  assert.ok(JSON.stringify(firstRequestB.messages).includes('session-b-first'));
+  assert.ok(!JSON.stringify(firstRequestB.messages).includes('session-a-first'));
+  assert.ok(!JSON.stringify(firstRequestB.messages).includes('session-a-response'));
+
+  await Promise.all([hostA.close(), hostB.close()]);
+  assert.deepEqual(hostA.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+  assert.deepEqual(hostB.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+});
+
+test('coding-agent session-scoped custom tools use the current turn operation after reuse', async () => {
+  const tool = {
+    name: 'workspace.read_file',
+    description: 'Read an approved file',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+  };
+  const sent = [];
+  const invocations = [];
+  let host;
+  let samples = 0;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type === 'model.sample') {
+      samples += 1;
+      host.handleFrame(samples === 1 || samples === 3
+        ? completionWithTool(outbound.payload.request)
+        : completionFor(outbound.payload.request, `response-${samples}`));
+    }
+    if (outbound.type === 'tool.invoke') {
+      const invocation = outbound.payload.invocation;
+      invocations.push(invocation);
+      host.handleFrame(frameForSession(invocation.session_id, 'tool.result', 3, invocation.invocation_id, {
+        result: {
+          contract_kind: 'result', invocation_id: invocation.invocation_id, tool_call_id: invocation.tool_call_id,
+          operation_id: invocation.operation_id, session_id: invocation.session_id, status: 'success',
+          inline_text: `read-${invocation.operation_id}`, output: null, result_ref: null, completed_at: NOW,
+        },
+      }, invocation.operation_id));
+    }
+  }, () => {});
+
+  await host.start(startFrameValue({ tools: [tool] }));
+  await host.start(startFrameValue({ operationId: 'operation-2', turnId: 'turn-2', tools: [tool], promptText: 'second read' }));
+  assert.equal(samples, 4);
+  assert.deepEqual(invocations.map((invocation) => invocation.operation_id), ['operation-1', 'operation-2']);
+  const secondRequest = sent.filter((item) => item.type === 'model.sample')[2].payload.request;
+  assert.ok(JSON.stringify(secondRequest.messages).includes('read-operation-1'));
+  await host.close();
   assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
 });
 
@@ -368,6 +471,7 @@ test('coding-agent host uses native steering/follow-up with durable queue identi
   ]);
   assert.equal(queueEvents[0].operation_id, 'queue-operation-1');
   assert.equal(queueEvents[1].operation_id, 'queue-operation-2');
+  await host.close();
 });
 
 test('coding-agent host cancellation validates exact correlation and emits one failed terminal frame', async () => {
@@ -387,6 +491,7 @@ test('coding-agent host cancellation validates exact correlation and emits one f
   const terminal = sent.filter((item) => item.type === 'turn.completed' || item.type === 'turn.failed');
   assert.deepEqual(terminal.map((item) => item.type), ['turn.failed']);
   assert.equal(terminal[0].payload.detail, 'cancelled');
+  await host.close();
   assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
 });
 
@@ -419,6 +524,7 @@ test('coding-agent restore cancellation closes deterministically and rejects sta
       completed_at: NOW,
     },
   })), false);
+  await host.close();
   assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
 });
 
@@ -491,7 +597,73 @@ test('coding-agent exact restore preserves inline, structured, result_ref, and e
     assert.equal(message.isError, testCase.expectedError);
     assert.equal(message.content[0].text, testCase.expectedText);
     assert.equal(sent.filter((item) => item.type === 'tool.invoke').length, 0);
+    await host.close();
     assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+  }
+});
+
+test('coding-agent exact restore replays every persisted result with a stable completed_at timestamp', async () => {
+  const cases = [
+    {
+      type: 'tool.result',
+      result: { status: 'success', inline_text: 'inline success', output: null, result_ref: null },
+    },
+    {
+      type: 'tool.result',
+      result: { status: 'success', inline_text: null, output: { value: 'structured success' }, result_ref: null },
+    },
+    {
+      type: 'tool.result',
+      result: {
+        status: 'success', inline_text: null, output: null,
+        result_ref: { ref_id: 'artifact-1', artifact_kind: 'tool_output', byte_length: 10, content_type: 'text/plain', digest_sha256: null },
+      },
+    },
+    {
+      type: 'tool.error',
+      result: { status: 'error', inline_text: null, output: null, result_ref: null, error_code: 'permission_denied', error_message: 'permission denied' },
+    },
+  ];
+
+  const replay = async (testCase) => {
+    const sent = [];
+    let host;
+    let finished = 0;
+    host = new CodingAgentHost((outbound) => {
+      sent.push(outbound);
+      if (outbound.type === 'model.sample') host.handleFrame(completionFor(outbound.payload.request));
+    }, () => { finished += 1; });
+    const restored = restoreStateFor();
+    await host.restore(frame('runtime.restore', 0, restored.invocation.invocation_id, {
+      restore_sequence: 1,
+      snapshot_ref: null,
+      pending_invocation_id: restored.invocation.invocation_id,
+      restore_state: restored.state,
+    }, 'restore-operation-1'));
+    assert.equal(host.handleFrame(frame(testCase.type, 2, restored.invocation.invocation_id, {
+      result: {
+        contract_kind: 'result',
+        invocation_id: restored.invocation.invocation_id,
+        tool_call_id: restored.invocation.tool_call_id,
+        operation_id: restored.invocation.operation_id,
+        session_id: restored.invocation.session_id,
+        ...testCase.result,
+        completed_at: NOW,
+      },
+    })), true);
+    await waitFor(() => finished === 1);
+    const persistedEntry = host.getSessionManager().getEntries().findLast((entry) => entry.type === 'message' && entry.message?.role === 'toolResult');
+    const message = persistedEntry.message;
+    await host.close();
+    return message;
+  };
+
+  for (const testCase of cases) {
+    const first = await replay(testCase);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = await replay(testCase);
+    assert.deepEqual(second, first);
+    assert.equal(first.timestamp, Date.parse(NOW));
   }
 });
 
@@ -691,6 +863,151 @@ test('explicit coding-agent worker runs the real AgentSession composition for a 
   await once(child, 'exit');
 });
 
+test('coding-agent worker reuses one session host across turns and rejects cross-session close/frame races', async (t) => {
+  let completed = 0;
+  let secondRequest;
+  let sentCrossSessionFrame = false;
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  server.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const value = JSON.parse(raw.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify(handshakeAccepted()));
+        setTimeout(() => socket.send(JSON.stringify(startFrameValue({ promptText: 'first session prompt' }))), 10);
+      } else if (value.type === 'model.sample') {
+        if (value.payload.request.operation_id === 'operation-1' && !sentCrossSessionFrame) {
+          sentCrossSessionFrame = true;
+          socket.send(JSON.stringify(startFrameValue({ sessionId: 'session-2', operationId: 'operation-other', turnId: 'turn-other', promptText: 'must not run' })));
+        } else {
+          secondRequest = value.payload.request;
+        }
+        socket.send(JSON.stringify(completionFor(value.payload.request, 'first response')));
+      } else if (value.type === 'turn.completed') {
+        completed += 1;
+        if (completed === 1) {
+          socket.send(JSON.stringify(startFrameValue({ operationId: 'operation-2', turnId: 'turn-2', promptText: 'second session prompt' })));
+        } else if (completed === 2) {
+          socket.send(JSON.stringify(frameForSession('session-2', 'tool.result', 2, 'stale-invocation', {
+            result: {
+              contract_kind: 'result', invocation_id: 'stale-invocation', tool_call_id: 'stale-call',
+              operation_id: 'stale-operation', session_id: 'session-2', status: 'success',
+              inline_text: 'stale', output: null, result_ref: null, completed_at: NOW,
+            },
+          }, 'stale-operation')));
+          socket.send(JSON.stringify(frame('runtime.close_session', 3, 'turn-2', { reason: 'closed' }, 'close-operation')));
+          socket.send(JSON.stringify(frame('runtime.close_session', 4, 'session-1', { reason: 'closed' }, 'close-operation')));
+        }
+      }
+    });
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
+    PI_SESSION_HOST: 'coding-agent',
+  });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  await child.waitStatus((value) => value.type === 'ready');
+  await child.waitStatus((value) => value.type === 'rejected' && value.code === 'PI_RUNTIME_TURN_BUSY');
+  await child.waitStatus((value) => value.type === 'rejected' && value.code === 'PI_RUNTIME_SESSION_FRAME_REJECTED');
+  await child.waitStatus((value) => value.type === 'rejected' && value.code === 'PI_RUNTIME_CLOSE_REJECTED');
+  child.stdin.write('{"type":"close"}\n');
+  await child.waitStatus((value) => value.type === 'stopped');
+  assert.equal(completed, 2);
+  assert.ok(secondRequest);
+  assert.ok(JSON.stringify(secondRequest.messages).includes('first session prompt'));
+  assert.ok(JSON.stringify(secondRequest.messages).includes('first response'));
+  assert.ok(JSON.stringify(secondRequest.messages).includes('second session prompt'));
+  await once(child, 'exit');
+});
+
+test('coding-agent worker disposes session hosts on disconnect before reconnecting', async (t) => {
+  let connections = 0;
+  let firstCompleted = false;
+  let secondCompleted = false;
+  let secondRequest;
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  server.on('connection', (socket) => {
+    connections += 1;
+    const connection = connections;
+    socket.on('message', (raw) => {
+      const value = JSON.parse(raw.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify(handshakeAccepted()));
+        if (connection === 1) {
+          setTimeout(() => socket.send(JSON.stringify(startFrameValue({ promptText: 'before disconnect' }))), 10);
+        } else {
+          setTimeout(() => socket.send(JSON.stringify(startFrameValue({ operationId: 'operation-after-disconnect', turnId: 'turn-after-disconnect', promptText: 'after disconnect' }))), 60);
+        }
+      } else if (value.type === 'model.sample') {
+        if (connection === 2) secondRequest = value.payload.request;
+        socket.send(JSON.stringify(completionFor(value.payload.request, connection === 1 ? 'first response' : 'second response')));
+      } else if (value.type === 'turn.completed') {
+        if (connection === 1) {
+          firstCompleted = true;
+          socket.close();
+        } else {
+          secondCompleted = true;
+        }
+      }
+    });
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
+    PI_SESSION_HOST: 'coding-agent',
+  });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  await child.waitStatus((value) => value.type === 'ready');
+  await waitFor(() => firstCompleted && secondCompleted, 6_000);
+  assert.ok(secondRequest);
+  assert.ok(!JSON.stringify(secondRequest.messages).includes('before disconnect'));
+  assert.ok(JSON.stringify(secondRequest.messages).includes('after disconnect'));
+  child.stdin.write('{"type":"close"}\n');
+  await child.waitStatus((value) => value.type === 'stopped');
+  await once(child, 'exit');
+});
+
+test('coding-agent worker cancellation emits one failed terminal frame without completion', async (t) => {
+  let sampled = false;
+  let failed = false;
+  let completed = false;
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  server.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const value = JSON.parse(raw.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify(handshakeAccepted()));
+        setTimeout(() => socket.send(JSON.stringify(startFrame())), 10);
+      } else if (value.type === 'model.sample' && !sampled) {
+        sampled = true;
+        socket.send(JSON.stringify(frame('runtime.cancel', 1, 'turn-1', {
+          cancel: {
+            contract_kind: 'command', operation_id: 'cancel-operation-1', session_id: 'session-1',
+            target_operation_id: 'operation-1', reason: 'user', idempotency_key: 'cancel:cancel-operation-1', requested_at: NOW,
+          },
+        }, 'cancel-operation-1')));
+      } else if (value.type === 'turn.failed') {
+        failed = true;
+      } else if (value.type === 'turn.completed') {
+        completed = true;
+      }
+    });
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
+    PI_SESSION_HOST: 'coding-agent',
+  });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  await child.waitStatus((value) => value.type === 'ready');
+  await waitFor(() => failed, 4_000);
+  assert.equal(sampled, true);
+  assert.equal(completed, false);
+  child.stdin.write('{"type":"close"}\n');
+  await child.waitStatus((value) => value.type === 'stopped');
+  await once(child, 'exit');
+});
+
 test('coding-agent worker executes one live projected Gateway read through the Python boundary', async (t) => {
   const tool = {
     name: 'workspace.read_file',
@@ -777,6 +1094,7 @@ test('coding-agent host surfaces outbound transport rejection and never reports 
   await startFailure;
   assert.equal(sent.some((item) => item.type === 'turn.completed'), false);
   assert.equal(sent.filter((item) => item.type === 'turn.failed').length, 1);
+  await host.close();
 });
 
 test('invalid PI_SESSION_HOST fails closed before transport and never defaults to Core', async (t) => {

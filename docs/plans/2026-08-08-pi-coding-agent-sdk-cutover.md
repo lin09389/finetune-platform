@@ -296,6 +296,33 @@ cancellation command 26/26; Python websocket suite 10/10;
 `git diff --check`; and the changed-file secret/leakage scan with 0 runtime
 credential-value matches. Task 11 has not started.
 
+**Task 10 session-lifecycle follow-up (2026-08-09; this fix commit):**
+The Coding Agent host is session-scoped: one published SDK `AgentSession`,
+one in-memory `PlatformSessionStore`, and one append observer are reused for
+all sequential turns with the same persisted `session_id` and immutable model,
+tool, Workspace, approval, and resource facts. A completed turn releases only
+its runner/tool adapter; `runtime.close_session`, disconnect, shutdown, and
+failed composition perform exactly-once SDK/store disposal. The Worker keeps
+strict per-session host selection, rejects cross-session or stale frames and
+wrong close correlation, and closes every live coding-agent host before
+reconnect. Core remains the default rollback path and explicit coding-agent
+errors never fall back to Core.
+
+Exact restore now constructs a ToolResultMessage from the protocol-canonical
+`completed_at` timestamp, with strict UTC/calendar validation. Inline,
+structured, result-reference, and tool-error replays preserve the persisted
+tool identity/details/error flag, are journaled through the platform store, and
+do not regenerate a tool call. Task 10's SDK base-prompt limitation remains:
+the persisted Build prompt is not assigned to the resettable SDK state; formal
+prompt/resources/Skills injection remains Task 11.
+
+Follow-up verification passed: the combined Host/adapter/Core Worker Node
+command ran 39/39; bootstrap ran 3/3; the extended Python host/approval/
+cancellation/websocket command ran 36/36; package policy ran 8/8; precise
+Ruff, Python byte compilation, `git diff --check`, and the changed-source
+secret/leakage scan passed with 0 runtime credential-value matches. Task 11
+has not started.
+
 ### Task 11: Enable native prompt engineering, context, templates, and Skills
 
 **Files:**

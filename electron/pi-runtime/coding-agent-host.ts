@@ -1,7 +1,8 @@
 /**
- * Published Pi Coding Agent SDK host for one Python-authorized Build turn.
+ * Published Pi Coding Agent SDK host for one Python-authorized Build session.
  *
- * The host owns exactly one in-memory AgentSession for its lifetime. Python
+ * The host owns exactly one in-memory AgentSession for the active Build
+ * session. A completed turn releases only its per-turn runner; Python
  * remains the authority for model/provider facts, credentials, Workspace,
  * approval, Gateway execution, and the durable journal/outbox. This module
  * only composes the four Task 9 adapters and translates native SDK events to
@@ -12,10 +13,11 @@ import type {
   AgentSession,
   AgentSessionEvent,
   SessionManager,
+  ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
-import type { PlatformModelFact } from "./platform-model-runtime";
+import type { PlatformModelFact, PlatformModelRuntime } from "./platform-model-runtime";
 import {
   createPlatformModelRuntime,
   PLATFORM_MODEL_SCHEMA_VERSION,
@@ -193,6 +195,30 @@ function safePersistedError(value: unknown): string {
   return detail;
 }
 
+function persistedResultTimestamp(value: unknown): number {
+  const completedAt = text(value, "completed_at");
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/.exec(completedAt);
+  if (!match) {
+    throw new Error("coding-agent completed_at is invalid");
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = month === 2 ? (leap ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > daysInMonth || hour > 23 || minute > 59 || second > 59) {
+    throw new Error("coding-agent completed_at is invalid");
+  }
+  const timestamp = Date.parse(completedAt);
+  if (!Number.isFinite(timestamp)) {
+    throw new Error("coding-agent completed_at is invalid");
+  }
+  return timestamp;
+}
+
 function exactToolResultMessage(raw: Record<string, unknown>, pending: PendingRestoredInvocation): ToolResultMessage {
   const isError = raw.status !== "success";
   const output = raw.output === null || raw.output === undefined ? undefined : jsonObject(raw.output, "tool output");
@@ -230,7 +256,7 @@ function exactToolResultMessage(raw: Record<string, unknown>, pending: PendingRe
     content: [{ type: "text", text: contentText }],
     details,
     isError,
-    timestamp: Date.now(),
+    timestamp: persistedResultTimestamp(raw.completed_at),
   };
 }
 
@@ -404,6 +430,8 @@ export class CodingAgentHost {
   private store: PlatformSessionStore | null = null;
   private toolOperations: PlatformToolOperations | null = null;
   private runner: PiSessionRunner | null = null;
+  private modelRuntime: PlatformModelRuntime | null = null;
+  private sessionToolDefinitions: readonly ToolDefinition[] | null = null;
   private unsubscribe: (() => void) | undefined;
   private pendingRestore: PendingRestoredInvocation | null = null;
   private approvalId: string | null = null;
@@ -422,6 +450,7 @@ export class CodingAgentHost {
   private terminal: "completed" | "failed" | null = null;
   private agentSessionDisposeCount = 0;
   private platformStoreDisposeCount = 0;
+  private sessionSignature: string | null = null;
 
   constructor(sendFrame: SendFrame, onFinished: Finished) {
     if (typeof sendFrame !== "function" || typeof onFinished !== "function") {
@@ -453,41 +482,55 @@ export class CodingAgentHost {
 
   async start(frame: RuntimeFrame): Promise<void> {
     if (this.turn || this.disposed) throw new Error("coding-agent host is already active");
-    this.turn = parseStartTurn(frame);
+    const turn = parseStartTurn(frame);
+    this.beginTurn(turn);
     try {
-      this.initializeRun = this.initialize([]);
+      if (!this.session) {
+        this.initializeRun ??= this.initialize([], turn);
+      } else {
+        this.prepareTurn(turn);
+      }
+      if (!this.initializeRun) throw new Error("coding-agent session initialization is unavailable");
       await this.initializeRun;
       if (this.cancelled || this.disposed) throw new Error("coding-agent turn was cancelled during initialization");
-      this.emitLifecycle("turn.started", { turn_id: this.turn.turnId });
+      this.emitLifecycle("turn.started", { turn_id: turn.turnId });
       await this.flushOutbound();
-      await this.session!.prompt(this.turn.promptText);
+      await this.session!.prompt(turn.promptText);
       await this.session!.waitForIdle();
       await this.flushOutbound();
-      if (this.cancelled) this.emitTerminal("cancelled");
-      else this.emitTerminal("completed", true);
+      if (this.cancelled) {
+        this.emitTerminal("cancelled");
+        throw new Error("coding-agent turn was cancelled");
+      }
+      this.emitTerminal("completed", true);
       await this.flushOutbound();
     } catch (error) {
       if (this.turn) this.emitFailure(this.cancelled ? "cancelled" : "coding_agent_failed");
       try { await this.flushOutbound(); } catch (_transportError) { /* preserve the original turn failure */ }
+      await this.settleTurn();
+      if (!this.session) await this.close();
       throw error instanceof Error ? new Error("coding-agent host failed") : new Error("coding-agent host failed");
     } finally {
-      await this.close();
-      this.finishOnce();
+      await this.settleTurn();
+      this.finishTurnOnce();
     }
   }
 
   async restore(frame: RuntimeFrame): Promise<void> {
-    if (this.turn || this.disposed) throw new Error("coding-agent host is already active");
+    if (this.turn || this.session || this.store || this.disposed) throw new Error("coding-agent restore requires a fresh host");
     const restored = parseRestore(frame);
-    this.turn = restored.turn;
+    this.beginTurn(restored.turn);
     this.pendingRestore = restored.pending;
     try {
-      this.initializeRun = this.initialize(restored.messages);
+      this.initializeRun ??= this.initialize(restored.messages, restored.turn);
       await this.initializeRun;
       if (this.cancelled || this.disposed) throw new Error("coding-agent restore was cancelled during initialization");
     } catch (error) {
-      await this.close();
-      this.finishOnce();
+      if (!this.terminal) this.emitFailure(this.cancelled ? "cancelled" : "restore_failed");
+      try { await this.flushOutbound(); } catch (_transportError) { /* preserve the original restore failure */ }
+      await this.settleTurn();
+      if (!this.session) await this.close();
+      this.finishTurnOnce();
       throw error instanceof Error ? new Error("coding-agent restore failed") : new Error("coding-agent restore failed");
     }
   }
@@ -575,10 +618,8 @@ export class CodingAgentHost {
     if (this.cancelled || this.disposed) return;
     this.cancelled = true;
     this.pendingRestore = null;
-    this.emitTerminal("cancelled");
-    this.toolOperations?.abort();
-    void this.session?.abort().catch(() => undefined);
-    void this.close().then(() => this.finishOnce());
+    if (!this.terminal) this.emitTerminal("cancelled");
+    void this.abortCurrentTurn();
   }
 
   async close(): Promise<void> {
@@ -586,14 +627,29 @@ export class CodingAgentHost {
     this.closeRun = (async () => {
       try {
         try { await this.initializeRun; } catch (_initializeError) { /* dispose partial composition below */ }
-        if (this.session && !this.session.isIdle) await this.session.abort();
+        await this.settleTurn();
       } catch (_error) {
         // Dispose below is still deterministic when the SDK abort rejects.
       }
-      this.toolOperations?.abort();
+      this.finishTurnOnce();
       this.dispose();
     })();
     return this.closeRun;
+  }
+
+  private async settleTurn(): Promise<void> {
+    this.toolOperations?.abort();
+    try {
+      if (this.session && !this.session.isIdle) await this.session.abort();
+    } catch (_error) {
+      // A subsequent session teardown remains the final orphan-promise guard.
+    }
+  }
+
+  private async abortCurrentTurn(): Promise<void> {
+    try { await this.initializeRun; } catch (_initializeError) { /* the caller owns the failure */ }
+    await this.settleTurn();
+    this.finishTurnOnce();
   }
 
   dispose(): void {
@@ -616,9 +672,12 @@ export class CodingAgentHost {
     this.session = null;
     this.toolOperations = null;
     this.runner = null;
+    this.modelRuntime = null;
+    this.sessionToolDefinitions = null;
   }
 
   handleFrame(frame: RuntimeFrame): boolean {
+    if (!this.turn || frame.session_id !== this.turn.sessionId) return false;
     if (frame.type === "runtime.resolve_approval") return this.handleApprovalResolution(frame);
     if (frame.type === "model.delta" || frame.type === "model.completion" || frame.type === "model.error") {
       return this.runner?.handleFrame(frame) || false;
@@ -637,9 +696,101 @@ export class CodingAgentHost {
     return false;
   }
 
-  private async initialize(initialMessages: readonly JsonObject[]): Promise<void> {
-    const turn = this.requireTurn();
-    if (this.session || this.store || this.runner || this.toolOperations) throw new Error("coding-agent session was initialized twice");
+  private beginTurn(turn: TurnRecord): void {
+    if (this.turn || this.disposed) throw new Error("coding-agent host is already active");
+    if (this.store && turn.sessionId !== this.store.sessionId) {
+      throw new Error("coding-agent session correlation conflict");
+    }
+    if (this.sessionSignature && this.sessionSignature !== this.turnSignature(turn)) {
+      throw new Error("coding-agent session facts conflict");
+    }
+    this.turn = turn;
+    this.pendingRestore = null;
+    this.approvalId = null;
+    this.restoreRun = null;
+    this.outboundError = null;
+    this.cancelled = false;
+    this.finished = false;
+    this.terminal = null;
+    this.runner = null;
+    this.toolOperations = null;
+  }
+
+  private turnSignature(turn: TurnRecord): string {
+    return stableJson({
+      modelRef: turn.modelRef,
+      tools: turn.tools,
+      facts: turn.facts,
+    });
+  }
+
+  private prepareTurn(turn: TurnRecord): void {
+    if (!this.store || !this.session) throw new Error("coding-agent session is unavailable");
+    if (this.store.sessionId !== turn.sessionId) throw new Error("coding-agent session correlation conflict");
+    const signature = this.turnSignature(turn);
+    if (this.sessionSignature && this.sessionSignature !== signature) {
+      throw new Error("coding-agent session facts conflict");
+    }
+    this.sessionSignature ??= signature;
+    this.createTurnAdapters(turn);
+  }
+
+  private createTurnAdapters(turn: TurnRecord): void {
+    this.sessionSignature ??= this.turnSignature(turn);
+    this.runner = createPiSessionRunner({
+      sessionId: turn.sessionId,
+      operationId: turn.operationId,
+      turnId: turn.turnId,
+      modelRef: turn.modelRef,
+      sendFrame: (frame) => this.emitFrame(frame),
+      cancelRequest: (requestId) => {
+        void requestId;
+      },
+    });
+    this.toolOperations = new PlatformToolOperations({
+      sessionId: turn.sessionId,
+      operationId: turn.operationId,
+      turnId: turn.turnId,
+      projection: projectionFromTools(turn.tools),
+      workspace: turn.facts.workspace,
+      approval: turn.facts.approval,
+      sendFrame: (frame) => this.emitFrame(frame),
+    });
+    if (!this.modelRuntime) {
+      this.modelRuntime = createPlatformModelRuntime({
+        fact: turn.facts.model,
+        streamFn: (model, context, options) => {
+          if (!this.runner) throw new Error("coding-agent model runner is unavailable");
+          return this.runner.streamFn(model, context, options);
+        },
+      });
+    }
+    const customTools = this.toolOperations.getToolDefinitions();
+    if (customTools.length !== turn.tools.length) throw new Error("coding-agent tool projection failed closed");
+    if (!this.sessionToolDefinitions) {
+      this.sessionToolDefinitions = customTools.map((definition) => ({
+        ...definition,
+        execute: (...args: unknown[]) => {
+          const active = this.toolOperations;
+          const current = active?.getToolDefinitions().find((item) => item.name === definition.name);
+          if (!current) throw new Error("coding-agent tool operation is unavailable");
+          return (current.execute as unknown as (...parameters: unknown[]) => Promise<unknown>)(...args);
+        },
+      })) as unknown as readonly ToolDefinition[];
+    } else if (this.sessionToolDefinitions.some((definition, index) => definition.name !== customTools[index]?.name)) {
+      throw new Error("coding-agent tool projection changed across turns");
+    }
+    if (this.session) {
+      const active = this.session.getActiveToolNames();
+      if (active.length !== turn.tools.length || active.some((name, index) => name !== turn.tools[index].name)) {
+        throw new Error("coding-agent tool activation changed across turns");
+      }
+    }
+    this.activeToolNames = [...customTools.map((tool) => tool.name)];
+  }
+
+  private async initialize(initialMessages: readonly JsonObject[], turn: TurnRecord): Promise<void> {
+    if (this.session || this.store) throw new Error("coding-agent session was initialized twice");
     const sdk = await loadPiCodingAgent();
     const root = process.cwd();
     const journal = (entry: PlatformSessionJournalEntry): void => {
@@ -653,51 +804,34 @@ export class CodingAgentHost {
       operationId: turn.operationId,
       onJournalEntry: journal,
       onSnapshotCandidate: (candidate) => {
-        this.emitSnapshot(candidate);
+        const activeTurn = this.turn;
+        if (activeTurn && candidate.session_id === activeTurn.sessionId) {
+          this.emitSnapshot({ ...candidate, operation_id: activeTurn.operationId });
+        }
       },
     });
     for (const message of initialMessages) this.store.appendMessage(message as unknown as Message);
-    this.runner = createPiSessionRunner({
-      sessionId: turn.sessionId,
-      operationId: turn.operationId,
-      turnId: turn.turnId,
-      modelRef: turn.modelRef,
-      sendFrame: (frame) => this.emitFrame(frame),
-      cancelRequest: (requestId) => {
-        void requestId;
-      },
-    });
-    const modelRuntime = createPlatformModelRuntime({ fact: turn.facts.model, streamFn: this.runner.streamFn });
+    this.createTurnAdapters(turn);
     const resourceLoader = await createPlatformResourceLoader({
       workspaceRoot: root,
       platformRoot: root,
       resources: [],
     });
-    this.toolOperations = new PlatformToolOperations({
-      sessionId: turn.sessionId,
-      operationId: turn.operationId,
-      turnId: turn.turnId,
-      projection: projectionFromTools(turn.tools),
-      workspace: turn.facts.workspace,
-      approval: turn.facts.approval,
-      sendFrame: (frame) => this.emitFrame(frame),
-    });
-    const customTools = this.toolOperations.getToolDefinitions();
-    if (customTools.length !== turn.tools.length) throw new Error("coding-agent tool projection failed closed");
+    if (!this.sessionToolDefinitions || !this.modelRuntime) throw new Error("coding-agent adapters are unavailable");
     const result = await sdk.createAgentSessionFromServices({
       services: {
         cwd: root,
         agentDir: root,
-        modelRuntime: modelRuntime as unknown as import("@earendil-works/pi-coding-agent").ModelRuntime,
+        modelRuntime: this.modelRuntime as unknown as import("@earendil-works/pi-coding-agent").ModelRuntime,
         settingsManager: sdk.SettingsManager.inMemory(),
         resourceLoader,
         diagnostics: [],
       },
       sessionManager: this.store.sessionManager,
-      model: modelRuntime.model,
+      model: this.modelRuntime.model,
       noTools: "all",
       tools: turn.tools.map((tool) => text(asRecord(tool)?.name, "tool name")),
-      customTools: [...customTools],
+      customTools: [...this.sessionToolDefinitions],
     });
     this.session = result.session;
     // AgentSession.prompt() restores the SDK base prompt before each turn. The
@@ -818,8 +952,10 @@ export class CodingAgentHost {
       this.emitLifecycle("turn.started", { turn_id: turn.turnId });
       const toolResult = exactToolResultMessage(raw, pending);
       // AgentSession persists this exact message through the real
-      // SessionManager/PlatformSessionStore observer when continue() emits
-      // message_end; there is no regenerated tool call.
+      // SessionManager/PlatformSessionStore before continuing; the explicit
+      // state append lets the SDK consume the same object without regenerating
+      // the tool call.
+      store.appendMessage(toolResult as unknown as Message);
       session.agent.state.messages = [...session.agent.state.messages, toolResult];
       await session.agent.continue();
       await session.waitForIdle();
@@ -827,13 +963,13 @@ export class CodingAgentHost {
       if (this.cancelled) this.emitTerminal("cancelled");
       else this.emitTerminal(toolResult.isError ? "tool_result_error" : "completed", true);
       await this.flushOutbound();
-      await this.close();
-      this.finishOnce();
+      await this.settleTurn();
+      this.finishTurnOnce();
     })().catch(async () => {
       this.emitFailure(this.cancelled ? "cancelled" : "restore_failed");
       try { await this.flushOutbound(); } catch (_transportError) { /* preserve the original restore failure */ }
-      await this.close();
-      this.finishOnce();
+      await this.settleTurn();
+      this.finishTurnOnce();
     });
     await this.restoreRun;
   }
@@ -929,9 +1065,14 @@ export class CodingAgentHost {
     this.emitTerminal(detail);
   }
 
-  private finishOnce(): void {
+  private finishTurnOnce(): void {
     if (this.finished) return;
     this.finished = true;
+    this.pendingRestore = null;
+    this.pendingInterventions.clear();
+    this.runner = null;
+    this.toolOperations = null;
+    this.turn = null;
     this.onFinished();
   }
 }
