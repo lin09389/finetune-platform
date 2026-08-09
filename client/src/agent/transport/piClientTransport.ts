@@ -82,6 +82,8 @@ export class PiClientTransport {
   private projectionDigest: string | null = null;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private receiveChain: Promise<void> = Promise.resolve();
   private closed = false;
   private readyForCommands = false;
   private readonly pending = new Map<string, PendingCommand>();
@@ -123,8 +125,14 @@ export class PiClientTransport {
     socket.binaryType = 'arraybuffer';
     socket.onopen = () => {
       if (socket !== this.socket || this.closed || !this.generation) return;
-      this.reconnectAttempt = 0;
-      this.handlers.onConnectionChange?.('open', 0);
+      if (socket.protocol !== PI_CLIENT_PROTOCOL_VERSION) {
+        this.handlers.onProtocolError?.();
+        this.socket = null;
+        socket.close(1002, 'agent client subprotocol mismatch');
+        this.scheduleReconnect();
+        return;
+      }
+      this.handlers.onConnectionChange?.('open', this.reconnectAttempt);
       this.sendFrame({
         ...frameBase('client.hello', this.generation, this.ticketRequest.workspace_id, this.sessionId),
         payload: {
@@ -133,13 +141,22 @@ export class PiClientTransport {
           ...(this.projectionDigest ? { projection_digest: this.projectionDigest } : {}),
         },
       });
+      this.startHeartbeat();
     };
-    socket.onmessage = (event) => { void this.receive(event.data); };
+    socket.onmessage = (event) => {
+      this.receiveChain = this.receiveChain
+        .then(() => this.receive(event.data))
+        .catch(() => {
+          this.handlers.onProtocolError?.();
+          this.requestResync('invalid_cursor');
+        });
+    };
     socket.onerror = () => this.handlers.onConnectionChange?.('error', this.reconnectAttempt);
     socket.onclose = () => {
       if (socket !== this.socket) return;
       this.socket = null;
       this.readyForCommands = false;
+      this.stopHeartbeat();
       if (!this.closed) this.scheduleReconnect();
     };
   }
@@ -148,6 +165,7 @@ export class PiClientTransport {
     this.closed = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.stopHeartbeat();
     this.socket?.close(1000, 'agent client transport closed');
     this.socket = null;
     this.handlers.onConnectionChange?.('closed', this.reconnectAttempt);
@@ -215,6 +233,7 @@ export class PiClientTransport {
       this.expectedSequence = typed.payload.sequence + 1;
       this.projectionDigest = typed.payload.state_digest;
       await this.handlers.onSnapshot(typed);
+      this.reconnectAttempt = 0;
       this.readyForCommands = true;
       this.flushPending();
       return;
@@ -224,6 +243,14 @@ export class PiClientTransport {
       const pending = this.pending.get(typed.payload.command_id);
       const creationReceipt = this.sessionId === null && pending?.kind === 'session.create' && typed.session_id !== null;
       if (!creationReceipt && frame.session_id !== this.sessionId) return;
+      if (creationReceipt && typed.session_id) {
+        this.sessionId = typed.session_id;
+        this.ticketRequest = {
+          intent: 'bind',
+          workspace_id: this.ticketRequest.workspace_id,
+          session_id: typed.session_id,
+        };
+      }
       this.pending.delete(typed.payload.command_id);
       await this.handlers.onReceipt(typed);
       return;
@@ -267,6 +294,22 @@ export class PiClientTransport {
   private sendFrame(frame: PiClientFrame): void {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
     this.socket.send(encodePiClientFrame(frame));
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.generation || !this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+      this.sendFrame({
+        ...frameBase('client.heartbeat', this.generation, this.ticketRequest.workspace_id, this.sessionId),
+        payload: { heartbeat_id: newId('client-heartbeat') },
+      });
+    }, 15_000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
   }
 
   private scheduleReconnect(): void {

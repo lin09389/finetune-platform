@@ -67,6 +67,87 @@
       }
     },
     {
+      "name": "session_create_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-create", "generation": "generation-1",
+        "session_id": null, "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-create", "idempotency_key": "idem-create", "kind": "session.create", "data": {"title": "Build"}}
+      }
+    },
+    {
+      "name": "session_bind_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-bind", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-bind", "idempotency_key": "idem-bind", "kind": "session.bind", "data": {}}
+      }
+    },
+    {
+      "name": "approval_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-approval", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-approval", "idempotency_key": "idem-approval", "kind": "approval", "data": {"part_id": "part-1", "approved": true}}
+      }
+    },
+    {
+      "name": "steering_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-steering", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-steering", "idempotency_key": "idem-steering", "kind": "steering", "data": {"text": "先检查测试"}}
+      }
+    },
+    {
+      "name": "follow_up_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-followup", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-followup", "idempotency_key": "idem-followup", "kind": "follow_up", "data": {"text": "然后总结"}}
+      }
+    },
+    {
+      "name": "cancel_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-cancel", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-cancel", "idempotency_key": "idem-cancel", "kind": "cancel", "data": {"reason": "user"}}
+      }
+    },
+    {
+      "name": "branch_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-branch", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-branch", "idempotency_key": "idem-branch", "kind": "branch", "data": {"target_id": "entry-1", "summarize": true}}
+      }
+    },
+    {
+      "name": "compaction_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-compaction", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-compaction", "idempotency_key": "idem-compaction", "kind": "compaction", "data": {"custom_instructions": "保留决策"}}
+      }
+    },
+    {
+      "name": "diagnostics_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-diagnostics", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-diagnostics", "idempotency_key": "idem-diagnostics", "kind": "diagnostics", "data": {"reports": [{"sessionId": "session-1", "parseFailures": 0}]}}
+      }
+    },
+    {
       "name": "snapshot",
       "frame": {
         "schema_version": "agent.client.v2",
@@ -138,6 +219,8 @@
     {"name": "unknown_frame", "mutate": {"type": "client.future"}},
     {"name": "unknown_field", "mutate": {"unexpected": true}},
     {"name": "unsafe_integer", "mutate_payload": {"last_sequence": 9007199254740992}},
+    {"name": "hello_cursor_without_digest", "raw": "{\"schema_version\":\"agent.client.v2\",\"type\":\"client.hello\",\"frame_id\":\"f\",\"generation\":\"g\",\"session_id\":\"s\",\"workspace_id\":\"w\",\"sent_at\":\"2026-08-10T01:02:03Z\",\"payload\":{\"client_id\":\"c\",\"last_sequence\":1}}"},
+    {"name": "hello_digest_without_cursor", "raw": "{\"schema_version\":\"agent.client.v2\",\"type\":\"client.hello\",\"frame_id\":\"f\",\"generation\":\"g\",\"session_id\":\"s\",\"workspace_id\":\"w\",\"sent_at\":\"2026-08-10T01:02:03Z\",\"payload\":{\"client_id\":\"c\",\"projection_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}"},
     {"name": "nan", "raw": "{\"schema_version\":\"agent.client.v2\",\"type\":\"client.hello\",\"frame_id\":\"f\",\"generation\":\"g\",\"session_id\":\"s\",\"workspace_id\":\"w\",\"sent_at\":\"2026-08-10T01:02:03Z\",\"payload\":{\"client_id\":\"c\",\"last_sequence\":NaN}}"},
     {"name": "infinity", "raw": "{\"schema_version\":\"agent.client.v2\",\"type\":\"client.hello\",\"frame_id\":\"f\",\"generation\":\"g\",\"session_id\":\"s\",\"workspace_id\":\"w\",\"sent_at\":\"2026-08-10T01:02:03Z\",\"payload\":{\"client_id\":\"c\",\"last_sequence\":Infinity}}"}
   ]

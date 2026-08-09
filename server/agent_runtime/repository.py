@@ -391,11 +391,30 @@ class AgentRuntimeRepository:
             ).fetchone()
             if row is not None:
                 data = _decode_client_command(row)
-                persisted = tuple(data.get(key) for key in (
-                    "command_id", "idempotency_key", "command_kind", "user_id",
-                    "workspace_id", "session_id", "payload_digest",
-                ))
-                if persisted != identity:
+                identity_keys = (
+                    "command_id",
+                    "idempotency_key",
+                    "command_kind",
+                    "user_id",
+                    "workspace_id",
+                    "payload_digest",
+                )
+                persisted = tuple(data.get(key) for key in identity_keys)
+                requested = tuple(
+                    {
+                        "command_id": command_id,
+                        "idempotency_key": idempotency_key,
+                        "command_kind": command_kind,
+                        "user_id": user_id,
+                        "workspace_id": workspace_id,
+                        "payload_digest": digest,
+                    }[key]
+                    for key in identity_keys
+                )
+                session_matches = (
+                    command_kind == "session.create" and session_id is None
+                ) or data.get("session_id") == session_id
+                if persisted != requested or not session_matches:
                     raise AgentClientCommandConflict("client command identity conflict")
                 data["duplicate"] = True
                 return data
@@ -514,6 +533,63 @@ class AgentRuntimeRepository:
                 (command_id,),
             ).fetchone()
         return _decode_client_command(row) if row is not None else None
+
+    def get_session_created_by_client_command(
+        self,
+        command_id: str,
+        *,
+        user_id: str,
+        workspace_id: str,
+    ) -> dict[str, Any] | None:
+        """Find the single Session durably tagged by a client create command."""
+
+        if not command_id:
+            return None
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_sessions
+                WHERE json_extract(metadata, '$.agent_client_command_id') = ?
+                  AND json_extract(metadata, '$.user_id') = ?
+                  AND json_extract(metadata, '$.workspace.id') = ?
+                ORDER BY created_at ASC
+                LIMIT 2
+                """,
+                (command_id, user_id, workspace_id),
+            ).fetchall()
+        if len(rows) > 1:
+            raise AgentClientCommandConflict("client create command produced multiple sessions")
+        if not rows:
+            return None
+        value = dict(rows[0])
+        for field in ("metadata", "messages"):
+            if field in value:
+                value[field] = load_json(value[field], {} if field == "metadata" else [])
+        return value
+
+    def projection_digest_at(self, session_id: str, sequence: int) -> str | None:
+        """Return a projection digest only when it is proven for one sequence."""
+
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            projection = conn.execute(
+                """
+                SELECT state_digest FROM agent_runtime_workbench_projection
+                WHERE session_id = ? AND sequence = ?
+                """,
+                (session_id, int(sequence)),
+            ).fetchone()
+            if projection is not None:
+                return str(projection["state_digest"])
+            outbox = conn.execute(
+                """
+                SELECT projection_digest FROM agent_runtime_public_outbox
+                WHERE session_id = ? AND sequence = ?
+                """,
+                (session_id, int(sequence)),
+            ).fetchone()
+        if outbox is None or outbox["projection_digest"] is None:
+            return None
+        return str(outbox["projection_digest"])
 
     def accept_command(self, **kwargs: Any) -> RuntimeWriteResult:
         with self.unit_of_work() as uow:

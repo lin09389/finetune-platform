@@ -11,6 +11,10 @@ import {
 describe('agent.client.v2 shared contract', () => {
   it('accepts and normalizes every shared valid frame', () => {
     expect(new Set(golden.commands)).toEqual(new Set(PI_CLIENT_COMMAND_KINDS));
+    const commandCases = golden.valid
+      .filter((testCase) => testCase.frame.type === 'client.command')
+      .map((testCase) => (testCase.frame.payload as { kind: string }).kind);
+    expect(new Set(commandCases)).toEqual(new Set(PI_CLIENT_COMMAND_KINDS));
     for (const testCase of golden.valid) {
       const decoded = decodePiClientFrame(JSON.stringify(testCase.frame));
       expect(JSON.parse(encodePiClientFrame(decoded))).toEqual(testCase.frame);
@@ -35,20 +39,34 @@ describe('agent.client.v2 shared contract', () => {
     expect(() => decodePiClientFrame(new Uint8Array(MAX_PI_CLIENT_FRAME_BYTES + 1))).toThrow();
   });
 
-  it('fails closed on unknown command fields, unsafe numbers, credentials, and paths', () => {
+  it('allows normal auth/path discussion but rejects structural secret fields', () => {
     const frame = structuredClone(golden.valid[4]!.frame) as unknown as PiClientFrame;
     const payload = frame.payload as Record<string, unknown>;
     const data = payload.data as Record<string, unknown>;
     data.future_field = true;
     expect(() => decodePiClientFrame(JSON.stringify(frame))).toThrow();
     delete data.future_field;
-    data.content = 'C:/Users/private/.env';
-    expect(() => decodePiClientFrame(JSON.stringify(frame))).toThrow();
-    data.content = 'inspect';
+    data.content = 'Explain Authorization: Bearer authentication and C:/Users/example/project paths';
+    expect(() => decodePiClientFrame(JSON.stringify(frame))).not.toThrow();
     data.runtime_token = 'private';
     expect(() => decodePiClientFrame(JSON.stringify(frame))).toThrow();
     delete data.runtime_token;
     data.count = Number.MAX_SAFE_INTEGER + 1;
+    expect(() => decodePiClientFrame(JSON.stringify(frame))).toThrow();
+  });
+
+  it('applies the public event message limit in UTF-8 bytes', () => {
+    const event = structuredClone(golden.valid.find((testCase) => testCase.name === 'event_batch')!.frame);
+    ((event.payload as { events: Array<{ message: string }> }).events[0]!).message = '界'.repeat(3_334);
+    expect(() => decodePiClientFrame(JSON.stringify(event))).toThrow();
+  });
+
+  it.each([
+    ['receipt', 'error_code'],
+    ['terminal', 'reason_code'],
+  ] as const)('applies UTF-8 byte limits to %s status codes', (caseName, field) => {
+    const frame = structuredClone(golden.valid.find((testCase) => testCase.name === caseName)!.frame);
+    (frame.payload as Record<string, unknown>)[field] = '界'.repeat(34);
     expect(() => decodePiClientFrame(JSON.stringify(frame))).toThrow();
   });
 });

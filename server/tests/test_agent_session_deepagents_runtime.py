@@ -3191,17 +3191,20 @@ def test_create_session_metadata_cannot_pregrant_tool_trust(tmp_path: Path):
                 project_path=str(workspace),
                 metadata={
                     "orchestration_mode": "controlled",
+                    "agent_client_command_id": "attacker-command",
                     "session_tool_trust": ["execute"],
                     "deepagents_interrupt_on": False,
                     "workspace": {"path": "C:/attacker"},
                     "user_id": "attacker",
                 },
-            )
+            ),
+            client_command_id="trusted-client-command",
         )
         stored = service.repository.get_session(session.id)
         assert stored is not None
         metadata = stored["metadata"]
         assert metadata["orchestration_mode"] == "controlled"
+        assert metadata["agent_client_command_id"] == "trusted-client-command"
         assert "session_tool_trust" not in metadata
         assert "user_id" not in metadata
         assert metadata["workspace"]["path"] == str(workspace)

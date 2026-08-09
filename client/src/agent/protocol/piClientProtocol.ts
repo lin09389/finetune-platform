@@ -100,8 +100,6 @@ const COMMAND_KINDS = new Set<string>(PI_CLIENT_COMMAND_KINDS);
 const ID = /^[A-Za-z0-9._:-]{1,200}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/;
-const PRIVATE_PATH = /(?:[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\s"']+|\/(?:Users|home|var|tmp|etc)\/[^\s"']+)/i;
-const AUTHORIZATION_VALUE = /(?:authorization\s*[:=]\s*(?:bearer\s+)?\S+|\bbearer\s+[A-Za-z0-9._~+/-]{8,})/i;
 const SECRET_KEYS = new Set([
   'api_key', 'apikey', 'authorization', 'bearer', 'credential', 'password',
   'provider_secret', 'runtime_token', 'secret', 'token', 'ticket', 'ticket_digest',
@@ -162,10 +160,7 @@ function safeJson(value: unknown): void {
     if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) fail();
     return;
   }
-  if (typeof value === 'string') {
-    if (PRIVATE_PATH.test(value) || AUTHORIZATION_VALUE.test(value)) fail();
-    return;
-  }
+  if (typeof value === 'string') return;
   if (Array.isArray(value)) {
     value.forEach(safeJson);
     return;
@@ -196,7 +191,7 @@ function commandData(kind: PiClientCommandKind, value: unknown): void {
     boundedText(data.text);
   } else if (kind === 'cancel') {
     exact(data, [], ['reason']);
-    if ('reason' in data) boundedText(data.reason, 200);
+    if ('reason' in data && data.reason !== 'user') fail();
   } else if (kind === 'branch') {
     exact(data, ['target_id'], ['summarize', 'custom_instructions']);
     boundedText(data.target_id, 200);
@@ -239,6 +234,7 @@ function validatePayload(type: PiClientFrameType, raw: unknown, sessionId: strin
     id(payload.client_id);
     if ('last_sequence' in payload) sequence(payload.last_sequence);
     if ('projection_digest' in payload) digest(payload.projection_digest);
+    if (('last_sequence' in payload) !== ('projection_digest' in payload)) fail();
   } else if (type === 'client.heartbeat') {
     exact(payload, ['heartbeat_id']); id(payload.heartbeat_id);
   } else if (type === 'client.ack') {

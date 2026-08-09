@@ -43,16 +43,6 @@ _UTC_TIMESTAMP = re.compile(
     r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T"
     r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?Z$"
 )
-_ABSOLUTE_PRIVATE_PATH = re.compile(
-    r"(?:[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\s\"']+|"
-    r"/(?:Users|home|var|tmp|etc)/[^\s\"']+)",
-    re.IGNORECASE,
-)
-_AUTHORIZATION_VALUE = re.compile(
-    r"(?i)(?:authorization\s*[:=]\s*(?:bearer\s+)?\S+|\bbearer\s+[A-Za-z0-9._~+/-]{8,})"
-)
-
-
 class ClientProtocolError(ValueError):
     """Safe public protocol failure without echoing peer-controlled data."""
 
@@ -80,6 +70,12 @@ class ClientHelloPayload(_StrictModel):
     client_id: _ID
     last_sequence: _SEQUENCE | None = None
     projection_digest: _DIGEST | None = None
+
+    @model_validator(mode="after")
+    def validate_resume_pair(self) -> ClientHelloPayload:
+        if (self.last_sequence is None) != (self.projection_digest is None):
+            raise ValueError("hello cursor and projection digest must be provided together")
+        return self
 
 
 class ClientHeartbeatPayload(_StrictModel):
@@ -135,6 +131,14 @@ class PublicEvent(_StrictModel):
     payload_digest: _DIGEST
     projection_sequence: _SEQUENCE
 
+    @model_validator(mode="after")
+    def validate_utf8_limits(self) -> PublicEvent:
+        if len(self.event_type.encode("utf-8")) > 200:
+            raise ValueError("event_type exceeds UTF-8 byte limit")
+        if len(self.message.encode("utf-8")) > 10_000:
+            raise ValueError("message exceeds UTF-8 byte limit")
+        return self
+
 
 class EventBatchPayload(_StrictModel):
     from_sequence: _SEQUENCE
@@ -170,6 +174,12 @@ class ReceiptPayload(_StrictModel):
     result: dict[str, Any] = Field(default_factory=dict)
     error_code: Annotated[str, Field(min_length=1, max_length=100)] | None = None
 
+    @model_validator(mode="after")
+    def validate_error_code_bytes(self) -> ReceiptPayload:
+        if self.error_code is not None and len(self.error_code.encode("utf-8")) > 100:
+            raise ValueError("error_code exceeds UTF-8 byte limit")
+        return self
+
 
 class BackpressurePayload(_StrictModel):
     code: Literal["slow_consumer", "queue_overflow"]
@@ -183,6 +193,12 @@ class TerminalPayload(_StrictModel):
     reason_code: Annotated[str, Field(min_length=1, max_length=100)]
     retryable: bool
     final_sequence: _SEQUENCE
+
+    @model_validator(mode="after")
+    def validate_reason_code_bytes(self) -> TerminalPayload:
+        if len(self.reason_code.encode("utf-8")) > 100:
+            raise ValueError("reason_code exceeds UTF-8 byte limit")
+        return self
 
 
 class ClientHelloFrame(_FrameBase):
@@ -298,10 +314,6 @@ def _assert_json_contract(value: Any, *, path: str = "$") -> None:
             raise ClientProtocolError("JSON integer exceeds safe range")
         return
     if isinstance(value, str):
-        if _ABSOLUTE_PRIVATE_PATH.search(value):
-            raise ClientProtocolError("absolute private path is forbidden")
-        if _AUTHORIZATION_VALUE.search(value):
-            raise ClientProtocolError("credential-like value is forbidden")
         return
     if isinstance(value, list):
         for index, item in enumerate(value):
@@ -369,8 +381,8 @@ def _validate_command_data(kind: str, data: dict[str, Any]) -> None:
         _require_text(data, "text")
     elif kind == "cancel":
         _exact_keys(data, required=set(), optional={"reason"})
-        if "reason" in data:
-            _require_text(data, "reason", max_bytes=200)
+        if "reason" in data and data["reason"] != "user":
+            raise ValueError("client cancellation reason must be user")
     elif kind == "branch":
         _exact_keys(data, required={"target_id"}, optional={"summarize", "custom_instructions"})
         _require_text(data, "target_id", max_bytes=200)
@@ -468,12 +480,15 @@ def decode_client_frame(raw: bytes | bytearray | memoryview) -> ClientFrame:
 def encode_client_frame(frame: ClientFrame | BaseModel | dict[str, Any]) -> bytes:
     """Encode a validated frame as deterministic UTF-8 JSON."""
 
-    value = frame.model_dump(mode="json", exclude_none=True) if isinstance(frame, BaseModel) else frame
+    value = frame.model_dump(mode="json") if isinstance(frame, BaseModel) else frame
     _assert_json_contract(value)
     try:
         validated = _FRAME_ADAPTER.validate_python(value)
+        encoded = validated.model_dump(mode="json", exclude_none=True)
+        if isinstance(validated, ClientCommandFrame) and validated.session_id is None:
+            encoded["session_id"] = None
         raw = json.dumps(
-            validated.model_dump(mode="json", exclude_none=True),
+            encoded,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import secrets
 import threading
@@ -21,6 +22,7 @@ from .client_protocol import (
     ServerReceiptFrame,
     ServerSnapshotFrame,
 )
+from .contracts import CancelReason
 from .repository import (
     AgentRuntimeRepository,
     payload_digest,
@@ -125,14 +127,10 @@ class DefaultAgentClientDispatcher:
         return provider
 
     async def _call(self, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        value = function(*args, **kwargs)
+        if inspect.iscoroutinefunction(function):
+            return await function(*args, **kwargs)
+        value = await asyncio.to_thread(function, *args, **kwargs)
         return await value if inspect.isawaitable(value) else value
-
-    def _recover_created(self, command_id: str, user_id: str) -> Any | None:
-        for session in self.session_service.list_sessions(user_id, False, 500):
-            if _session_metadata(session).get("agent_client_command_id") == command_id:
-                return session
-        return None
 
     async def dispatch(
         self,
@@ -147,9 +145,6 @@ class DefaultAgentClientDispatcher:
         duplicate: bool,
     ) -> Mapping[str, Any]:
         if kind == "session.create":
-            recovered = self._recover_created(command_id, user_id) if duplicate else None
-            if recovered is not None:
-                return _public_result(recovered)
             create_data = dict(data)
             create_data.update(
                 agent_id="build",
@@ -162,11 +157,18 @@ class DefaultAgentClientDispatcher:
                 },
             )
             request = AgentSessionCreate(**create_data)
-            return _public_result(self.session_service.create_session(request, user_id))
+            return _public_result(
+                await self._call(
+                    self.session_service.create_session,
+                    request,
+                    user_id,
+                    client_command_id=command_id,
+                )
+            )
         if session_id is None:
             raise AgentClientCommandRejected("session_not_bound")
         if kind == "session.bind":
-            return _public_result(self.session_service.get_session(session_id))
+            return _public_result(await self._call(self.session_service.get_session, session_id))
         if kind == "prompt":
             request = AgentPromptRequest(
                 **dict(data),
@@ -175,7 +177,7 @@ class DefaultAgentClientDispatcher:
             )
             return _public_result(await self.session_service.start_prompt_detached(session_id, request))
         if kind == "approval":
-            part = self.session_service.repository.get_part(str(data["part_id"]))
+            part = await self._call(self.session_service.repository.get_part, str(data["part_id"]))
             if not isinstance(part, Mapping) or str(part.get("session_id") or "") != session_id:
                 raise AgentClientCommandRejected("approval_scope_mismatch")
             provider = self._provider()
@@ -201,7 +203,10 @@ class DefaultAgentClientDispatcher:
                 )
             )
         if kind == "cancel":
-            return _public_result(await self._call(self._provider().cancel_turn, session_id))
+            reason = CancelReason(str(data.get("reason") or CancelReason.USER.value))
+            return _public_result(
+                await self._call(self._provider().cancel_turn, session_id, reason=reason)
+            )
         if kind in {"branch", "compaction"}:
             provider = self._provider()
             method_names = (
@@ -235,7 +240,7 @@ class DefaultAgentClientDispatcher:
             for report in data["reports"]:
                 if str(report.get("sessionId") or "") != session_id:
                     raise AgentClientCommandRejected("diagnostics_scope_mismatch")
-                self.diagnostics_repository.upsert(dict(report), user_id)
+                await self._call(self.diagnostics_repository.upsert, dict(report), user_id)
             return {"accepted": len(data["reports"])}
         raise AgentClientCommandRejected("unknown_command")
 
@@ -298,8 +303,13 @@ class AgentClientGateway:
         if connection.hello_received:
             raise AgentClientScopeError("client hello was already accepted")
         connection.hello_received = True
-        if frame.payload.last_sequence is not None:
-            connection.acknowledged_sequence = frame.payload.last_sequence
+        if frame.payload.last_sequence is not None and connection.session_id is not None:
+            expected = self.repository.projection_digest_at(
+                connection.session_id,
+                frame.payload.last_sequence,
+            )
+            if expected is not None and expected == frame.payload.projection_digest:
+                connection.acknowledged_sequence = frame.payload.last_sequence
 
     def snapshot(self, connection: AgentClientConnection) -> ServerSnapshotFrame:
         self.assert_current(connection)
@@ -313,6 +323,11 @@ class AgentClientGateway:
         digest = str(projection.get("state_digest") or payload_digest(state)) if projection else payload_digest(state)
         connection.last_sent_sequence = sequence
         connection.delivery_ready = connection.session_id is not None
+        # A full snapshot is the authoritative incremental-delivery baseline.
+        # The connection must never replay rows at or before this sequence,
+        # including legacy rows that predate per-sequence projection digests.
+        connection.acknowledged_sequence = sequence
+        connection.last_sent_sequence = sequence
         return ServerSnapshotFrame(
             schema_version=CLIENT_SCHEMA_VERSION,
             type="server.snapshot",
@@ -358,6 +373,9 @@ class AgentClientGateway:
             expected += 1
         if contiguous[-1]["sequence"] - connection.acknowledged_sequence > self.max_unacknowledged:
             raise AgentClientSlowConsumer("public client acknowledgement window is full")
+        batch_digest = contiguous[-1].get("projection_digest")
+        if not isinstance(batch_digest, str) or not batch_digest:
+            raise AgentClientResyncRequired("public event projection digest is unavailable")
         events = [
             {
                 "sequence": int(row["sequence"]),
@@ -381,7 +399,7 @@ class AgentClientGateway:
             payload={
                 "from_sequence": int(contiguous[0]["sequence"]),
                 "to_sequence": int(contiguous[-1]["sequence"]),
-                "projection_digest": str(projection["state_digest"]),
+                "projection_digest": batch_digest,
                 "events": events,
             },
         )
@@ -393,8 +411,11 @@ class AgentClientGateway:
         if frame.payload.through_sequence > connection.last_sent_sequence:
             raise AgentClientResyncRequired("client acknowledgement cursor is invalid")
         if connection.session_id is not None:
-            projection = self.repository.get_workbench_projection(connection.session_id)
-            if projection is None or projection["state_digest"] != frame.payload.projection_digest:
+            expected = self.repository.projection_digest_at(
+                connection.session_id,
+                frame.payload.through_sequence,
+            )
+            if expected is None or expected != frame.payload.projection_digest:
                 raise AgentClientResyncRequired("client projection digest mismatch")
         connection.acknowledged_sequence = frame.payload.through_sequence
 
@@ -405,7 +426,8 @@ class AgentClientGateway:
     ) -> ServerReceiptFrame:
         self.validate_scope(connection, frame)
         command = frame.payload
-        begun = self.repository.begin_client_command(
+        begun = await asyncio.to_thread(
+            self.repository.begin_client_command,
             command_id=command.command_id,
             idempotency_key=command.idempotency_key,
             command_kind=command.kind,
@@ -417,7 +439,15 @@ class AgentClientGateway:
         if begun["state"] in {"completed", "failed"}:
             return self._receipt_frame(connection, begun, duplicate=True)
         try:
-            result = await self.dispatcher.dispatch(
+            recovered = None
+            if command.kind == "session.create" and bool(begun["duplicate"]):
+                recovered = await asyncio.to_thread(
+                    self.repository.get_session_created_by_client_command,
+                    command.command_id,
+                    user_id=connection.user_id,
+                    workspace_id=connection.workspace_id,
+                )
+            result = recovered or await self.dispatcher.dispatch(
                 kind=command.kind,
                 data=command.data,
                 command_id=command.command_id,
@@ -432,19 +462,33 @@ class AgentClientGateway:
                 session_id = str(result.get("id") or result.get("session_id") or "")
                 if not session_id:
                     raise AgentClientCommandRejected("session_create_result_invalid")
+                if recovered is None and self.failure_injector is not None:
+                    self.failure_injector("after_session_create")
                 old_key = connection.binding_key
                 connection.session_id = session_id
                 with self._generation_lock:
                     if self._active_generations.get(old_key) == connection.generation:
                         self._active_generations.pop(old_key, None)
                     self._active_generations[connection.binding_key] = connection.generation
-                self.repository.bind_client_command_session(command.command_id, session_id)
+                await asyncio.to_thread(
+                    self.repository.bind_client_command_session,
+                    command.command_id,
+                    session_id,
+                )
             if self.failure_injector is not None:
                 self.failure_injector("after_domain_commit")
-            completed = self.repository.complete_client_command(command.command_id, receipt=result)
+            completed = await asyncio.to_thread(
+                self.repository.complete_client_command,
+                command.command_id,
+                receipt=result,
+            )
             return self._receipt_frame(connection, completed, duplicate=bool(begun["duplicate"]))
         except AgentClientCommandRejected as exc:
-            failed = self.repository.fail_client_command(command.command_id, error_code=exc.error_code)
+            failed = await asyncio.to_thread(
+                self.repository.fail_client_command,
+                command.command_id,
+                error_code=exc.error_code,
+            )
             return self._receipt_frame(connection, failed, duplicate=bool(begun["duplicate"]))
 
     def _receipt_frame(
