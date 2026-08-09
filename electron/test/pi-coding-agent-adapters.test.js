@@ -22,6 +22,36 @@ const {
 
 const NOW = '2026-08-09T00:00:00.000Z';
 const SECRET = 'adapter-secret-must-not-leak';
+const FORBIDDEN_SESSION_KEYS = new Set([
+  'api_key',
+  'apikey',
+  'authorization',
+  'bearer',
+  'credential',
+  'password',
+  'provider_secret',
+  'runtime_token',
+  'secret',
+  'token',
+  'thinking',
+  'reasoning',
+  'thinking_signature',
+  'thought_signature',
+  'redacted',
+]);
+
+function assertNoForbiddenSessionKeys(value) {
+  if (Array.isArray(value)) {
+    value.forEach(assertNoForbiddenSessionKeys);
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  for (const [key, nested] of Object.entries(value)) {
+    const normalized = key.toLowerCase().replace(/-/g, '_');
+    assert.equal(FORBIDDEN_SESSION_KEYS.has(normalized), false, `forbidden session key: ${key}`);
+    assertNoForbiddenSessionKeys(nested);
+  }
+}
 
 const MODEL_FACT = {
   schemaVersion: 'platform.model.v1',
@@ -126,6 +156,8 @@ test('published AgentSession composes with all four platform adapters without en
   const root = await mkdtemp(path.join(tmpdir(), 'pi-adapter-composition-'));
   try {
     const sent = [];
+    const journal = [];
+    const snapshots = [];
     let runner;
     runner = createPiSessionRunner({
       sessionId: 'session-compose',
@@ -172,7 +204,13 @@ test('published AgentSession composes with all four platform adapters without en
       approval: { policyVersion: 'approval.v1' },
       sendFrame: () => {},
     });
-    const sessionManager = sdk.SessionManager.inMemory(root, { id: 'session-compose' });
+    const store = await createPlatformSessionStore({
+      cwd: root,
+      sessionId: 'session-compose',
+      operationId: 'operation-compose',
+      onJournalEntry: (entry) => { journal.push(entry); },
+      onSnapshotCandidate: (candidate) => { snapshots.push(candidate); },
+    });
     const result = await sdk.createAgentSessionFromServices({
       services: {
         cwd: root,
@@ -182,7 +220,7 @@ test('published AgentSession composes with all four platform adapters without en
         resourceLoader,
         diagnostics: [],
       },
-      sessionManager,
+      sessionManager: store.sessionManager,
       model: modelRuntime.model,
       noTools: 'all',
       tools: ['workspace.read_file'],
@@ -193,6 +231,13 @@ test('published AgentSession composes with all four platform adapters without en
     assert.equal(sent.filter((frame) => frame.type === 'model.sample').length, 1);
     assert.equal(sent.find((frame) => frame.type === 'model.sample').payload.request.model_ref, 'server-authoritative-model');
     assert.equal(result.session.sessionManager.getSessionFile(), undefined);
+    const messageEntries = journal.filter((entry) => entry.type === 'message');
+    assert.ok(messageEntries.length >= 2);
+    assert.deepEqual(messageEntries.slice(-2).map((entry) => entry.message.role), ['user', 'assistant']);
+    assertNoForbiddenSessionKeys(journal);
+    const candidate = await store.snapshot();
+    assert.equal(snapshots.length, 1);
+    assert.equal(snapshots[0].state_digest, candidate.state_digest);
     result.session.dispose();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -454,13 +499,66 @@ test('platform session store is in-memory, emits normalized journal facts, and d
     store.appendCompaction('safe summary', assistantId, 5);
     await store.snapshot();
     const serialized = JSON.stringify({ journal, snapshots });
-    assert.doesNotMatch(serialized, /thinking|reasoning|thoughtSignature|api[_-]?key|authorization|secret/i);
+    assertNoForbiddenSessionKeys({ journal, snapshots });
     assert.equal(journal.some((entry) => entry.type === 'message'), true);
     assert.equal(journal.some((entry) => entry.type === 'compaction'), true);
     assert.equal(snapshots.length, 1);
     assert.equal(snapshots[0].session_id, 'session-1');
     assert.match(snapshots[0].state_digest, /^[0-9a-f]{64}$/);
     assert.equal((await listFiles(root)).some((file) => file.endsWith('.jsonl')), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('platform session observation projects every public native append exactly once and snapshots real tree state', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-adapter-native-appends-'));
+  const journal = [];
+  try {
+    const store = await createPlatformSessionStore({
+      cwd: root,
+      sessionId: 'session-native-appends',
+      operationId: 'operation-native-appends',
+      onJournalEntry: (entry) => { journal.push(entry); },
+      onSnapshotCandidate: () => {},
+    });
+    const manager = store.sessionManager;
+    const userId = manager.appendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: 'native user' }],
+      timestamp: 1,
+    });
+    const assistantId = manager.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'native assistant' }],
+      api: MODEL_FACT.api,
+      provider: MODEL_FACT.provider,
+      model: MODEL_FACT.modelId,
+      stopReason: 'stop',
+      usage: { input: 1, output: 1, totalTokens: 2, cacheRead: 0, cacheWrite: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      timestamp: 2,
+    });
+    manager.appendModelChange(MODEL_FACT.provider, MODEL_FACT.modelId);
+    manager.appendThinkingLevelChange('off');
+    manager.appendCompaction('native summary', assistantId, 2);
+    manager.appendCustomEntry('platform-marker', { source: 'native' });
+    manager.appendSessionInfo('native session');
+    manager.appendCustomMessageEntry('platform-message', 'native custom message', true);
+    manager.appendLabelChange(assistantId, 'kept');
+    manager.branch(userId);
+    manager.branchWithSummary(userId, 'native branch summary');
+
+    const expectedTypes = manager.getEntries().map((entry) => entry.type);
+    assert.deepEqual(journal.map((entry) => entry.type), expectedTypes);
+    assert.equal(new Set(journal.map((entry) => entry.id)).size, journal.length);
+    assertNoForbiddenSessionKeys(journal);
+
+    const firstSnapshot = await store.snapshot();
+    manager.appendMessage({ role: 'user', content: 'new branch leaf', timestamp: 3 });
+    const secondSnapshot = await store.snapshot();
+    assert.notEqual(firstSnapshot.state_digest, secondSnapshot.state_digest);
+    assert.equal(store.getTree().length, 1);
+    assert.equal(store.getEntries().length, manager.getEntries().length);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

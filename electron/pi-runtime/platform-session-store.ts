@@ -37,6 +37,26 @@ const SECRET_FIELD_NAMES = new Set([
   "token",
 ]);
 
+const OBSERVED_APPEND_METHODS = [
+  "appendMessage",
+  "appendThinkingLevelChange",
+  "appendModelChange",
+  "appendCompaction",
+  "appendCustomEntry",
+  "appendSessionInfo",
+  "appendCustomMessageEntry",
+  "appendLabelChange",
+  "branchWithSummary",
+] as const;
+
+type ObservedAppendMethod = (typeof OBSERVED_APPEND_METHODS)[number];
+type PublicSessionMethod = (...args: unknown[]) => unknown;
+
+// A SessionManager is an in-memory authority for one PlatformSessionStore.
+// Rejecting a second observation prevents two stores from projecting the same
+// native append twice while keeping all state outside Pi's private fields.
+const ACTIVE_OBSERVATIONS = new WeakSet<object>();
+
 type JournalEntryBody = {
   readonly id: string;
   readonly parentId: string | null;
@@ -220,6 +240,7 @@ export class PlatformSessionStore {
 
   private readonly onJournalEntry: (entry: PlatformSessionJournalEntry) => void;
   private readonly onSnapshotCandidate: (candidate: PlatformSnapshotCandidate) => void | Promise<void>;
+  private restoreObservation: (() => void) | undefined;
   private snapshotSequence = 0;
 
   constructor(options: PlatformSessionStoreOptions) {
@@ -235,6 +256,7 @@ export class PlatformSessionStore {
     this.onJournalEntry = options.onJournalEntry;
     this.onSnapshotCandidate = options.onSnapshotCandidate;
     assertInMemory(this.sessionManager);
+    this.installAppendObservation();
   }
 
   isInMemory(): boolean {
@@ -254,27 +276,99 @@ export class PlatformSessionStore {
     return entryId;
   }
 
+  private installAppendObservation(): void {
+    const manager = this.sessionManager as unknown as Record<string, unknown>;
+    if (ACTIVE_OBSERVATIONS.has(manager)) {
+      throw new Error("platform session manager already has an append observer");
+    }
+    const originals = new Map<ObservedAppendMethod, PublicSessionMethod>();
+    try {
+      for (const methodName of OBSERVED_APPEND_METHODS) {
+        const original = manager[methodName];
+        if (typeof original !== "function") {
+          throw new Error(`platform session manager public method ${methodName} is unavailable`);
+        }
+        const originalMethod = original as PublicSessionMethod;
+        originals.set(methodName, originalMethod);
+        manager[methodName] = (...args: unknown[]): unknown => {
+          const entryId = originalMethod.apply(manager, args);
+          if (typeof entryId !== "string" || entryId.length === 0) {
+            throw new Error(`platform session manager method ${methodName} returned an invalid entry id`);
+          }
+          this.emitEntry(entryId);
+          return entryId;
+        };
+      }
+    } catch (error) {
+      for (const [methodName, original] of originals) manager[methodName] = original;
+      throw error;
+    }
+    ACTIVE_OBSERVATIONS.add(manager);
+    this.restoreObservation = () => {
+      if (!ACTIVE_OBSERVATIONS.has(manager)) return;
+      for (const [methodName, original] of originals) manager[methodName] = original;
+      ACTIVE_OBSERVATIONS.delete(manager);
+      this.restoreObservation = undefined;
+    };
+  }
+
+  /** Restore the public method wrappers when the owning AgentSession is closed. */
+  dispose(): void {
+    this.restoreObservation?.();
+  }
+
   appendMessage(message: Message): string {
     const safeMessage = sanitizeValue(message);
     if (!safeMessage || typeof safeMessage !== "object") throw new Error("platform session message is invalid");
-    return this.emitEntry(this.sessionManager.appendMessage(safeMessage as Message));
+    return this.sessionManager.appendMessage(safeMessage as Message);
   }
 
   appendCompaction(summary: string, firstKeptEntryId: string, tokensBefore: number): string {
     if (!Number.isSafeInteger(tokensBefore) || tokensBefore < 0) throw new Error("platform session tokensBefore is invalid");
-    return this.emitEntry(this.sessionManager.appendCompaction(
+    return this.sessionManager.appendCompaction(
       safeText(summary, "summary"),
       safeText(firstKeptEntryId, "firstKeptEntryId"),
       tokensBefore,
-    ));
+    );
   }
 
   appendModelChange(provider: string, modelId: string): string {
-    return this.emitEntry(this.sessionManager.appendModelChange(safeText(provider, "provider"), safeText(modelId, "modelId")));
+    return this.sessionManager.appendModelChange(safeText(provider, "provider"), safeText(modelId, "modelId"));
   }
 
   appendThinkingLevelChange(level: string): string {
-    return this.emitEntry(this.sessionManager.appendThinkingLevelChange(safeText(level, "level")));
+    return this.sessionManager.appendThinkingLevelChange(safeText(level, "level"));
+  }
+
+  appendCustomEntry(customType: string, data?: unknown): string {
+    return this.sessionManager.appendCustomEntry(safeText(customType, "customType"), sanitizeValue(data));
+  }
+
+  appendSessionInfo(name: string): string {
+    return this.sessionManager.appendSessionInfo(safeText(name, "name"));
+  }
+
+  appendCustomMessageEntry(customType: string, content: string | unknown[], display: boolean, details?: unknown): string {
+    if (typeof display !== "boolean") throw new Error("platform session display is invalid");
+    const safeContent = sanitizeValue(content);
+    if (typeof safeContent !== "string" && !Array.isArray(safeContent)) {
+      throw new Error("platform session custom message content is invalid");
+    }
+    return this.sessionManager.appendCustomMessageEntry(
+      safeText(customType, "customType"),
+      safeContent as Parameters<SessionManager["appendCustomMessageEntry"]>[1],
+      display,
+      sanitizeValue(details),
+    );
+  }
+
+  appendLabelChange(targetId: string, label: string | undefined): string {
+    return this.sessionManager.appendLabelChange(safeText(targetId, "targetId"), label);
+  }
+
+  branchWithSummary(branchFromId: string | null, summary: string, details?: unknown): string {
+    if (branchFromId !== null) safeText(branchFromId, "branchFromId");
+    return this.sessionManager.branchWithSummary(branchFromId, safeText(summary, "summary"), sanitizeValue(details));
   }
 
   getEntries(): JournalEntryBody[] {

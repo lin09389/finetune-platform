@@ -181,13 +181,24 @@ registrations; session state uses only `SessionManager.inMemory()` and emits
 normalized journal/snapshot facts without Pi JSONL, hidden reasoning, or
 secrets. The published SDK `AgentSession` composition was exercised in the
 adapter test. Verification: `npm run build:pi-runtime` passed; `node --test
-electron/test/pi-coding-agent-adapters.test.js` passed 10 tests;
+electron/test/pi-coding-agent-adapters.test.js` passed 11 tests;
 `C:\Users\JHJ\Desktop\finetune-platform\.venv\Scripts\python.exe -m pytest
 server\tests\test_pi_sdk_adapter_contract.py server\tests\test_pi_model_broker.py
 server\tests\test_tool_platform_gateway.py -q` passed 37 tests; `npm run
 test:package-policy` passed 8 tests; `git diff --check` passed; the precise
 credential-store/environment/child-process/local-tool and credential-forwarding
 scan found 0 matches. Task 10 and production runtime cutover remain unstarted.
+
+**Task 9 P0 remediation record (2026-08-09):** The session adapter now installs
+a session-scoped observer over the published `SessionManager` append methods
+(`appendMessage`, `appendCompaction`, model/thinking changes, custom/session
+info/message entries, labels, and `branchWithSummary`) without reading private
+SDK fields or writing JSONL. AgentSession receives the observed in-memory
+manager, and the wrapper APIs reuse the same observation so each entry is
+projected exactly once. The real AgentSession path now asserts user/assistant
+journal entries and the focused native append/tree/compaction regression checks
+snapshot digest changes from manager state. Updated verification: adapter Node
+tests 11/11 passed; all other Task 9 required checks remained passing.
 
 ## Milestone 4B — Pi Coding Agent becomes the live Build host
 
