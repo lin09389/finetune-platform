@@ -18,7 +18,7 @@ from core.config import settings
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/files", tags=["文件解析"])
+router = APIRouter(tags=["文件解析"])
 
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
 _MAX_BATCH_FILES = 10

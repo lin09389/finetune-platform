@@ -82,7 +82,7 @@ AGENT_AUXILIARY_ROUTERS = (
     RouterSpec("api.cloud_chat", prefix="/cloud", tags=("Cloud",)),
     RouterSpec("api.agent_eval"),
     RouterSpec("api.code_executor", prefix="/code", tags=("Code",)),
-    RouterSpec("api.file_parser", tags=("File Parser",)),
+    RouterSpec("api.file_parser", prefix="/file-parser", tags=("File Parser",)),
     RouterSpec("api.chat_branch", tags=("Chat Branch",)),
     RouterSpec("api.chat_share", tags=("Chat Share",)),
     RouterSpec("api.entity", tags=("Entity",)),

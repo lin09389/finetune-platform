@@ -85,7 +85,31 @@ async def migrate_from_items(request: MemoryMigrateRequest):
     return service.migrate_from_items(user_id=request.user_id)
 
 
-@router.api_route("/{legacy_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+@router.api_route(
+    "/{legacy_path:path}",
+    methods=["GET"],
+    operation_id="legacy_memory_api_gone_get",
+)
+@router.api_route(
+    "/{legacy_path:path}",
+    methods=["POST"],
+    operation_id="legacy_memory_api_gone_post",
+)
+@router.api_route(
+    "/{legacy_path:path}",
+    methods=["PUT"],
+    operation_id="legacy_memory_api_gone_put",
+)
+@router.api_route(
+    "/{legacy_path:path}",
+    methods=["PATCH"],
+    operation_id="legacy_memory_api_gone_patch",
+)
+@router.api_route(
+    "/{legacy_path:path}",
+    methods=["DELETE"],
+    operation_id="legacy_memory_api_gone_delete",
+)
 async def legacy_memory_api_gone(legacy_path: str):
     _ = legacy_path
     raise HTTPException(status_code=410, detail="Legacy item-based memory API was replaced by /memory/files and /memory/search")

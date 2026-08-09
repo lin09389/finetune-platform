@@ -159,10 +159,10 @@ def test_http_upload_rejects_oversize_direct_api_request(
 ) -> None:
     monkeypatch.setattr(file_parser_api.settings, "max_upload_size", 5)
     app = FastAPI()
-    app.include_router(file_parser_api.router)
+    app.include_router(file_parser_api.router, prefix="/file-parser")
 
     response = TestClient(app).post(
-        "/files/upload",
+        "/file-parser/upload",
         files={"file": ("notes.txt", b"123456", "application/octet-stream")},
         data={"enable_vectorization": "false"},
     )

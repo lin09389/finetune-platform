@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import sys
+from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
@@ -17,10 +19,8 @@ def _paths(app) -> set[str]:
     ``original_route.path``.
     """
     paths: set[str] = set()
-    try:
+    with contextlib.suppress(Exception):
         paths.update((app.openapi() or {}).get("paths", {}) or {})
-    except Exception:
-        pass
 
     for route in app.routes:
         path = getattr(route, "path", None)
@@ -52,6 +52,44 @@ def _endpoint_for_path(app, path: str) -> Callable[..., Any]:
                 if getattr(ctx, "path", None) == path and getattr(ctx, "endpoint", None):
                     return ctx.endpoint
     raise LookupError(f"No endpoint registered for path {path!r}")
+
+
+def _http_route_owners(app) -> dict[tuple[str, str], list[tuple[str | None, str | None]]]:
+    """Return every registered HTTP method/path and its endpoint owner."""
+    owners: dict[tuple[str, str], list[tuple[str | None, str | None]]] = defaultdict(list)
+    for route in app.routes:
+        path = getattr(route, "path", None)
+        methods = getattr(route, "methods", None) or ()
+        endpoint = getattr(route, "endpoint", None)
+        if not isinstance(path, str) or not methods:
+            continue
+        owner = (
+            getattr(endpoint, "__module__", None),
+            getattr(endpoint, "__name__", getattr(route, "name", None)),
+        )
+        for method in methods:
+            owners[(str(method).upper(), path)].append(owner)
+    return dict(owners)
+
+
+def _file_surface_for_router_order(order: tuple[str, str]):
+    """Build the file routers in a given order and return their owners."""
+    from fastapi import FastAPI
+
+    from api.file_parser import router as parser_router
+    from workspace.file_api import router as workspace_router
+
+    app = FastAPI()
+    for router_name in order:
+        if router_name == "workspace":
+            app.include_router(workspace_router, prefix="/files")
+        else:
+            app.include_router(parser_router, prefix="/file-parser")
+
+    return {
+        signature: tuple(route_owners)
+        for signature, route_owners in _http_route_owners(app).items()
+    }
 
 
 def test_combined_profile_preserves_legacy_application_contract():
@@ -127,6 +165,74 @@ def test_finetune_profile_owns_gpu_and_model_lifecycle_routes_only():
     assert "/agent-eval/overview" not in paths
     assert "/chat/sessions" not in paths
     assert "/workspace/workspaces" not in paths
+
+
+@pytest.mark.parametrize("profile", ("combined", "agent", "finetune"))
+def test_application_profiles_have_unique_http_method_and_path_signatures(profile):
+    """Architecture guard: a real profile must not register an HTTP route twice."""
+    from apps.factory import create_application
+
+    app = create_application(profile)
+    duplicates = {
+        signature: owners
+        for signature, owners in _http_route_owners(app).items()
+        if len(owners) > 1
+    }
+
+    assert not duplicates, f"duplicate HTTP routes in {profile}: {duplicates}"
+
+
+@pytest.mark.parametrize("profile", ("combined", "agent", "finetune"))
+def test_application_profiles_have_unique_openapi_operation_ids(profile):
+    """Architecture guard: every OpenAPI operation must have one stable ID."""
+    from apps.factory import create_application
+
+    app = create_application(profile)
+    operation_locations: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for path, operations in (app.openapi().get("paths") or {}).items():
+        for method, operation in operations.items():
+            if isinstance(operation, dict) and operation.get("operationId"):
+                operation_locations[operation["operationId"]].append((method.upper(), path))
+
+    duplicates = {
+        operation_id: locations
+        for operation_id, locations in operation_locations.items()
+        if len(locations) > 1
+    }
+    assert not duplicates, f"duplicate OpenAPI operation IDs in {profile}: {duplicates}"
+
+
+@pytest.mark.parametrize("profile", ("combined", "agent"))
+def test_files_route_owner_and_openapi_ids_are_order_independent(profile):
+    """The workspace file surface owns /files; parser semantics use /file-parser."""
+    from apps.factory import create_application
+
+    app = create_application(profile)
+    owners = _http_route_owners(app)
+
+    assert owners[("POST", "/files/upload")] == [("workspace.file_api", "upload_file")]
+    assert owners[("POST", "/files/search")] == [("workspace.file_api", "search_files")]
+    assert owners[("DELETE", "/files/{file_id}")] == [
+        ("workspace.file_api", "delete_file")
+    ]
+    assert owners[("POST", "/file-parser/upload")] == [("api.file_parser", "upload_file")]
+    assert not any(
+        path.startswith("/files")
+        and any(owner[0] == "api.file_parser" for owner in route_owners)
+        for (_method, path), route_owners in owners.items()
+    )
+    assert _file_surface_for_router_order(("workspace", "parser")) == _file_surface_for_router_order(
+        ("parser", "workspace")
+    )
+
+    file_operation_ids = [
+        operation["operationId"]
+        for path, operations in (app.openapi().get("paths") or {}).items()
+        if path.startswith("/files") or path.startswith("/file-parser")
+        for operation in operations.values()
+        if isinstance(operation, dict) and "operationId" in operation
+    ]
+    assert len(file_operation_ids) == len(set(file_operation_ids))
 
 
 @pytest.mark.asyncio
