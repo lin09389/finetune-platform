@@ -1,6 +1,6 @@
 # ADR-0018: Use durable Pi recovery and session-scoped prompt leases
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-08-09
 
 ## Context

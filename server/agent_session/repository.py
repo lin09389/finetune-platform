@@ -535,6 +535,16 @@ class AgentSessionRepository:
                 raise PromptLeasePayloadConflict(
                     "prompt lease command is already bound to a different payload"
                 )
+            if same_command:
+                # A stable command may already have crossed the process
+                # boundary.  Expiry only permits a *different* recovery
+                # command to take ownership; it must never replay the same
+                # command after losing its heartbeat.
+                return self._prompt_lease_result(
+                    "idempotent",
+                    lease,
+                    reason_code="prompt_lease_idempotent",
+                )
 
             is_active = lease.get("state") == PROMPT_LEASE_ACTIVE
             is_expired = _prompt_lease_time(lease.get("expires_at")) <= moment
@@ -556,13 +566,6 @@ class AgentSessionRepository:
                         else "prompt_lease_busy"
                     ),
                 )
-            if same_command and not is_active:
-                return self._prompt_lease_result(
-                    "idempotent",
-                    lease,
-                    reason_code="prompt_lease_idempotent",
-                )
-
             reclaimed = is_active and is_expired
             next_attempt = int(lease.get("attempt") or 0) + 1 if reclaimed else 1
             if reclaimed and next_attempt > max_attempts:

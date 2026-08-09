@@ -70,3 +70,12 @@
 3. Add or extend a cross-track test: a restarted Pi Session first reclaims/validates prompt ownership, then emits one restore; an old owner cannot emit a terminal update afterward.
 4. Run Pi runtime, Agent Session, permission, cancellation, approval, migration, application profile, Electron desktop, typecheck, and production-build checks.
 5. Record limitations truthfully. Do not accept Pi default cutover or remove DeepAgents in this wave.
+
+## Completion record
+
+- Task B prompt admission lease: `76e15ec`.
+- Task A Pi restart recovery: `9c65c28`.
+- Main-thread integration found and closed the cross-track admission race: a recovering active Session rejects a different prompt even after its prior process lease expires, while an exact stable-command retry remains idempotent and is never replayed.
+- Direct Wave B integration suite: 104 passed; broader Pi and integration suite: 270 passed, 1 historical resource-manifest case skipped.
+- Electron desktop suite: 113 passed, 1 historical spike skipped. Client typecheck, production build, and bundle budget passed.
+- Pi remains explicit and Build-only; this wave does not change the default runtime, remove DeepAgents, migrate Train/Hybrid, or rewrite the client protocol.

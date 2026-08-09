@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -12,7 +12,10 @@ from agent_runtime.recovery import classify_pi_recovery
 from agent_runtime.reducer import replay_events
 from agent_runtime.repository import AgentRuntimeRepository
 from agent_runtime.worker_registry import WorkerRegistry
+from agent_session.models import AgentPromptRequest
 from agent_session.repository import AgentSessionRepository
+from agent_session.service import AgentSessionService
+from fastapi import BackgroundTasks
 
 from core.db_manager import get_db_pool
 
@@ -205,6 +208,68 @@ async def test_restarted_provider_sends_one_deterministic_restore_before_continu
     assert session is not None
     assert session["status"] == "running"
     assert session["metadata"]["pi_recovery"]["state"] == "recovered"
+
+
+@pytest.mark.asyncio
+async def test_recovering_pi_session_rejects_expired_lease_takeover_before_restore(
+    tmp_path: Path,
+) -> None:
+    db_path, repository, handle = await _start_turn(tmp_path)
+    sessions = AgentSessionRepository(db_path)
+    old_lease = sessions.acquire_prompt_lease(
+        session_id="session-1",
+        prompt_id="prompt-old",
+        command_id="command-old",
+        owner_instance_id="api-process-a",
+        payload={"content": "Continue the interrupted Pi turn."},
+        now=NOW,
+        lease_seconds=1,
+    )["lease"]
+
+    registry_b = WorkerRegistry(repository=repository)
+    _worker(registry_b, "runtime-b", "process-b")
+    provider_b = PiRuntimeProvider(registry=registry_b, repository=repository)
+    provider_b.prepare_restart_recovery("session-1")
+
+    service_b = AgentSessionService(sessions, model_call=lambda _messages: "done")
+    response = service_b.start_prompt_background(
+        "session-1",
+        AgentPromptRequest(content="Start a competing prompt", command_id="command-new"),
+        BackgroundTasks(),
+    )
+
+    assert response.metadata["prompt_admission_status"] == "busy"
+    assert response.metadata["prompt_admission_reason"] == "prompt_session_active"
+    assert sessions.get_prompt_lease("session-1")["command_id"] == "command-old"
+
+    restored = await provider_b.recover_for_worker("runtime-b", timeout=None)
+    assert restored["sent"] == 1
+    frame = decode_frame(registry_b.require("runtime-b").connection.pop_outbound(0.1))
+    assert frame.type is FrameType.RUNTIME_RESTORE
+    await provider_b.handle_frame(
+        TurnStartedFrame(
+            frame_id="turn-started-after-cross-track-restore",
+            correlation_id=handle.turn_id,
+            session_id="session-1",
+            operation_id=handle.operation_id,
+            sequence=1,
+            sent_at=NOW,
+            payload=LifecyclePayload(turn_id=handle.turn_id),
+        ),
+        runtime_instance_id="runtime-b",
+    )
+
+    late_old_owner = sessions.release_prompt_lease(
+        session_id="session-1",
+        prompt_id="prompt-old",
+        command_id="command-old",
+        owner_instance_id="api-process-a",
+        attempt=int(old_lease["attempt"]),
+        state="completed",
+        now=NOW + timedelta(seconds=2),
+    )
+    assert late_old_owner["status"] == "expired"
+    assert sessions.get_prompt_lease("session-1")["state"] == "active"
 
 
 @pytest.mark.asyncio

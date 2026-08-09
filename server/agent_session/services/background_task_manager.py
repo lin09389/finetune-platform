@@ -588,15 +588,31 @@ class BackgroundTaskManagerService:
                 raise ValueError("Agent session not found")
             metadata = ensure_session_state(dict(session.get("metadata") or {}))
             current_lease = repository.get_prompt_lease(session_id)
-            if (
+            session_has_active_execution = (
                 str(session.get("status") or "") in self.service.ACTIVE_STATUSES
                 or self._has_running_prompt_task(session_id)
-            ) and current_lease is None:
+            )
+            if session_has_active_execution and current_lease is None:
                 # A legacy/stale active metadata record without durable
                 # ownership is fail-closed rather than a reason to start.
                 return self._prompt_busy_response(
                     session_id,
                     reason_code="prompt_lease_missing",
+                )
+            requested_command_id = request.command_id or request.idempotency_key
+            if session_has_active_execution and (
+                requested_command_id is None
+                or current_lease is None
+                or current_lease.get("command_id") != requested_command_id
+            ):
+                # An active/recovering Session remains the execution
+                # authority even when its prior process lease has expired.
+                # Only an exact idempotent retry may continue to repository
+                # payload validation; a new command must wait for a terminal
+                # Session state.
+                return self._prompt_busy_response(
+                    session_id,
+                    reason_code="prompt_session_active",
                 )
             prompt_id = f"agprompt_{uuid.uuid4().hex}"
             command_id = self._prompt_command_id(request)

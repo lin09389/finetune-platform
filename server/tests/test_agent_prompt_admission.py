@@ -416,6 +416,34 @@ def test_same_command_is_idempotent_through_service_and_conflicting_payload_fail
         )
 
 
+def test_expired_same_command_is_idempotent_and_never_replayed(tmp_path: Path) -> None:
+    db_path, session_id = _session_db(tmp_path)
+    repository = AgentSessionRepository(db_path)
+    first = repository.acquire_prompt_lease(
+        session_id=session_id,
+        prompt_id="prompt-1",
+        command_id="command-1",
+        owner_instance_id="instance-old",
+        payload={"content": "once"},
+        now=_utc(),
+        lease_seconds=5,
+    )
+
+    duplicate = repository.acquire_prompt_lease(
+        session_id=session_id,
+        prompt_id="prompt-retry",
+        command_id="command-1",
+        owner_instance_id="instance-new",
+        payload={"content": "once"},
+        now=_utc(seconds=5),
+        lease_seconds=30,
+    )
+
+    assert duplicate["status"] == "idempotent"
+    assert duplicate["lease"] == first["lease"]
+    assert repository.get_prompt_lease(session_id)["owner_instance_id"] == "instance-old"
+
+
 def test_conflicting_command_and_idempotency_identity_fails_closed(tmp_path: Path) -> None:
     db_path, session_id = _session_db(tmp_path)
     service = AgentSessionService(
