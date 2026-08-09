@@ -38,6 +38,8 @@ class RecoveryService:
         session = repository.get_session(session_id)
         if not session:
             raise ValueError("Agent session not found")
+        if self._is_explicit_pi_build(session):
+            raise ValueError("Pi sessions do not use legacy execution-plan recovery")
         metadata = ensure_session_state(dict(session.get("metadata") or {}))
         plan = metadata.get("execution_plan")
         if not isinstance(plan, dict):
@@ -152,6 +154,8 @@ class RecoveryService:
             try:
                 orchestration = metadata.get("work_unit_orchestration")
                 typed_work_units_active = (
+                    not self._is_explicit_pi_build(session)
+                    and
                     metadata.get("phase_boundary_driver") == "typed_work_unit.v1"
                     and isinstance(orchestration, dict)
                     and orchestration.get("status") == "active"

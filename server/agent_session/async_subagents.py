@@ -20,6 +20,7 @@ from .async_subagent_policy import (
 from .execution_context import AgentDefinition
 from .permission import default_deepagents_permission_metadata
 from .repository import AgentSessionRepository, WorkUnitStateConflict
+from .runtime_contract import resolve_runtime_provider
 from .status import (
     ASYNC_SUBTASK_STATUSES,
     ASYNC_SUBTASK_TERMINAL_STATUSES,
@@ -104,6 +105,7 @@ class AsyncSubagentService:
 
     async def start_task(self, parent_session_id: str, subagent_type: str, description: str) -> dict[str, Any]:
         parent = self._require_parent(parent_session_id)
+        self._reject_pi_legacy_control(parent)
         description = description.strip()
         if not description:
             raise ValueError("Async subagent description is required")
@@ -150,6 +152,7 @@ class AsyncSubagentService:
         if attempt < 1 or attempt > work_unit.budget.max_attempts:
             raise ValueError("WorkUnit attempt is outside its durable budget")
         parent = self._require_parent(work_unit.parent_session_id)
+        self._reject_pi_legacy_control(parent)
         if str(parent.get("agent_id") or "") != "build":
             raise ValueError("typed child WorkUnits require a Build parent")
         target = resolve_work_unit_subagent_target(self.agent_registry, work_unit)
@@ -264,6 +267,7 @@ class AsyncSubagentService:
 
     async def cancel_task(self, parent_session_id: str, task_id: str, reason: str | None = None) -> dict[str, Any]:
         task = self._require_task(parent_session_id, task_id)
+        self._reject_pi_legacy_control(self._require_parent(parent_session_id))
         if task.get("status") in ASYNC_SUBTASK_TERMINAL_STATUSES:
             return self.task_response(task, include_result=True)
 
@@ -297,6 +301,7 @@ class AsyncSubagentService:
         record = self.repository.get_work_unit_record(work_unit_id)
         if record is None or record.get("parent_session_id") != parent_session_id:
             raise ValueError("typed WorkUnit does not belong to the parent session")
+        self._reject_pi_legacy_control(self._require_parent(parent_session_id))
         if str(record.get("status") or "") in {
             "completed",
             "degraded",
@@ -328,6 +333,7 @@ class AsyncSubagentService:
     async def update_task(self, parent_session_id: str, task_id: str, description: str) -> dict[str, Any]:
         task = self._require_task(parent_session_id, task_id)
         parent = self._require_parent(parent_session_id)
+        self._reject_pi_legacy_control(parent)
         description = description.strip()
         if not description:
             raise ValueError("Async subagent description is required")
@@ -370,6 +376,12 @@ class AsyncSubagentService:
         scheduled = 0
         synchronized = 0
         for task in self.repository.list_all_subtasks(statuses={"pending", "running"}):
+            parent = self.repository.get_session(str(task.get("parent_session_id") or ""))
+            if parent is not None and self._is_pi_build_session(parent):
+                # Keep historical rows queryable, but never let restart recovery
+                # turn them back into executable legacy subagent work.
+                synchronized += 1
+                continue
             refreshed = self._refresh_from_child(task)
             if refreshed.get("status") in ASYNC_SUBTASK_TERMINAL_STATUSES:
                 self._record_subtask_event(refreshed, "recovery_skipped", "异步子任务已是终态，恢复流程跳过。", notify_parent=False)
@@ -1078,6 +1090,25 @@ class AsyncSubagentService:
         if not parent:
             raise ValueError("Parent agent session not found")
         return parent
+
+    @staticmethod
+    def _is_pi_build_session(session: dict[str, Any]) -> bool:
+        metadata = session.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        try:
+            provider = resolve_runtime_provider(metadata)
+        except ValueError:
+            return True
+        return (
+            provider == "pi"
+            and str(session.get("agent_id") or "build") == "build"
+            and str(metadata.get("task_mode") or "build").strip().lower() == "build"
+        )
+
+    @classmethod
+    def _reject_pi_legacy_control(cls, session: dict[str, Any]) -> None:
+        if cls._is_pi_build_session(session):
+            raise ValueError("Pi sessions do not support legacy subagent control")
 
     def _require_task(self, parent_session_id: str, task_id: str) -> dict[str, Any]:
         task = self.repository.get_subtask(task_id.strip())

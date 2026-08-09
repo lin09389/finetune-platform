@@ -106,10 +106,10 @@ def _metadata(session_or_metadata: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _projection_metadata(metadata: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    # A phase boundary may tighten a broader session projection; choosing it
-    # first ensures a blocked/empty phase can never be widened by stale caller
-    # metadata.
-    for key in ("phase_tool_projection", "pi_tool_projection", "tool_projection"):
+    # Phase projections are historical DeepAgents facts.  They are never an
+    # authority for the Pi Gateway catalog, even when a stale session carries
+    # them alongside the server-compiled Pi/Gateway projection.
+    for key in ("pi_tool_projection", "tool_projection"):
         raw = metadata.get(key)
         if isinstance(raw, Mapping):
             return raw
@@ -159,10 +159,6 @@ def compile_pi_tool_projection(session_or_metadata: Mapping[str, Any]) -> PiTool
             selectors = _requested_names(raw_projection.get("allowed_names")) or ()
         else:
             selectors = ()
-    elif "pi_allowed_tools" in metadata:
-        # This key is intentionally explicit; generic caller metadata is not
-        # treated as authority for a Pi projection.
-        selectors = _requested_names(metadata.get("pi_allowed_tools")) or ()
     else:
         selectors = PI_READ_ONLY_TOOL_NAMES
 

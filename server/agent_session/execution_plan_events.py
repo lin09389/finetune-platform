@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .execution_plan import PLAN_SCHEMA_VERSION, repair_execution_plan
+from .runtime_contract import legacy_control_enabled_for_runtime
 from .state import ensure_session_state
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,10 @@ def apply_execution_event_to_session(repository: Any, session_id: str, event: di
             return
         session = repository.get_session(session_id)
         if not session:
+            return
+        if not legacy_control_enabled_for_runtime(
+            dict(session.get("metadata") or {})
+        ):
             return
         metadata = ensure_session_state(dict(session.get("metadata") or {}))
         updated = apply_execution_event(metadata, event)

@@ -15,7 +15,10 @@ from agent_session.phase_tool_router import (
     compile_phase_tool_projection,
     persist_phase_tool_projection,
 )
-from agent_session.runtime_contract import resolve_orchestration_mode
+from agent_session.runtime_contract import (
+    legacy_control_enabled_for_runtime,
+    resolve_orchestration_mode,
+)
 from agent_session.state import ensure_session_state
 
 logger = logging.getLogger(__name__)
@@ -105,6 +108,10 @@ def apply_phase_control_event_to_session(
         session = repository.get_session(session_id)
         if not session:
             return
+        if not legacy_control_enabled_for_runtime(
+            dict(session.get("metadata") or {})
+        ):
+            return
         session_payload = {**session, "metadata": dict(session.get("metadata") or {})}
         if not goal_planning_enabled_for_session(session_payload):
             return
@@ -172,6 +179,10 @@ def reconcile_work_unit_phase_boundary(
 
     session = repository.get_session(session_id)
     if not session:
+        return False
+    if not legacy_control_enabled_for_runtime(
+        dict(session.get("metadata") or {})
+    ):
         return False
     metadata = ensure_session_state(dict(session.get("metadata") or {}))
     orchestration = metadata.get("work_unit_orchestration")

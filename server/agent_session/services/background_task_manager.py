@@ -27,7 +27,11 @@ from agent_session.phase_tool_router import (
     compile_work_unit_tool_inputs,
 )
 from agent_session.repository import PromptLeaseIdentityConflict
-from agent_session.runtime_contract import resolve_orchestration_mode, resolve_runtime_provider
+from agent_session.runtime_contract import (
+    legacy_control_enabled_for_runtime,
+    resolve_orchestration_mode,
+    resolve_runtime_provider,
+)
 from agent_session.runtime_policy import build_agent_runtime_policy
 from agent_session.services.utils import ensure_failed_metadata
 from agent_session.state import ensure_session_state
@@ -254,6 +258,8 @@ class BackgroundTaskManagerService:
 
     @staticmethod
     def _typed_work_unit_orchestration_active(metadata: dict[str, Any]) -> bool:
+        if not legacy_control_enabled_for_runtime(metadata):
+            return False
         orchestration = metadata.get("work_unit_orchestration")
         return (
             isinstance(orchestration, dict)
@@ -291,6 +297,8 @@ class BackgroundTaskManagerService:
         """Compile and durably activate a Controlled Build WorkUnit graph."""
 
         updated = dict(metadata)
+        if not legacy_control_enabled_for_runtime(updated):
+            return updated
         if (
             str(session.get("agent_id") or "build") != "build"
             or str(updated.get("task_mode") or session.get("task_mode") or "build")
@@ -447,6 +455,12 @@ class BackgroundTaskManagerService:
     ) -> None:
         """Run bounded event-driven reconciliation for one durable graph."""
 
+        session = self.service.repository.get_session(session_id)
+        if session is not None and not legacy_control_enabled_for_runtime(
+            dict(session.get("metadata") or {})
+        ):
+            return
+
         from agent_session.phase_control_events import (
             reconcile_work_unit_phase_boundary,
         )
@@ -526,6 +540,11 @@ class BackgroundTaskManagerService:
 
         if self._shutdown_started.is_set():
             return
+        session = self.service.repository.get_session(session_id)
+        if session is not None and not legacy_control_enabled_for_runtime(
+            dict(session.get("metadata") or {})
+        ):
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -555,6 +574,11 @@ class BackgroundTaskManagerService:
         task.add_done_callback(clear)
 
     def schedule_work_unit_cancel(self, session_id: str, *, reason: str) -> None:
+        session = self.service.repository.get_session(session_id)
+        if session is not None and not legacy_control_enabled_for_runtime(
+            dict(session.get("metadata") or {})
+        ):
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -1526,6 +1550,11 @@ class BackgroundTaskManagerService:
         command_id: str | None = None,
         attempt: int | None = None,
     ) -> None:
+        session = self.service.repository.get_session(session_id)
+        if session is not None and not legacy_control_enabled_for_runtime(
+            dict(session.get("metadata") or {})
+        ):
+            return
         lease = self.service.repository.get_prompt_lease(session_id)
         if lease is None:
             return

@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,6 +51,21 @@ PI_BUILD_PROMPT = (
     "当前会话只允许使用平台投影的 canonical 只读工具（read/search/Git-read）；"
     "不得写入文件、编辑文件、执行命令、启动进程或调用内置文件系统。"
     "如果没有工具投影，直接基于用户消息回答。"
+)
+
+_PI_LEGACY_METADATA_KEYS = frozenset(
+    {
+        "execution_plan",
+        "goal_plan",
+        "phase_state",
+        "phase_tool_projection",
+        "phase_boundary_driver",
+        "work_unit_orchestration",
+        "work_unit_scope",
+        "work_unit_allowed_tools",
+        "async_subagent",
+        "async_task_id",
+    }
 )
 
 
@@ -214,6 +229,8 @@ class AgentRuntimeContract:
         agent_id = str(session.get("agent_id") or "build")
         if runtime_provider == "pi" and (agent_id != "build" or str(metadata.get("task_mode") or "build") != "build"):
             raise ValueError("Pi runtime supports Build sessions only")
+        if runtime_provider == "pi" and metadata.get("async_subagent"):
+            raise ValueError("Pi runtime does not support legacy subagent sessions")
         agent = agent_registry.get(agent_id)
         validate_agent_launch(agent, agent_id, metadata)
         enabled_skill_sources = normalize_enabled_skill_sources(metadata.get("enabled_skill_sources"))
@@ -221,9 +238,11 @@ class AgentRuntimeContract:
         org_id = str(metadata.get("org_id") or "default-org")
         permission_policy = permission_policy_for_agent(agent, agent_id, metadata)
         permission_policy.validate_enabled_skills(project_path, enabled_skill_sources)
-        orchestration_mode = resolve_orchestration_mode(metadata)
+        orchestration_mode: OrchestrationMode = (
+            "legacy" if runtime_provider == "pi" else resolve_orchestration_mode(metadata)
+        )
         tool_projection = None
-        if orchestration_mode != "legacy":
+        if runtime_provider != "pi" and orchestration_mode != "legacy":
             tool_projection = compile_session_tool_projection(
                 agent_registry=agent_registry,
                 agent_id=agent_id,
@@ -242,18 +261,36 @@ class AgentRuntimeContract:
             checkpointer=True,
             agent_registry=agent_registry,
         )
+        if runtime_provider == "pi":
+            runtime_policy = _pi_runtime_policy_without_legacy_controls(runtime_policy)
         filtered_tools = permission_policy.filter_named_tools(tools)
-        phase_state = parse_phase_state(metadata.get("phase_state"))
-        phase_tool_projection = parse_phase_tool_projection(metadata.get("phase_tool_projection"))
-        phase_application: Literal["none", "shadow", "next_runtime_contract", "blocked"] = "none"
-        if phase_tool_projection is not None:
+        if runtime_provider == "pi":
+            filtered_tools = [
+                tool
+                for tool in filtered_tools
+                if str(getattr(tool, "name", "")) not in ASYNC_SUBAGENT_TOOL_NAMES
+            ]
+            phase_state = None
+            phase_tool_projection = None
+            phase_application: Literal["none", "shadow", "next_runtime_contract", "blocked"] = "none"
+            contract_metadata = _pi_contract_metadata(metadata)
+            contract_work_unit_scope = None
+            contract_work_unit_allowed_tools = None
+        else:
+            phase_state = parse_phase_state(metadata.get("phase_state"))
+            phase_tool_projection = parse_phase_tool_projection(metadata.get("phase_tool_projection"))
+            phase_application = "none"
+            contract_metadata = metadata
+            contract_work_unit_scope = work_unit_scope
+            contract_work_unit_allowed_tools = work_unit_allowed_tools
+        if runtime_provider != "pi" and phase_tool_projection is not None:
             phase_application = phase_tool_projection.application
             if orchestration_mode == "controlled" and phase_application == "blocked":
                 filtered_tools = []
             elif orchestration_mode == "controlled" and phase_application == "next_runtime_contract":
                 allowed = frozenset(phase_tool_projection.allowed_tools)
                 filtered_tools = _filter_named_tools(filtered_tools, allowed)
-        if work_unit_scope is not None:
+        if runtime_provider != "pi" and work_unit_scope is not None:
             filtered_tools = _filter_named_tools(
                 filtered_tools,
                 work_unit_allowed_tools or frozenset(),
@@ -279,13 +316,13 @@ class AgentRuntimeContract:
             agent_id=agent_id,
             org_id=org_id,
             agent=agent,
-            metadata=metadata,
+            metadata=contract_metadata,
             tools=filtered_tools,
             permissions=permission_policy.filesystem_permissions(),
             middleware=middleware,
             skills=enabled_skill_paths(runtime_policy),
             enabled_skill_sources=runtime_policy.enabled_skill_sources,
-            subagents=subagents,
+            subagents=[] if runtime_provider == "pi" else subagents,
             interrupt_on=runtime_policy.interrupt_on,
             backend_mode=runtime_policy.execution_plan.backend_mode,
             graph_thread_id=runtime_policy.execution_plan.thread_id,
@@ -296,8 +333,8 @@ class AgentRuntimeContract:
             phase_state=phase_state.model_dump(mode="json") if phase_state else None,
             phase_tool_projection=phase_tool_projection.model_dump(mode="json") if phase_tool_projection else None,
             phase_projection_application=phase_application,
-            work_unit_scope=work_unit_scope,
-            work_unit_allowed_tools=work_unit_allowed_tools,
+            work_unit_scope=contract_work_unit_scope,
+            work_unit_allowed_tools=contract_work_unit_allowed_tools,
             runtime_provider=runtime_provider,
         )
 
@@ -400,6 +437,49 @@ def resolve_runtime_provider(metadata: Mapping[str, Any] | None = None) -> Runti
     raise ValueError("unknown agent runtime provider")
 
 
+def legacy_control_enabled_for_runtime(metadata: Mapping[str, Any] | None = None) -> bool:
+    """Return whether Goal/Phase/WorkUnit/legacy-subagent control may run.
+
+    Unknown providers are fail-closed.  This helper is intentionally shared by
+    prompt, recovery, and background entrypoints so a stale Pi session cannot
+    re-enter a DeepAgents-owned control path through a secondary caller.
+    """
+
+    try:
+        return resolve_runtime_provider(metadata) != "pi"
+    except ValueError:
+        return False
+
+
+def _pi_contract_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in _PI_LEGACY_METADATA_KEYS
+    }
+
+
+def _pi_runtime_policy_without_legacy_controls(policy: AgentRuntimePolicy) -> AgentRuntimePolicy:
+    capabilities = dict(policy.capabilities)
+    capabilities["can_delegate"] = False
+    capabilities["can_use_async_subagents"] = False
+    tools = dict(policy.tools)
+    allowed = tools.get("allowed")
+    if isinstance(allowed, list):
+        tools["allowed"] = [
+            name for name in allowed if str(name) not in ASYNC_SUBAGENT_TOOL_NAMES
+        ]
+    tools["async_tools_enabled"] = False
+    tools["async_tool_names"] = []
+    return replace(
+        policy,
+        capabilities=capabilities,
+        tools=tools,
+        handoff_targets=[],
+        async_subagent_targets=[],
+    )
+
+
 def validate_agent_launch(agent: AgentDefinition | None, agent_id: str, metadata: dict[str, Any]) -> None:
     if agent is None:
         raise ValueError(f"Unknown agent id: {agent_id}")
@@ -450,10 +530,14 @@ def system_prompt_sections(
         if prompt:
             sections.append(prompt)
     sections.extend(platform_prompt_sections(agent))
-    async_section = async_subagent_prompt(
-        agent_registry,
-        agent,
-        model_delegation_enabled=model_delegation_enabled,
+    async_section = (
+        async_subagent_prompt(
+            agent_registry,
+            agent,
+            model_delegation_enabled=model_delegation_enabled,
+        )
+        if legacy_control_enabled_for_runtime(metadata)
+        else ""
     )
     if async_section:
         sections.append(async_section)
@@ -519,6 +603,7 @@ __all__ = [
     "build_error_recovery_prompt",
     "build_execution_prompt",
     "build_system_prompt",
+    "legacy_control_enabled_for_runtime",
     "normalize_enabled_skill_sources",
     "platform_prompt_sections",
     "recursion_limit_for_agent",
