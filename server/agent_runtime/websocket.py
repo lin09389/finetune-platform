@@ -475,6 +475,14 @@ def register_runtime_routes(
                 capabilities=handshake.capabilities,
             )
             await websocket.send_json(accepted.model_dump(mode="json"))
+            # Startup recovery owns the first post-handshake command.  It
+            # claims any deterministic restore in SQLite before this socket
+            # can receive queued steering/follow-up delivery.
+            try:
+                await live_runtime_provider.recover_for_worker(runtime_instance_id)
+            except Exception:  # noqa: BLE001 - private transport fails closed
+                await _close(websocket, CLOSE_NOT_READY)
+                return
             await live_runtime_provider.replay_pending_interventions(runtime_instance_id)
             outbound_task = asyncio.create_task(_outbound_pump(websocket, registration, live_registry))
             try:

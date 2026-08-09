@@ -43,6 +43,7 @@ from .protocol import (
     ToolInvokeFrame,
     ToolResultFrame,
 )
+from .recovery import PiRecoveryCoordinator, PiRecoveryDispatch
 from .repository import (
     AgentRuntimeRepository,
     RuntimeIdentityConflict,
@@ -334,6 +335,8 @@ class PiRuntimeProvider:
         model_broker: Any | None = None,
         max_pending_queue_entries: int = 64,
         trusted_platform_root: str | os.PathLike[str] | None = None,
+        recovery_coordinator: PiRecoveryCoordinator | None = None,
+        recovery_timeout_seconds: float = 30.0,
     ) -> None:
         self.registry = registry
         self.repository = repository
@@ -352,6 +355,12 @@ class PiRuntimeProvider:
         self._turns: dict[str, PiTurnHandle] = {}
         self._completion_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._approval_resume = PiApprovalResumeCoordinator(repository, self.session_repository)
+        self._recovery = recovery_coordinator or PiRecoveryCoordinator(
+            repository,
+            self.session_repository,
+            timeout_seconds=recovery_timeout_seconds,
+        )
+        self._recovery_timeout_tasks: dict[str, asyncio.Task[None]] = {}
 
     def bootstrap_session_host(self) -> str:
         """Return the process-authoritative host selected for new Pi workers."""
@@ -540,6 +549,133 @@ class PiRuntimeProvider:
         handle = await self.start_turn(session_id, prompt_text)
         assert isinstance(handle, PiTurnHandle)
         return await self.wait_for_turn(handle, timeout=timeout)
+
+    def prepare_restart_recovery(self, session_id: str) -> dict[str, Any]:
+        """Reconcile startup facts without requiring a live Worker yet."""
+
+        return self._recovery.prepare_startup(session_id).as_dict()
+
+    async def recover_for_worker(
+        self,
+        runtime_instance_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, int]:
+        """Claim and send committed Pi restores for a newly connected Worker.
+
+        The coordinator performs all SQLite writes first.  A duplicate
+        operation is deliberately not sent again: the deterministic frame is
+        either already delivered or its previous delivery failed closed and
+        must not be guessed at by replaying a potentially mutating turn.
+        """
+
+        registration = self.registry.require(runtime_instance_id)
+        host = _session_host()
+
+        def restore_state_transform(session_id: str, restore_state: Any) -> Any:
+            session = self._session(session_id)
+            return _restore_state_for_host(
+                session,
+                restore_state,
+                host,
+                trusted_platform_root=self._trusted_platform_root,
+            )
+
+        dispatches = self._recovery.prepare_for_worker(
+            registration,
+            restore_state_transform=restore_state_transform if host == "coding-agent" else None,
+            timeout_seconds=timeout,
+        )
+        summary = dict(self._recovery.last_summary)
+        summary.setdefault("sent", 0)
+        summary.setdefault("duplicate", 0)
+        summary.setdefault("delivery_failed", 0)
+        for dispatch in dispatches:
+            self._install_recovery_handle(dispatch, registration.identity.instance_id)
+            if dispatch.duplicate:
+                summary["duplicate"] += 1
+                continue
+            try:
+                # WorkerRegistry verifies the exact committed runtime.restore
+                # operation immediately before putting the frame on the wire.
+                self.registry.send_command(runtime_instance_id, dispatch.frame)
+            except Exception:  # noqa: BLE001 - explicit Pi fails closed
+                self._recovery.mark_manual_review(
+                    dispatch.session_id,
+                    "restore_delivery_failed",
+                    operation_id=dispatch.operation_id,
+                )
+                self._turns.pop(dispatch.session_id, None)
+                summary["delivery_failed"] += 1
+                summary["manual_review"] = summary.get("manual_review", 0) + 1
+                continue
+            summary["sent"] += 1
+            self._schedule_recovery_timeout(dispatch)
+        return summary
+
+    def _install_recovery_handle(self, dispatch: PiRecoveryDispatch, runtime_instance_id: str) -> None:
+        session = self._session(dispatch.session_id)
+        session_host = _session_host()
+        handle = PiTurnHandle(
+            session_id=dispatch.session_id,
+            operation_id=str(dispatch.decision.operation_id or ""),
+            turn_id=dispatch.turn_id,
+            runtime_instance_id=runtime_instance_id,
+            tools=tuple(self._bridge(session).schemas),
+            session_host=session_host,
+        )
+        current = self._turns.get(dispatch.session_id)
+        if current is not None and current != handle:
+            raise RuntimeIdentityConflict("Pi recovery handle correlation conflict")
+        self._turns[dispatch.session_id] = handle
+        self._completion_futures.setdefault(
+            dispatch.turn_id,
+            asyncio.get_running_loop().create_future(),
+        )
+
+    def _schedule_recovery_timeout(self, dispatch: PiRecoveryDispatch) -> None:
+        timeout = dispatch.timeout_seconds
+        if timeout is None or timeout <= 0:
+            return
+        prior = self._recovery_timeout_tasks.pop(dispatch.session_id, None)
+        if prior is not None and not prior.done():
+            prior.cancel()
+
+        async def wait_for_progress() -> None:
+            try:
+                await asyncio.sleep(timeout)
+                session = self.session_repository.get_session(dispatch.session_id)
+                metadata = session.get("metadata") if isinstance(session, Mapping) else {}
+                recovery = metadata.get("pi_recovery") if isinstance(metadata, Mapping) else {}
+                if not isinstance(recovery, Mapping) or recovery.get("state") != "restore_committed":
+                    return
+                self._recovery.mark_timeout(
+                    dispatch.session_id,
+                    operation_id=dispatch.operation_id,
+                )
+                future = self._completion_futures.get(dispatch.turn_id)
+                if future is not None and not future.done():
+                    future.set_result(
+                        {
+                            "turn_id": dispatch.turn_id,
+                            "status": "failed",
+                            "detail": "recovery_timeout",
+                        }
+                    )
+                self._turns.pop(dispatch.session_id, None)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                current = self._recovery_timeout_tasks.get(dispatch.session_id)
+                if current is asyncio.current_task():
+                    self._recovery_timeout_tasks.pop(dispatch.session_id, None)
+
+        self._recovery_timeout_tasks[dispatch.session_id] = asyncio.create_task(wait_for_progress())
+
+    def _cancel_recovery_timeout(self, session_id: str) -> None:
+        task = self._recovery_timeout_tasks.pop(session_id, None)
+        if task is not None and not task.done():
+            task.cancel()
 
     def _durable_turn_identity(self, session_id: str) -> tuple[str, str]:
         """Find the one committed non-terminal Pi turn without trusting caller data."""
@@ -828,13 +964,69 @@ class PiRuntimeProvider:
         self._publish_committed(frame.session_id)
 
     async def handle_worker_disconnect(self, runtime_instance_id: str) -> None:
-        """Interrupt pending Pi work after transport loss without replaying it."""
+        """Reconcile transport loss without replaying an unsafe Pi turn."""
 
         for session_id, handle in list(self._turns.items()):
             if handle.runtime_instance_id != runtime_instance_id:
                 continue
             future = self._completion_futures.get(handle.turn_id)
             if future is not None and future.done():
+                self._turns.pop(session_id, None)
+                self._cancel_recovery_timeout(session_id)
+                continue
+            if self._is_explicit_pi_session(session_id):
+                session = self.session_repository.get_session(session_id) or {}
+                status = str(session.get("status") or "")
+                if status not in {"completed", "failed", "needs_manual_review", "interrupted"}:
+                    metadata = session.get("metadata")
+                    metadata = metadata if isinstance(metadata, Mapping) else {}
+                    recovery = metadata.get("pi_recovery")
+                    recovery = recovery if isinstance(recovery, Mapping) else {}
+                    has_unknown_mutation = any(
+                        item.get("turn_id") == handle.turn_id
+                        and item.get("status") in {"running", "unknown"}
+                        and str(item.get("canonical_tool_name") or "") in PI_MUTATING_TOOL_NAMES
+                        for item in self.repository.list_invocations(session_id)
+                    )
+                    if has_unknown_mutation:
+                        self._record_unknown_mutation_outcomes(session_id, handle.turn_id)
+                        self._recovery.mark_manual_review(
+                            session_id,
+                            "unknown_mutation_outcome",
+                            operation_id=handle.operation_id,
+                        )
+                        if future is not None and not future.done():
+                            future.set_result(
+                                {
+                                    "turn_id": handle.turn_id,
+                                    "status": "failed",
+                                    "detail": "unknown_mutation_outcome",
+                                }
+                            )
+                    elif recovery.get("state") == "restore_committed":
+                        # The restore operation was durably claimed and may
+                        # already have crossed the Worker boundary.  A second
+                        # Worker cannot safely receive it, so a disconnect
+                        # before progress is a bounded fail-closed outcome.
+                        self._recovery.mark_timeout(
+                            session_id,
+                            operation_id=handle.operation_id,
+                        )
+                        if future is not None and not future.done():
+                            future.set_result(
+                                {
+                                    "turn_id": handle.turn_id,
+                                    "status": "failed",
+                                    "detail": "recovery_timeout",
+                                }
+                            )
+                    else:
+                        # Keep the explicit Pi turn recoverable.  The next
+                        # compatible Worker will claim the deterministic
+                        # restore operation before receiving queued steering or
+                        # follow-up commands.
+                        self._recovery.mark_wait_for_worker(session_id)
+                self._cancel_recovery_timeout(session_id)
                 self._turns.pop(session_id, None)
                 continue
             pending = any(
@@ -1099,6 +1291,20 @@ class PiRuntimeProvider:
             turn_id=payload.turn_id,
             runtime_instance_id=runtime_instance_id,
         )
+        if frame.type is FrameType.TURN_STARTED and payload.turn_id:
+            progress_allowed = self._recovery.mark_progress(
+                frame.session_id,
+                turn_id=payload.turn_id,
+                operation_id=frame.operation_id,
+            )
+            if not progress_allowed and self._is_explicit_pi_session(frame.session_id):
+                self._recovery.mark_manual_review(
+                    frame.session_id,
+                    "restore_delivery_failed",
+                    operation_id=frame.operation_id,
+                )
+                raise RuntimeIdentityConflict("Pi restore must be committed before turn progress")
+            self._cancel_recovery_timeout(frame.session_id)
         safe_detail = _safe_public(payload.detail)
         event_payload = {
             "turn_id": payload.turn_id,
@@ -1361,7 +1567,8 @@ class PiRuntimeProvider:
                 sent_at=datetime.now(UTC),
                 payload=restore_payload,
             )
-            self.registry.send_command(worker.identity.instance_id, restore)
+            if not restore_write.duplicate:
+                self.registry.send_command(worker.identity.instance_id, restore)
 
         resolution_frame = ResolveApprovalFrame(
             frame_id=resolved.command_frame_id,
@@ -1449,6 +1656,78 @@ class PiRuntimeProvider:
     async def resolve_approval(self, part_id: str, *, approved: bool) -> dict[str, Any]:
         resolved = await asyncio.to_thread(self.prepare_approval, part_id, approved=approved)
         return await self.resume_approval(part_id, resolved)
+
+    def _is_explicit_pi_session(self, session_id: str) -> bool:
+        try:
+            session = self.session_repository.get_session(session_id)
+        except Exception:
+            return False
+        if not isinstance(session, Mapping):
+            return False
+        metadata = session.get("metadata")
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        return (
+            str(metadata.get("runtime_provider") or metadata.get("runtime") or "").strip().lower() == "pi"
+            and str(session.get("agent_id") or "build") == "build"
+            and str(metadata.get("task_mode") or "build").strip().lower() == "build"
+        )
+
+    def _record_unknown_mutation_outcomes(self, session_id: str, turn_id: str) -> None:
+        """Materialize unknown mutating outcomes as errors without replay."""
+
+        for invocation in self.repository.list_invocations(session_id):
+            if invocation.get("turn_id") != turn_id:
+                continue
+            if invocation.get("status") in {"success", "error", "cancelled"}:
+                continue
+            if (
+                str(invocation.get("canonical_tool_name") or "") not in PI_MUTATING_TOOL_NAMES
+                or invocation.get("status") not in {"running", "unknown"}
+            ):
+                continue
+            self.repository.classify_and_record_recovery(
+                session_id=session_id,
+                frame_id=_new_id("pi-disconnect-recovery"),
+                operation_id=str(invocation["operation_id"]),
+                invocation_id=str(invocation["invocation_id"]),
+                invocation_kind="mutating",
+                invocation_outcome="unknown",
+                public_event={
+                    "event_type": "runtime.recovery_classified",
+                    "message": "Pi mutation outcome requires manual review",
+                    "payload": {
+                        "invocation_id": str(invocation["invocation_id"]),
+                        "classification": "needs_manual_review",
+                        "auto_retry": False,
+                    },
+                },
+            )
+            lost = CanonicalToolResult(
+                invocation_id=str(invocation["invocation_id"]),
+                tool_call_id=str(invocation["tool_call_id"]),
+                operation_id=str(invocation["operation_id"]),
+                session_id=session_id,
+                status="error",
+                error_code="unknown_mutation_outcome",
+                error_message="tool outcome requires manual review",
+                completed_at=datetime.now(UTC),
+            )
+            self.repository.append_tool_result(
+                session_id=session_id,
+                frame_id=_new_id("pi-disconnect-tool"),
+                operation_id=str(invocation["operation_id"]),
+                result=lost.model_dump(mode="json"),
+                public_event={
+                    "event_type": "tool.failed",
+                    "message": "Pi tool failed",
+                    "payload": {
+                        "invocation_id": str(invocation["invocation_id"]),
+                        "status": "error",
+                        "error_code": "unknown_mutation_outcome",
+                    },
+                },
+            )
+            self._publish_committed(session_id)
 
     def _record_transport_failure(self, *, session_id: str, operation_id: str, turn_id: str, reason: str) -> None:
         try:

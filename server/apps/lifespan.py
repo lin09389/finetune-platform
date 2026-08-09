@@ -147,6 +147,17 @@ async def _initialize_agent_services() -> None:
         from api.agent_sessions import get_agent_session_service
 
         service = get_agent_session_service()
+        # The live runtime route owns the Pi provider.  Inject that same
+        # instance before session recovery so explicit Pi Build turns are
+        # classified by the durable Pi coordinator instead of entering the
+        # legacy DeepAgents restart path.
+        from agent_runtime.pi_provider import get_default_pi_runtime_provider
+
+        pi_provider = get_default_pi_runtime_provider()
+        if pi_provider is not None and os.path.normcase(os.path.abspath(str(pi_provider.repository.db_path))) == os.path.normcase(
+            os.path.abspath(str(service.repository.db_path))
+        ):
+            service.pi_runtime_provider = pi_provider
         recovered = await service.recover_async_subtasks()
         if recovered.get("scheduled") or recovered.get("synchronized"):
             logger.info("Async subagent recovery complete: %s", recovered)

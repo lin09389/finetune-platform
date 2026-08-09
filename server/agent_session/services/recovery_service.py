@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import BackgroundTasks
 
@@ -126,8 +126,11 @@ class RecoveryService:
         """Reconcile ACTIVE sessions after process start.
 
         Plan A (product contract):
-        - ``running`` / ``verifying`` / ``repairing`` lost their executor →
-          ``needs_manual_review`` + ``process_restart`` (must re-prompt).
+        - Non-Pi ``running`` / ``verifying`` / ``repairing`` lost their
+          executor → ``needs_manual_review`` + ``process_restart`` (must
+          re-prompt).
+        - Explicit Pi Build sessions enter the durable Pi recovery coordinator
+          and remain active only when its committed facts are recoverable.
         - ``waiting_approval`` / ``waiting_permission`` keep status, pending
           permission parts, and LangGraph checkpoint so users can continue HITL
           with ``Command(resume)`` instead of re-running the whole prompt.
@@ -153,7 +156,13 @@ class RecoveryService:
                     and isinstance(orchestration, dict)
                     and orchestration.get("status") == "active"
                 )
-                if typed_work_units_active:
+                if status in EXECUTOR_BOUND_SESSION_STATUSES and self._is_explicit_pi_build(session):
+                    decision = self._prepare_pi_restart_recovery(session_id)
+                    if decision.get("classification") == "manual_review":
+                        recovered += 1
+                    else:
+                        preserved += 1
+                elif typed_work_units_active:
                     if session_id not in self._typed_work_unit_recovery_scheduled:
                         self._typed_work_unit_recovery_scheduled.add(session_id)
                         self.service.background_manager.schedule_work_unit_reconcile(
@@ -181,6 +190,37 @@ class RecoveryService:
             "failed": failed,
             "session_ids": session_ids,
         }
+
+    @staticmethod
+    def _is_explicit_pi_build(session: dict[str, Any]) -> bool:
+        metadata = session.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        return (
+            str(metadata.get("runtime_provider") or metadata.get("runtime") or "").strip().lower() == "pi"
+            and str(session.get("agent_id") or "build") == "build"
+            and str(metadata.get("task_mode") or "build").strip().lower() == "build"
+        )
+
+    def _prepare_pi_restart_recovery(self, session_id: str) -> dict[str, Any]:
+        """Record Pi startup facts without selecting the DeepAgents runner."""
+
+        provider = getattr(self.service, "pi_runtime_provider", None)
+        if provider is not None:
+            return cast(dict[str, Any], provider.prepare_restart_recovery(session_id))
+
+        # The app normally injects the live provider before this service runs.
+        # Keep an explicit, no-transport fallback for tests and degraded startup
+        # so a Pi session can still be classified fail-closed rather than being
+        # handed to DeepAgents.
+        from agent_runtime.recovery import PiRecoveryCoordinator
+        from agent_runtime.repository import AgentRuntimeRepository
+
+        runtime_repository = AgentRuntimeRepository(
+            self.service.repository.db_path,
+            auto_migrate=False,
+        )
+        coordinator = PiRecoveryCoordinator(runtime_repository, self.service.repository)
+        return coordinator.prepare_startup(session_id).as_dict()
 
     async def shutdown_async_subtasks(self) -> None:
         prompt_shutdown = await self.service.background_manager.shutdown_prompt_tasks()
