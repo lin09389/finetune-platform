@@ -23,6 +23,13 @@ import {
 import { PiSessionRunner } from "./session-runner";
 
 type SendFrame = (frame: RuntimeFrame) => void | Promise<void>;
+/** Reserved non-tool entry carried in the existing turn/restore tool tuple. */
+export const PI_RUNTIME_ADAPTER_FACTS_KEY = "__pi_runtime_adapter_facts__" as const;
+
+export function isPiRuntimeAdapterFacts(value: unknown): boolean {
+  return Boolean(asRecord(value)?.[PI_RUNTIME_ADAPTER_FACTS_KEY]);
+}
+
 type Turn = JsonObject & {
   operation_id: string;
   session_id: string;

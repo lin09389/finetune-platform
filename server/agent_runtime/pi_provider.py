@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -36,6 +37,7 @@ from .protocol import (
     ResolveApprovalFrame,
     RestoreFrame,
     RuntimeFrame,
+    SnapshotCandidateFrame,
     StartTurnFrame,
     ToolErrorFrame,
     ToolInvokeFrame,
@@ -69,6 +71,7 @@ class PiTurnHandle:
     turn_id: str
     runtime_instance_id: str
     tools: tuple[dict[str, Any], ...]
+    session_host: str = "core"
 
 
 _LIFECYCLE_TYPES: frozenset[FrameType] = frozenset(
@@ -93,6 +96,173 @@ def _new_id(prefix: str) -> str:
 
 def _safe_public(value: object) -> object:
     return sanitize_public_payload(value)
+
+
+_PI_SESSION_HOST_ENV = "PI_SESSION_HOST"
+_PI_SESSION_HOSTS = frozenset({"core", "coding-agent"})
+_PI_RUNTIME_ADAPTER_FACTS_KEY = "__pi_runtime_adapter_facts__"
+_PI_RUNTIME_ADAPTER_FACTS_SCHEMA = "platform.agent-session-facts.v1"
+_PI_RESOURCE_FACTS_SCHEMA = "platform.resource-manifest.v1"
+_SECRET_FACT_KEYS = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "authorization",
+        "bearer",
+        "credential",
+        "password",
+        "provider_secret",
+        "runtime_token",
+        "secret",
+        "token",
+    }
+)
+
+
+def _session_host() -> str:
+    value = os.environ.get(_PI_SESSION_HOST_ENV, "core").strip().lower()
+    if value not in _PI_SESSION_HOSTS:
+        raise PiRuntimeSelectionError("Pi session host selection is invalid")
+    return value
+
+
+def _mapping(value: object, message: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise PiRuntimeSelectionError(message)
+    return value
+
+
+def _assert_no_secret_fact_keys(value: object) -> None:
+    if isinstance(value, Mapping):
+        for key, nested in value.items():
+            if str(key).lower().replace("-", "_") in _SECRET_FACT_KEYS:
+                raise PiRuntimeSelectionError("Pi adapter facts contain a forbidden credential field")
+            _assert_no_secret_fact_keys(nested)
+    elif isinstance(value, list | tuple):
+        for nested in value:
+            _assert_no_secret_fact_keys(nested)
+
+
+def _exact_fact(record: Mapping[str, Any], keys: frozenset[str], message: str) -> dict[str, Any]:
+    _assert_no_secret_fact_keys(record)
+    if set(record) != set(keys):
+        raise PiRuntimeSelectionError(message)
+    return {str(key): value for key, value in record.items()}
+
+
+def _coding_agent_facts(session: Mapping[str, Any]) -> dict[str, Any]:
+    metadata = session.get("metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    raw = metadata.get("pi_adapter_facts")
+    if not isinstance(raw, Mapping):
+        raise PiRuntimeSelectionError("Pi adapter facts are incomplete")
+    facts = _exact_fact(
+        raw,
+        frozenset({"model", "workspace", "approval", "resources"}),
+        "Pi adapter facts are incomplete",
+    )
+    model_raw = _mapping(facts["model"], "Pi model fact is incomplete")
+    _assert_no_secret_fact_keys(model_raw)
+    model_keys = frozenset(
+        {
+            "schemaVersion",
+            "provider",
+            "modelId",
+            "api",
+            "name",
+            "reasoning",
+            "input",
+            "contextWindow",
+            "maxTokens",
+            "baseUrl",
+        }
+    )
+    if not set(model_raw).issubset(model_keys) or not set(model_raw).issuperset(model_keys - {"baseUrl"}):
+        raise PiRuntimeSelectionError("Pi model fact is incomplete")
+    model = {str(key): value for key, value in model_raw.items()}
+    if model["schemaVersion"] != "platform.model.v1":
+        raise PiRuntimeSelectionError("Pi model fact is unsupported")
+    if not all(isinstance(model[key], str) and str(model[key]).strip() for key in ("provider", "modelId", "api", "name")):
+        raise PiRuntimeSelectionError("Pi model fact is incomplete")
+    if not isinstance(model["reasoning"], bool) or not isinstance(model["input"], list | tuple) or not model["input"]:
+        raise PiRuntimeSelectionError("Pi model fact is incomplete")
+    if any(item not in {"text", "image"} for item in model["input"]):
+        raise PiRuntimeSelectionError("Pi model fact is incomplete")
+    if "baseUrl" in model and (not isinstance(model["baseUrl"], str) or "?" in model["baseUrl"]):
+        raise PiRuntimeSelectionError("Pi model fact is incomplete")
+    if any(not isinstance(model[key], int) or isinstance(model[key], bool) or model[key] < 0 for key in ("contextWindow", "maxTokens")):
+        raise PiRuntimeSelectionError("Pi model fact is incomplete")
+    workspace = _exact_fact(
+        _mapping(facts["workspace"], "Pi workspace fact is incomplete"),
+        frozenset({"workspaceId"}),
+        "Pi workspace fact is incomplete",
+    )
+    if not isinstance(workspace["workspaceId"], str) or not workspace["workspaceId"].strip():
+        raise PiRuntimeSelectionError("Pi workspace fact is incomplete")
+    approval = _exact_fact(
+        _mapping(facts["approval"], "Pi approval fact is incomplete"),
+        frozenset({"policyVersion"}),
+        "Pi approval fact is incomplete",
+    )
+    if not isinstance(approval["policyVersion"], str) or not approval["policyVersion"].strip():
+        raise PiRuntimeSelectionError("Pi approval fact is incomplete")
+    resources = _exact_fact(
+        _mapping(facts["resources"], "Pi resource fact is incomplete"),
+        frozenset({"schemaVersion", "resources"}),
+        "Pi resource fact is incomplete",
+    )
+    if resources["schemaVersion"] != _PI_RESOURCE_FACTS_SCHEMA or resources["resources"] != []:
+        raise PiRuntimeSelectionError("Pi resource fact is unsupported")
+    return {
+        "schemaVersion": _PI_RUNTIME_ADAPTER_FACTS_SCHEMA,
+        "host": "coding-agent",
+        "model": model,
+        "workspace": workspace,
+        "approval": approval,
+        "resources": resources,
+    }
+
+
+def _adapter_marker(session: Mapping[str, Any], host: str) -> dict[str, Any]:
+    if host == "core":
+        return {_PI_RUNTIME_ADAPTER_FACTS_KEY: {"schemaVersion": _PI_RUNTIME_ADAPTER_FACTS_SCHEMA, "host": "core"}}
+    return {_PI_RUNTIME_ADAPTER_FACTS_KEY: _coding_agent_facts(session)}
+
+
+def _host_from_tools(tools: object) -> str | None:
+    if not isinstance(tools, list | tuple):
+        return None
+    marker = next(
+        (
+            item.get(_PI_RUNTIME_ADAPTER_FACTS_KEY)
+            for item in tools
+            if isinstance(item, Mapping) and _PI_RUNTIME_ADAPTER_FACTS_KEY in item
+        ),
+        None,
+    )
+    if not isinstance(marker, Mapping):
+        return None
+    host = marker.get("host")
+    return str(host).strip().lower() if isinstance(host, str) else None
+
+
+def _tools_without_marker(tools: object) -> tuple[dict[str, Any], ...]:
+    if not isinstance(tools, list | tuple):
+        return ()
+    return tuple(
+        dict(item)
+        for item in tools
+        if isinstance(item, Mapping) and _PI_RUNTIME_ADAPTER_FACTS_KEY not in item
+    )
+
+
+def _restore_state_for_host(session: Mapping[str, Any], restore_state: Any, host: str) -> Any:
+    if host == "core":
+        return restore_state
+    marker = _adapter_marker(session, host)
+    tools = list(_tools_without_marker(getattr(restore_state, "tools", ())))
+    tools.append(marker)
+    return restore_state.model_copy(update={"tools": tuple(tools)})
 
 
 class PiRuntimeProvider:
@@ -178,6 +348,8 @@ class PiRuntimeProvider:
         """Accept and send one Pi turn; the journal write precedes transport."""
 
         session = self._session(session_id)
+        session_host = _session_host()
+        adapter_marker = _adapter_marker(session, session_host)
         worker = self._worker(session)
         bridge = self._bridge(session)
         now = datetime.now(UTC)
@@ -198,7 +370,7 @@ class PiRuntimeProvider:
             # prompt must not smuggle host paths or control metadata into the
             # utility worker's turn image.
             system_prompt=PI_BUILD_PROMPT,
-            tools=tuple(bridge.schemas),
+            tools=tuple([*bridge.schemas, adapter_marker] if session_host == "coding-agent" else bridge.schemas),
         )
         start = StartTurnFrame(
             frame_id=frame_id,
@@ -221,7 +393,12 @@ class PiRuntimeProvider:
         public_event = {
             "event_type": "turn.started",
             "message": "Pi turn started",
-            "payload": {"turn_id": turn_id, "runtime": "pi", "tool_count": len(bridge.schemas)},
+            "payload": {
+                "turn_id": turn_id,
+                "runtime": "pi",
+                "session_host": session_host,
+                "tool_count": len(bridge.schemas),
+            },
         }
         handle = PiTurnHandle(
             session_id=session_id,
@@ -229,6 +406,7 @@ class PiRuntimeProvider:
             turn_id=turn_id,
             runtime_instance_id=worker.identity.instance_id,
             tools=tuple(bridge.schemas),
+            session_host=session_host,
         )
         completion_future = asyncio.get_running_loop().create_future()
         # Register correlation before the first transport byte can be
@@ -533,9 +711,44 @@ class PiRuntimeProvider:
         if frame.type in {FrameType.QUEUE_ACCEPTED, FrameType.QUEUE_CONSUMED}:
             await self._handle_queue_lifecycle(frame, runtime_instance_id=runtime_instance_id)
             return
+        if frame.type is FrameType.RUNTIME_SNAPSHOT_CANDIDATE:
+            await self._handle_snapshot_candidate(frame, runtime_instance_id=runtime_instance_id)
+            return
         if frame.type in _LIFECYCLE_TYPES:
             await self._handle_lifecycle(frame, runtime_instance_id=runtime_instance_id)
             return
+
+    async def _handle_snapshot_candidate(
+        self,
+        frame: RuntimeFrame,
+        *,
+        runtime_instance_id: str,
+    ) -> None:
+        if not isinstance(frame, SnapshotCandidateFrame):
+            raise PiRuntimeError("invalid Pi snapshot candidate frame")
+        candidate = frame.payload.snapshot
+        handle = self._ensure_handle(
+            session_id=frame.session_id,
+            operation_id=candidate.operation_id,
+            turn_id=None,
+            runtime_instance_id=runtime_instance_id,
+        )
+        if candidate.session_id != handle.session_id or candidate.operation_id != handle.operation_id:
+            raise RuntimeIdentityConflict("Pi snapshot candidate correlation conflict")
+        self.repository.append_runtime_event(
+            session_id=frame.session_id,
+            frame_id=frame.frame_id,
+            operation_id=frame.operation_id,
+            event_type="runtime.snapshot.candidate",
+            payload={
+                "snapshot_id": candidate.snapshot_id,
+                "sequence": candidate.sequence,
+                "state_digest": candidate.state_digest,
+                "created_at": candidate.created_at.isoformat(),
+                "runtime": "pi",
+            },
+        )
+        self._publish_committed(frame.session_id)
 
     async def handle_worker_disconnect(self, runtime_instance_id: str) -> None:
         """Interrupt pending Pi work after transport loss without replaying it."""
@@ -671,6 +884,7 @@ class PiRuntimeProvider:
         # only a committed start command from the Task 2 journal; an unknown
         # frame never creates a new session authority.
         session = self._session(session_id)
+        session_host = _session_host()
         command_turn: Mapping[str, Any] | None = None
         for event in reversed(self.repository.list_journal(session_id)):
             if (
@@ -690,6 +904,11 @@ class PiRuntimeProvider:
                 break
         if command_turn is None:
             raise RuntimeIdentityConflict("Pi turn command is not durably known")
+        persisted_host = _host_from_tools(command_turn.get("tools"))
+        if persisted_host is not None and persisted_host != session_host:
+            raise RuntimeIdentityConflict("Pi session host correlation conflict")
+        if session_host == "coding-agent":
+            _adapter_marker(session, session_host)
         recovered_turn_id = str(command_turn.get("turn_id") or "").strip()
         recovered_session_id = str(command_turn.get("session_id") or "").strip()
         if (
@@ -705,6 +924,7 @@ class PiRuntimeProvider:
             turn_id=recovered_turn_id,
             runtime_instance_id=runtime_instance_id,
             tools=tuple(bridge.schemas),
+            session_host=session_host,
         )
         self._turns[session_id] = handle
         self._completion_futures.setdefault(
@@ -992,8 +1212,12 @@ class PiRuntimeProvider:
         invocation = resolved.invocation
         approved = resolved.resolution.decision == "approve"
         session = self._session(invocation.session_id)
+        session_host = _session_host()
+        restore_state = _restore_state_for_host(session, resolved.restore_state, session_host)
         worker = self._worker(session)
         handle = self._turns.get(invocation.session_id)
+        if handle is not None and handle.session_host != session_host:
+            raise RuntimeIdentityConflict("Pi session host correlation conflict")
         needs_restore = handle is None or handle.turn_id != invocation.turn_id
         if needs_restore:
             self.repository.rebind_runtime(
@@ -1009,7 +1233,8 @@ class PiRuntimeProvider:
                 operation_id=invocation.operation_id,
                 turn_id=invocation.turn_id,
                 runtime_instance_id=worker.identity.instance_id,
-                tools=tuple(dict(item) for item in resolved.restore_state.tools),
+                tools=tuple(self._bridge(session).schemas),
+                session_host=session_host,
             )
             self._turns[invocation.session_id] = handle
         needs_restore = needs_restore or handle.runtime_instance_id != worker.identity.instance_id
@@ -1020,6 +1245,7 @@ class PiRuntimeProvider:
                 turn_id=handle.turn_id,
                 runtime_instance_id=worker.identity.instance_id,
                 tools=handle.tools,
+                session_host=session_host,
             )
             self._turns[invocation.session_id] = handle
             restore_digest = hashlib.sha256(
@@ -1030,7 +1256,7 @@ class PiRuntimeProvider:
             restore_payload = {
                 "restore_sequence": invocation.sequence,
                 "pending_invocation_id": invocation.invocation_id,
-                "restore_state": resolved.restore_state,
+                "restore_state": restore_state,
             }
             restore_write = self.repository.accept_command(
                 session_id=invocation.session_id,

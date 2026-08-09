@@ -247,6 +247,34 @@ git add electron/pi-runtime server/agent_runtime/pi_provider.py server/tests/tes
 git commit -m "feat(agent): host pi build sessions with coding agent sdk"
 ```
 
+**Task 10 acceptance record (2026-08-09):** Implemented the rollback-gated
+`CodingAgentHost`. Explicit `PI_SESSION_HOST=coding-agent` creates one
+published SDK `AgentSession` through `createAgentSessionFromServices`, backed
+by `SessionManager.inMemory()` and the Task 9 model, Gateway-tool, bounded
+resource, and observed session-store adapters. Native SDK message/tool events
+map to the existing runtime lifecycle frames; intervention delivery uses the
+public `prompt(..., { streamingBehavior })` steering/follow-up queue and
+`abort()`. Python commits queue/approval facts first and supplies a
+non-sensitive adapter-facts marker; restored approvals append the exact
+persisted tool result and continue without regenerating the tool call.
+
+The default or invalid/incomplete path is fail-closed: `core` remains the
+Task 8 host, invalid host values never select a fallback, and explicit coding
+agent selection rejects missing SDK, model, projection, Workspace, approval,
+or resource facts without invoking Core. Host close/disconnect disposes the
+SDK session and platform observer once. Provider/model/secret, Workspace,
+approval, Gateway, and Python journal/outbox authority remain on the Python
+side; no credential value is placed in frames, adapter facts, or Node
+environment state. Task 8 characterization coverage remains in the focused
+Core intervention/worker suites, with coding-agent tests adding no-tool,
+Gateway projection, result-ref restore, stale approval, reconnect selection,
+and lifecycle evidence. Verification: `npm run build:pi-runtime` passed;
+the combined Host/Core Node command passed 15 tests; the focused Python
+command passed 25 tests; the Task 9 adapter suite passed 11 tests;
+`npm run test:package-policy` passed 8 tests; `git diff --check` passed; the
+precise changed-file secret/leakage scan found 0 runtime credential-value
+matches. Task 11 has not started.
+
 ### Task 11: Enable native prompt engineering, context, templates, and Skills
 
 **Files:**

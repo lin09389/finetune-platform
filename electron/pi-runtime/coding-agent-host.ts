@@ -1,0 +1,811 @@
+/**
+ * Published Pi Coding Agent SDK host for one Python-authorized Build turn.
+ *
+ * The host owns exactly one in-memory AgentSession for its lifetime. Python
+ * remains the authority for model/provider facts, credentials, Workspace,
+ * approval, Gateway execution, and the durable journal/outbox. This module
+ * only composes the four Task 9 adapters and translates native SDK events to
+ * agent.pi.runtime.v1 frames.
+ */
+
+import type {
+  AgentSession,
+  AgentSessionEvent,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { PlatformModelFact } from "./platform-model-runtime";
+import {
+  createPlatformModelRuntime,
+  PLATFORM_MODEL_SCHEMA_VERSION,
+} from "./platform-model-runtime";
+import {
+  PlatformToolOperations,
+  PLATFORM_TOOL_PROJECTION_SCHEMA_VERSION,
+  type PlatformToolProjection,
+} from "./platform-tool-operations";
+import {
+  createPlatformResourceLoader,
+} from "./platform-resource-loader";
+import {
+  createPlatformSessionStore,
+  type PlatformSessionJournalEntry,
+  type PlatformSessionStore,
+} from "./platform-session-store";
+import {
+  decodeFrame,
+  encodeFrame,
+  JsonObject,
+  RuntimeFrame,
+} from "./protocol";
+import {
+  createPiSessionRunner,
+  PiSessionRunner,
+} from "./session-runner";
+import { PI_RUNTIME_ADAPTER_FACTS_KEY } from "./turn-host";
+
+export { PI_RUNTIME_ADAPTER_FACTS_KEY };
+
+export const PI_RUNTIME_ADAPTER_FACTS_SCHEMA = "platform.agent-session-facts.v1" as const;
+
+type SendFrame = (frame: RuntimeFrame) => void | Promise<void>;
+type Finished = () => void;
+
+interface AdapterFacts {
+  readonly schemaVersion: typeof PI_RUNTIME_ADAPTER_FACTS_SCHEMA;
+  readonly host: "coding-agent";
+  readonly model: PlatformModelFact;
+  readonly workspace: { readonly workspaceId: string };
+  readonly approval: { readonly policyVersion: string };
+  readonly resources: { readonly schemaVersion: "platform.resource-manifest.v1"; readonly resources: readonly [] };
+}
+
+interface TurnRecord {
+  readonly operationId: string;
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly promptText: string;
+  readonly systemPrompt?: string;
+  readonly modelRef: string;
+  readonly tools: readonly JsonObject[];
+  readonly facts: AdapterFacts;
+}
+
+interface PendingRestoredInvocation {
+  readonly invocationId: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly operationId: string;
+  readonly sessionId: string;
+  readonly turnId: string;
+}
+
+interface QueuedIntervention {
+  readonly queueEntryId: string;
+  readonly commandId: string;
+  readonly idempotencyKey: string;
+  readonly kind: "steering" | "followup";
+  readonly text: string;
+  readonly operationId: string;
+  consumed: boolean;
+}
+
+type PiCodingAgentModule = typeof import("@earendil-works/pi-coding-agent");
+
+let piCodingAgentPromise: Promise<PiCodingAgentModule> | undefined;
+
+function nativeImport<T>(specifier: string): Promise<T> {
+  const loader = new Function("moduleName", "return import(moduleName);") as (moduleName: string) => Promise<T>;
+  return loader(specifier);
+}
+
+function loadPiCodingAgent(): Promise<PiCodingAgentModule> {
+  piCodingAgentPromise ??= nativeImport<PiCodingAgentModule>("@earendil-works/pi-coding-agent");
+  return piCodingAgentPromise;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function text(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) throw new Error(`coding-agent ${field} is invalid`);
+  return value;
+}
+
+function optionalText(value: unknown): string | undefined {
+  return value === undefined || value === null ? undefined : typeof value === "string" ? value : undefined;
+}
+
+function exactKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) throw new Error(`coding-agent ${label} is invalid`);
+  }
+}
+
+const SECRET_KEYS = new Set([
+  "api_key",
+  "apikey",
+  "authorization",
+  "bearer",
+  "credential",
+  "password",
+  "provider_secret",
+  "runtime_token",
+  "secret",
+  "token",
+]);
+
+function normalizedKey(key: string): string {
+  return key.toLowerCase().replace(/-/g, "_");
+}
+
+function assertNoSecretKeys(value: unknown): void {
+  if (Array.isArray(value)) {
+    value.forEach(assertNoSecretKeys);
+    return;
+  }
+  const record = asRecord(value);
+  if (!record) return;
+  for (const [key, nested] of Object.entries(record)) {
+    if (SECRET_KEYS.has(normalizedKey(key))) throw new Error("coding-agent facts contain a forbidden credential field");
+    assertNoSecretKeys(nested);
+  }
+}
+
+function jsonObject(value: unknown, field: string): JsonObject {
+  const record = asRecord(value);
+  if (!record) throw new Error(`coding-agent ${field} is invalid`);
+  return record as JsonObject;
+}
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function id(prefix: string, sequence: number): string {
+  return `${prefix}-${sequence.toString(36)}`;
+}
+
+function safeMessageDetail(_value: unknown): string {
+  // User/model/tool content is not copied into lifecycle frames. Details are
+  // deliberately stable so secrets cannot cross the renderer/public boundary.
+  return "message completed";
+}
+
+function messageRole(value: unknown): string {
+  return textValue(asRecord(value)?.role);
+}
+
+function textValue(value: unknown): string {
+  return typeof value === "string" ? value : value == null ? "" : String(value);
+}
+
+function contentText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map((item) => {
+    const record = asRecord(item);
+    return record?.type === "text" ? textValue(record.text) : "";
+  }).join("");
+}
+
+function messageText(message: unknown): string {
+  const record = asRecord(message);
+  return contentText(record?.content);
+}
+
+function parseModelFact(value: unknown): PlatformModelFact {
+  const record = asRecord(value);
+  if (!record) throw new Error("coding-agent model fact is incomplete");
+  assertNoSecretKeys(record);
+  exactKeys(record, new Set([
+    "schemaVersion",
+    "provider",
+    "modelId",
+    "api",
+    "name",
+    "reasoning",
+    "input",
+    "contextWindow",
+    "maxTokens",
+    "baseUrl",
+  ]), "model fact");
+  if (record.schemaVersion !== PLATFORM_MODEL_SCHEMA_VERSION) throw new Error("coding-agent model fact is unsupported");
+  return record as unknown as PlatformModelFact;
+}
+
+function parseFacts(value: unknown): AdapterFacts {
+  const record = asRecord(value);
+  if (!record) throw new Error("coding-agent adapter facts are unavailable");
+  assertNoSecretKeys(record);
+  exactKeys(record, new Set(["schemaVersion", "host", "model", "workspace", "approval", "resources"]), "adapter facts");
+  if (record.schemaVersion !== PI_RUNTIME_ADAPTER_FACTS_SCHEMA || record.host !== "coding-agent") {
+    throw new Error("coding-agent adapter facts are unsupported");
+  }
+  const workspace = asRecord(record.workspace);
+  if (!workspace) throw new Error("coding-agent Workspace fact is incomplete");
+  exactKeys(workspace, new Set(["workspaceId"]), "Workspace fact");
+  const approval = asRecord(record.approval);
+  if (!approval) throw new Error("coding-agent approval fact is incomplete");
+  exactKeys(approval, new Set(["policyVersion"]), "approval fact");
+  const resources = asRecord(record.resources);
+  if (!resources) throw new Error("coding-agent resource fact is incomplete");
+  exactKeys(resources, new Set(["schemaVersion", "resources"]), "resource fact");
+  if (resources.schemaVersion !== "platform.resource-manifest.v1" || !Array.isArray(resources.resources) || resources.resources.length !== 0) {
+    throw new Error("coding-agent resource fact is unsupported");
+  }
+  return {
+    schemaVersion: PI_RUNTIME_ADAPTER_FACTS_SCHEMA,
+    host: "coding-agent",
+    model: parseModelFact(record.model),
+    workspace: { workspaceId: text(workspace.workspaceId, "Workspace fact") },
+    approval: { policyVersion: text(approval.policyVersion, "approval fact") },
+    resources: { schemaVersion: "platform.resource-manifest.v1", resources: [] },
+  };
+}
+
+function projectionFromTools(tools: readonly JsonObject[]): PlatformToolProjection {
+  const projected = tools.map((raw, index) => {
+    const record = asRecord(raw);
+    if (!record) throw new Error(`coding-agent tool ${index} is invalid`);
+    const name = text(record.name, `tool ${index} name`);
+    const description = text(record.description, `tool ${index} description`);
+    const parameters = jsonObject(record.parameters, `tool ${index} parameters`);
+    return {
+      name,
+      label: name,
+      description,
+      parameters,
+      executionMode: "sequential" as const,
+    };
+  });
+  return {
+    schemaVersion: PLATFORM_TOOL_PROJECTION_SCHEMA_VERSION,
+    tools: projected,
+  };
+}
+
+function regularTools(value: unknown): JsonObject[] {
+  if (!Array.isArray(value)) throw new Error("coding-agent turn tools are invalid");
+  return value.flatMap((item) => {
+    const record = asRecord(item);
+    if (!record || record[PI_RUNTIME_ADAPTER_FACTS_KEY] !== undefined) return [];
+    return [record as JsonObject];
+  });
+}
+
+function parseStartTurn(frame: RuntimeFrame): TurnRecord {
+  const payload = asRecord(frame.payload);
+  const raw = asRecord(payload?.turn);
+  if (!raw) throw new Error("coding-agent start turn is invalid");
+  const tools = regularTools(raw.tools);
+  const marker = Array.isArray(raw.tools)
+    ? raw.tools.map(asRecord).find((item) => item?.[PI_RUNTIME_ADAPTER_FACTS_KEY] !== undefined)?.[PI_RUNTIME_ADAPTER_FACTS_KEY]
+    : undefined;
+  const facts = parseFacts(marker);
+  return {
+    operationId: text(raw.operation_id, "operation_id"),
+    sessionId: text(raw.session_id, "session_id"),
+    turnId: text(raw.turn_id, "turn_id"),
+    promptText: text(raw.prompt_text, "prompt_text"),
+    systemPrompt: optionalText(raw.system_prompt),
+    modelRef: text(raw.model_ref, "model_ref"),
+    tools,
+    facts,
+  };
+}
+
+function parseRestore(frame: RuntimeFrame): { turn: TurnRecord; pending: PendingRestoredInvocation; messages: JsonObject[] } {
+  const payload = asRecord(frame.payload);
+  const state = asRecord(payload?.restore_state);
+  if (!state) throw new Error("coding-agent restore state is unavailable");
+  const pending = asRecord(state.pending_invocation);
+  if (!pending) throw new Error("coding-agent restore invocation is unavailable");
+  const sessionId = text(pending.session_id, "restore session_id");
+  const operationId = text(pending.operation_id, "restore operation_id");
+  const turnId = text(pending.turn_id, "restore turn_id");
+  const invocationId = text(pending.invocation_id, "restore invocation_id");
+  const toolCallId = text(pending.tool_call_id, "restore tool_call_id");
+  const toolName = text(pending.canonical_tool_name, "restore tool name");
+  const messages = Array.isArray(state.messages) ? state.messages.map((item) => jsonObject(item, "restore message")) : [];
+  if (messages.length < 2) throw new Error("coding-agent restore messages are incomplete");
+  const tools = regularTools(state.tools);
+  const marker = Array.isArray(state.tools)
+    ? state.tools.map(asRecord).find((item) => item?.[PI_RUNTIME_ADAPTER_FACTS_KEY] !== undefined)?.[PI_RUNTIME_ADAPTER_FACTS_KEY]
+    : undefined;
+  const facts = parseFacts(marker);
+  return {
+    turn: {
+      operationId,
+      sessionId,
+      turnId,
+      promptText: "",
+      systemPrompt: optionalText(state.system_prompt),
+      modelRef: text(state.model_ref, "restore model_ref"),
+      tools,
+      facts,
+    },
+    pending: { invocationId, toolCallId, toolName, operationId, sessionId, turnId },
+    messages,
+  };
+}
+
+function encodeForTransport(frame: RuntimeFrame): RuntimeFrame {
+  return decodeFrame(encodeFrame(frame));
+}
+
+export class CodingAgentHost {
+  private readonly sendFrame: SendFrame;
+  private readonly onFinished: Finished;
+  private readonly pendingInterventions = new Map<string, QueuedIntervention>();
+  private readonly messageIds = new WeakMap<object, string>();
+  private turn: TurnRecord | null = null;
+  private session: AgentSession | null = null;
+  private store: PlatformSessionStore | null = null;
+  private toolOperations: PlatformToolOperations | null = null;
+  private runner: PiSessionRunner | null = null;
+  private unsubscribe: (() => void) | undefined;
+  private pendingRestore: PendingRestoredInvocation | null = null;
+  private approvalId: string | null = null;
+  private restoreRun: Promise<void> | null = null;
+  private closeRun: Promise<void> | null = null;
+  private outbound = Promise.resolve();
+  private sequence = 0;
+  private messageSequence = 0;
+  private disposed = false;
+  private cancelled = false;
+  private finished = false;
+  private journalEntryCount = 0;
+  private activeToolNames: string[] = [];
+
+  constructor(sendFrame: SendFrame, onFinished: Finished) {
+    if (typeof sendFrame !== "function" || typeof onFinished !== "function") {
+      throw new Error("coding-agent host configuration is incomplete");
+    }
+    this.sendFrame = sendFrame;
+    this.onFinished = onFinished;
+  }
+
+  getSessionManager(): SessionManager {
+    if (!this.store) throw new Error("coding-agent session is not initialized");
+    return this.store.sessionManager;
+  }
+
+  getActiveToolNames(): string[] {
+    return this.session?.getActiveToolNames() || [...this.activeToolNames];
+  }
+
+  getJournalEntryCount(): number {
+    return this.journalEntryCount;
+  }
+
+  async start(frame: RuntimeFrame): Promise<void> {
+    if (this.turn || this.disposed) throw new Error("coding-agent host is already active");
+    this.turn = parseStartTurn(frame);
+    try {
+      await this.initialize([]);
+      this.emitLifecycle("turn.started", { turn_id: this.turn.turnId });
+      await this.flushOutbound();
+      await this.session!.prompt(this.turn.promptText);
+      await this.session!.waitForIdle();
+      if (this.cancelled) this.emitLifecycle("turn.failed", { turn_id: this.turn.turnId, detail: "cancelled" });
+      else this.emitLifecycle("turn.completed", { turn_id: this.turn.turnId, detail: "completed" });
+      await this.flushOutbound();
+    } catch (error) {
+      if (this.turn && !this.cancelled) this.emitLifecycle("turn.failed", { turn_id: this.turn.turnId, detail: "coding_agent_failed" });
+      await this.flushOutbound();
+      throw error instanceof Error ? new Error("coding-agent host failed") : new Error("coding-agent host failed");
+    } finally {
+      await this.close();
+      this.finishOnce();
+    }
+  }
+
+  async restore(frame: RuntimeFrame): Promise<void> {
+    if (this.turn || this.disposed) throw new Error("coding-agent host is already active");
+    const restored = parseRestore(frame);
+    this.turn = restored.turn;
+    this.pendingRestore = restored.pending;
+    try {
+      await this.initialize(restored.messages);
+    } catch (error) {
+      await this.close();
+      this.finishOnce();
+      throw error instanceof Error ? new Error("coding-agent restore failed") : new Error("coding-agent restore failed");
+    }
+  }
+
+  async enqueue(frame: RuntimeFrame): Promise<void> {
+    const turn = this.requireTurn();
+    const payload = asRecord(frame.payload);
+    const command = asRecord(payload?.[frame.type === "runtime.enqueue_steering" ? "steering" : "followup"]);
+    if (!command) throw new Error("coding-agent intervention is invalid");
+    if (frame.session_id !== turn.sessionId || frame.operation_id !== turn.operationId) throw new Error("coding-agent intervention correlation conflict");
+    const commandTurnId = text(command.turn_id, "intervention turn_id");
+    if (commandTurnId !== turn.turnId) throw new Error("coding-agent intervention turn conflict");
+    const queueEntryId = text(command.queue_entry_id, "queue_entry_id");
+    const commandId = text(command.command_id, "command_id");
+    const idempotencyKey = text(command.idempotency_key, "idempotency_key");
+    const intervention: QueuedIntervention = {
+      queueEntryId,
+      commandId,
+      idempotencyKey,
+      kind: frame.type === "runtime.enqueue_steering" ? "steering" : "followup",
+      text: text(command.text, "text"),
+      operationId: turn.operationId,
+      consumed: false,
+    };
+    if (this.cancelled || this.disposed || !this.session) throw new Error("coding-agent intervention is stale");
+    const existing = this.pendingInterventions.get(queueEntryId);
+    if (existing) {
+      if (existing.commandId !== commandId || existing.idempotencyKey !== idempotencyKey || existing.text !== intervention.text || existing.kind !== intervention.kind) {
+        throw new Error("coding-agent intervention identity conflict");
+      }
+      return;
+    }
+    this.pendingInterventions.set(queueEntryId, intervention);
+    try {
+      // The public prompt option is the SDK's native steering/follow-up
+      // queue. It is deliberately used instead of a second Agent loop.
+      await this.session.prompt(intervention.text, {
+        streamingBehavior: intervention.kind === "steering" ? "steer" : "followUp",
+      });
+      this.emitLifecycle("queue.accepted", {
+        turn_id: turn.turnId,
+        queue_entry_id: queueEntryId,
+        command_id: commandId,
+        idempotency_key: idempotencyKey,
+        kind: intervention.kind,
+        state: "accepted",
+      }, queueEntryId);
+      await this.flushOutbound();
+    } catch (error) {
+      this.pendingInterventions.delete(queueEntryId);
+      throw error instanceof Error ? new Error("coding-agent intervention rejected") : new Error("coding-agent intervention rejected");
+    }
+  }
+
+  cancel(frame?: RuntimeFrame): void {
+    const turn = this.requireTurn();
+    if (frame) {
+      const payload = asRecord(frame.payload);
+      const cancel = asRecord(payload?.cancel);
+      if (!cancel || frame.session_id !== turn.sessionId || text(cancel.session_id, "cancel session_id") !== turn.sessionId) {
+        throw new Error("coding-agent cancellation correlation conflict");
+      }
+      if (text(cancel.target_operation_id, "target_operation_id") !== turn.operationId) throw new Error("coding-agent cancellation target conflict");
+    }
+    if (this.cancelled || this.disposed) return;
+    this.cancelled = true;
+    this.toolOperations?.abort();
+    void this.session?.abort().catch(() => undefined);
+    if (this.pendingRestore && !this.restoreRun) {
+      void this.close().then(() => this.finishOnce());
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closeRun) return this.closeRun;
+    this.closeRun = (async () => {
+      try {
+        if (this.session && !this.session.isIdle) await this.session.abort();
+      } catch (_error) {
+        // Dispose below is still deterministic when the SDK abort rejects.
+      }
+      this.toolOperations?.abort();
+      this.dispose();
+    })();
+    return this.closeRun;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.toolOperations?.abort();
+    // The SDK session and the platform observer have separate lifetimes. Both
+    // are disposed exactly once, with the observer removed after the SDK has
+    // stopped producing append events.
+    this.session?.dispose();
+    this.store?.dispose();
+    this.session = null;
+    this.toolOperations = null;
+    this.runner = null;
+  }
+
+  handleFrame(frame: RuntimeFrame): boolean {
+    if (frame.type === "runtime.resolve_approval") return this.handleApprovalResolution(frame);
+    if (frame.type === "model.delta" || frame.type === "model.completion" || frame.type === "model.error") {
+      return this.runner?.handleFrame(frame) || false;
+    }
+    if (frame.type === "tool.result" || frame.type === "tool.error") {
+      if (this.pendingRestore) {
+        if (frame.correlation_id !== this.pendingRestore.invocationId || frame.session_id !== this.pendingRestore.sessionId || frame.operation_id !== this.pendingRestore.operationId) {
+          return false;
+        }
+        void this.resumeExactToolResult(frame);
+        return true;
+      }
+      const normalized = this.normalizeResultRef(frame);
+      return this.toolOperations?.handleFrame(normalized) || false;
+    }
+    return false;
+  }
+
+  private async initialize(initialMessages: readonly JsonObject[]): Promise<void> {
+    const turn = this.requireTurn();
+    if (this.session || this.store || this.runner || this.toolOperations) throw new Error("coding-agent session was initialized twice");
+    const sdk = await loadPiCodingAgent();
+    const root = process.cwd();
+    const journal = (entry: PlatformSessionJournalEntry): void => {
+      void entry;
+      this.journalEntryCount += 1;
+      void this.store?.snapshot().catch(() => undefined);
+    };
+    this.store = await createPlatformSessionStore({
+      cwd: root,
+      sessionId: turn.sessionId,
+      operationId: turn.operationId,
+      onJournalEntry: journal,
+      onSnapshotCandidate: (candidate) => {
+        this.emitSnapshot(candidate);
+      },
+    });
+    for (const message of initialMessages) this.store.appendMessage(message as unknown as Message);
+    this.runner = createPiSessionRunner({
+      sessionId: turn.sessionId,
+      operationId: turn.operationId,
+      turnId: turn.turnId,
+      modelRef: turn.modelRef,
+      sendFrame: (frame) => this.emitFrame(frame),
+      cancelRequest: (requestId) => {
+        void requestId;
+      },
+    });
+    const modelRuntime = createPlatformModelRuntime({ fact: turn.facts.model, streamFn: this.runner.streamFn });
+    const resourceLoader = await createPlatformResourceLoader({
+      workspaceRoot: root,
+      platformRoot: root,
+      resources: [],
+    });
+    this.toolOperations = new PlatformToolOperations({
+      sessionId: turn.sessionId,
+      operationId: turn.operationId,
+      turnId: turn.turnId,
+      projection: projectionFromTools(turn.tools),
+      workspace: turn.facts.workspace,
+      approval: turn.facts.approval,
+      sendFrame: (frame) => this.emitFrame(frame),
+    });
+    const customTools = this.toolOperations.getToolDefinitions();
+    if (customTools.length !== turn.tools.length) throw new Error("coding-agent tool projection failed closed");
+    const result = await sdk.createAgentSessionFromServices({
+      services: {
+        cwd: root,
+        agentDir: root,
+        modelRuntime: modelRuntime as unknown as import("@earendil-works/pi-coding-agent").ModelRuntime,
+        settingsManager: sdk.SettingsManager.inMemory(),
+        resourceLoader,
+        diagnostics: [],
+      },
+      sessionManager: this.store.sessionManager,
+      model: modelRuntime.model,
+      noTools: "all",
+      tools: turn.tools.map((tool) => text(asRecord(tool)?.name, "tool name")),
+      customTools: [...customTools],
+    });
+    this.session = result.session;
+    if (turn.systemPrompt) this.session.agent.state.systemPrompt = turn.systemPrompt;
+    const active = this.session.getActiveToolNames();
+    if (active.length !== turn.tools.length || active.some((name, index) => name !== turn.tools[index].name)) {
+      throw new Error("coding-agent tool activation failed closed");
+    }
+    this.activeToolNames = [...active];
+    this.unsubscribe = this.session.subscribe((event) => this.handleNativeEvent(event));
+  }
+
+  private requireTurn(): TurnRecord {
+    if (!this.turn) throw new Error("coding-agent turn is not initialized");
+    return this.turn;
+  }
+
+  private handleNativeEvent(event: AgentSessionEvent): void {
+    if (this.disposed) return;
+    if (event.type === "message_start") {
+      const role = messageRole(event.message);
+      const messageId = this.messageId(event.message);
+      this.emitLifecycle("message.started", { turn_id: this.requireTurn().turnId, message_id: messageId });
+      if (role === "user") this.markConsumed(messageText(event.message));
+      return;
+    }
+    if (event.type === "message_end") {
+      this.emitLifecycle("message.completed", {
+        turn_id: this.requireTurn().turnId,
+        message_id: this.messageId(event.message),
+        detail: safeMessageDetail(event.message),
+      });
+      return;
+    }
+    if (event.type === "tool_execution_start") {
+      this.emitLifecycle("tool.started", {
+        turn_id: this.requireTurn().turnId,
+        tool_call_id: text(event.toolCallId, "tool_call_id"),
+        detail: "tool execution started",
+      });
+      return;
+    }
+    if (event.type === "tool_execution_end") {
+      this.emitLifecycle("tool.completed", {
+        turn_id: this.requireTurn().turnId,
+        tool_call_id: text(event.toolCallId, "tool_call_id"),
+        detail: event.isError ? "tool execution failed" : "tool execution completed",
+      });
+    }
+  }
+
+  private messageId(message: AgentMessage): string {
+    const object = message as unknown as object;
+    const existing = this.messageIds.get(object);
+    if (existing) return existing;
+    const created = id("pi-message", ++this.messageSequence);
+    this.messageIds.set(object, created);
+    return created;
+  }
+
+  private markConsumed(message: string): void {
+    if (!message) return;
+    const intervention = [...this.pendingInterventions.values()].find((item) => !item.consumed && item.text === message);
+    if (!intervention) return;
+    intervention.consumed = true;
+    this.emitLifecycle("queue.consumed", {
+      turn_id: this.requireTurn().turnId,
+      queue_entry_id: intervention.queueEntryId,
+      command_id: intervention.commandId,
+      idempotency_key: intervention.idempotencyKey,
+      kind: intervention.kind,
+      state: "consumed",
+    }, intervention.queueEntryId);
+  }
+
+  private handleApprovalResolution(frame: RuntimeFrame): boolean {
+    const pending = this.pendingRestore;
+    const payload = asRecord(frame.payload);
+    const resolution = asRecord(payload?.resolution);
+    if (!pending || !resolution) return false;
+    if (
+      frame.correlation_id !== pending.invocationId
+      || resolution.invocation_id !== pending.invocationId
+      || resolution.tool_call_id !== pending.toolCallId
+      || resolution.session_id !== pending.sessionId
+      || resolution.decision !== "approve" && resolution.decision !== "reject"
+    ) return false;
+    const approvalId = text(resolution.approval_id, "approval_id");
+    if (this.approvalId !== null && this.approvalId !== approvalId) return false;
+    this.approvalId = approvalId;
+    return true;
+  }
+
+  private async resumeExactToolResult(frame: RuntimeFrame): Promise<void> {
+    const pending = this.pendingRestore;
+    const session = this.session;
+    const store = this.store;
+    const turn = this.turn;
+    if (!pending || !session || !store || !turn || this.restoreRun) return;
+    const payload = asRecord(frame.payload);
+    const raw = asRecord(payload?.result);
+    if (!raw || raw.invocation_id !== pending.invocationId || raw.tool_call_id !== pending.toolCallId || raw.operation_id !== pending.operationId || raw.session_id !== pending.sessionId) return;
+    this.pendingRestore = null;
+    this.restoreRun = (async () => {
+      this.emitLifecycle("turn.started", { turn_id: turn.turnId });
+      const isError = raw.status !== "success";
+      const resultRef = raw.result_ref === null || raw.result_ref === undefined ? undefined : jsonObject(raw.result_ref, "result_ref");
+      const output = raw.output === null || raw.output === undefined ? undefined : jsonObject(raw.output, "tool output");
+      const inlineText = typeof raw.inline_text === "string" ? raw.inline_text : "";
+      const exactText = inlineText || (resultRef ? `[result_ref:${text(resultRef.ref_id, "result_ref.ref_id")}]` : output ? "tool result" : "tool result");
+      const toolResult: ToolResultMessage = {
+        role: "toolResult",
+        toolCallId: pending.toolCallId,
+        toolName: pending.toolName,
+        content: [{ type: "text", text: exactText }],
+        details: resultRef ? { result_ref: resultRef } : output || {},
+        isError,
+        timestamp: Date.now(),
+      };
+      // AgentSession persists this exact message through the real
+      // SessionManager/PlatformSessionStore observer when continue() emits
+      // message_end; there is no regenerated tool call.
+      session.agent.state.messages = [...session.agent.state.messages, toolResult];
+      await session.agent.continue();
+      await session.waitForIdle();
+      if (this.cancelled) this.emitLifecycle("turn.failed", { turn_id: turn.turnId, detail: "cancelled" });
+      else this.emitLifecycle("turn.completed", { turn_id: turn.turnId, detail: isError ? "tool_result_error" : "completed" });
+      await this.flushOutbound();
+      await this.close();
+      this.finishOnce();
+    })().catch(async () => {
+      this.emitLifecycle("turn.failed", { turn_id: turn.turnId, detail: "restore_failed" });
+      await this.flushOutbound();
+      await this.close();
+      this.finishOnce();
+    });
+    await this.restoreRun;
+  }
+
+  private normalizeResultRef(frame: RuntimeFrame): RuntimeFrame {
+    if (frame.type !== "tool.result" && frame.type !== "tool.error") return frame;
+    const payload = asRecord(frame.payload);
+    const result = asRecord(payload?.result);
+    if (!result || result.result_ref === undefined || result.result_ref === null || result.output !== undefined && result.output !== null) return frame;
+    return encodeForTransport({
+      ...frame,
+      payload: { result: { ...result, output: { result_ref: result.result_ref as JsonObject } } as unknown as JsonObject },
+    });
+  }
+
+  private emitSnapshot(candidate: { readonly snapshot_id: string; readonly operation_id: string; readonly session_id: string; readonly sequence: number; readonly state_digest: string; readonly created_at: string }): void {
+    this.emitFrame({
+      schema_version: "agent.pi.runtime.v1",
+      frame_id: id("pi-snapshot", candidate.sequence),
+      correlation_id: candidate.snapshot_id,
+      session_id: candidate.session_id,
+      operation_id: candidate.operation_id,
+      sequence: candidate.sequence,
+      type: "runtime.snapshot_candidate",
+      sent_at: now(),
+      payload: {
+        snapshot: {
+          contract_kind: "request",
+          snapshot_id: candidate.snapshot_id,
+          operation_id: candidate.operation_id,
+          session_id: candidate.session_id,
+          sequence: candidate.sequence,
+          state_digest: candidate.state_digest,
+          result_ref: null,
+          created_at: candidate.created_at,
+        },
+      },
+    });
+  }
+
+  private emitLifecycle(
+    type: "turn.started" | "turn.completed" | "turn.failed" | "message.started" | "message.completed" | "tool.started" | "tool.completed" | "queue.accepted" | "queue.consumed",
+    payload: Record<string, unknown>,
+    correlationId?: string,
+  ): void {
+    const turn = this.requireTurn();
+    this.emitFrame({
+      schema_version: "agent.pi.runtime.v1",
+      frame_id: id("pi-lifecycle", ++this.sequence),
+      correlation_id: correlationId || turn.turnId,
+      session_id: turn.sessionId,
+      operation_id: turn.operationId,
+      sequence: this.sequence,
+      type,
+      sent_at: now(),
+      payload: payload as unknown as JsonObject,
+    });
+  }
+
+  private emitFrame(frame: RuntimeFrame): void {
+    if (this.disposed) return;
+    const safe = encodeForTransport(frame);
+    this.outbound = this.outbound.then(() => this.sendFrame(safe)).catch(() => undefined);
+  }
+
+  private async flushOutbound(): Promise<void> {
+    await this.outbound;
+  }
+
+  private finishOnce(): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.onFinished();
+  }
+}
+
+export const createCodingAgentHost = (sendFrame: SendFrame, onFinished: Finished): CodingAgentHost =>
+  new CodingAgentHost(sendFrame, onFinished);

@@ -24,6 +24,7 @@
     "platform-tool-operations.ts",
     "platform-resource-loader.ts",
     "platform-session-store.ts",
+    "coding-agent-host.ts",
     "ws.d.ts"
   ]
 }
