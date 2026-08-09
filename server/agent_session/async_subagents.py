@@ -20,7 +20,7 @@ from .async_subagent_policy import (
 from .execution_context import AgentDefinition
 from .permission import default_deepagents_permission_metadata
 from .repository import AgentSessionRepository, WorkUnitStateConflict
-from .runtime_contract import resolve_runtime_provider
+from .runtime_contract import legacy_control_enabled_for_runtime
 from .status import (
     ASYNC_SUBTASK_STATUSES,
     ASYNC_SUBTASK_TERMINAL_STATUSES,
@@ -377,7 +377,7 @@ class AsyncSubagentService:
         synchronized = 0
         for task in self.repository.list_all_subtasks(statuses={"pending", "running"}):
             parent = self.repository.get_session(str(task.get("parent_session_id") or ""))
-            if parent is not None and self._is_pi_build_session(parent):
+            if parent is not None and not self._legacy_control_enabled(parent):
                 # Keep historical rows queryable, but never let restart recovery
                 # turn them back into executable legacy subagent work.
                 synchronized += 1
@@ -1092,22 +1092,14 @@ class AsyncSubagentService:
         return parent
 
     @staticmethod
-    def _is_pi_build_session(session: dict[str, Any]) -> bool:
+    def _legacy_control_enabled(session: dict[str, Any]) -> bool:
         metadata = session.get("metadata")
         metadata = metadata if isinstance(metadata, dict) else {}
-        try:
-            provider = resolve_runtime_provider(metadata)
-        except ValueError:
-            return True
-        return (
-            provider == "pi"
-            and str(session.get("agent_id") or "build") == "build"
-            and str(metadata.get("task_mode") or "build").strip().lower() == "build"
-        )
+        return legacy_control_enabled_for_runtime(metadata)
 
     @classmethod
     def _reject_pi_legacy_control(cls, session: dict[str, Any]) -> None:
-        if cls._is_pi_build_session(session):
+        if not cls._legacy_control_enabled(session):
             raise ValueError("Pi sessions do not support legacy subagent control")
 
     def _require_task(self, parent_session_id: str, task_id: str) -> dict[str, Any]:

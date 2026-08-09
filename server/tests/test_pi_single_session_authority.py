@@ -152,9 +152,11 @@ def test_pi_detached_prompt_ignores_historical_work_unit_activation(
     assert selected == ["_run_pi_prompt_thread_entry"]
 
 
+@pytest.mark.parametrize("task_mode", ["build", "train", "hybrid"])
 def test_pi_restart_does_not_reconcile_historical_work_units_or_rewrite_facts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    task_mode: str,
 ) -> None:
     repository = AgentSessionRepository(str(tmp_path / "agents.db"))
     service = AgentSessionService(repository)
@@ -167,7 +169,7 @@ def test_pi_restart_does_not_reconcile_historical_work_units_or_rewrite_facts(
             "status": "waiting_approval",
             "provider": "openai",
             "model": "server-model",
-            "metadata": _legacy_metadata(),
+            "metadata": {**_legacy_metadata(), "task_mode": task_mode},
         }
     )["id"]
     before = deepcopy(repository.get_session(session_id)["metadata"])
@@ -254,10 +256,15 @@ def test_pi_runtime_events_do_not_advance_historical_legacy_facts(tmp_path: Path
         assert after["metadata"].get(key) == before.get(key)
 
 
-def test_pi_legacy_execution_plan_recovery_is_not_an_execution_path(tmp_path: Path) -> None:
+@pytest.mark.parametrize("task_mode", ["build", "train", "hybrid"])
+def test_pi_legacy_execution_plan_recovery_is_not_an_execution_path(
+    tmp_path: Path,
+    task_mode: str,
+) -> None:
     repository = AgentSessionRepository(str(tmp_path / "agents.db"))
     service = AgentSessionService(repository)
     metadata = _legacy_metadata()
+    metadata["task_mode"] = task_mode
     metadata["execution_plan"] = {
         "nodes": [
             {

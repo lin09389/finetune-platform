@@ -12,6 +12,7 @@ from agent_session.models import (
     AgentExecutionPlanRecoveryResponse,
     AgentPromptRequest,
 )
+from agent_session.runtime_contract import legacy_control_enabled_for_runtime
 from agent_session.services.utils import ensure_failed_metadata
 from agent_session.state import ensure_session_state
 from agent_session.status import EXECUTOR_BOUND_SESSION_STATUSES, WAITING_SESSION_STATUSES
@@ -38,7 +39,7 @@ class RecoveryService:
         session = repository.get_session(session_id)
         if not session:
             raise ValueError("Agent session not found")
-        if self._is_explicit_pi_build(session):
+        if not legacy_control_enabled_for_runtime(dict(session.get("metadata") or {})):
             raise ValueError("Pi sessions do not use legacy execution-plan recovery")
         metadata = ensure_session_state(dict(session.get("metadata") or {}))
         plan = metadata.get("execution_plan")
@@ -154,7 +155,7 @@ class RecoveryService:
             try:
                 orchestration = metadata.get("work_unit_orchestration")
                 typed_work_units_active = (
-                    not self._is_explicit_pi_build(session)
+                    legacy_control_enabled_for_runtime(metadata)
                     and
                     metadata.get("phase_boundary_driver") == "typed_work_unit.v1"
                     and isinstance(orchestration, dict)

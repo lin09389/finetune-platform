@@ -80,9 +80,11 @@ def test_pi_work_unit_reconcile_is_a_noop_for_historical_facts(
     assert repository.get_session(session["id"])["metadata"]["work_unit_orchestration"]["status"] == "active"
 
 
+@pytest.mark.parametrize("task_mode", ["build", "train", "hybrid"])
 def test_pi_async_subagent_recovery_leaves_historical_task_untouched(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    task_mode: str,
 ) -> None:
     repository = AgentSessionRepository(str(tmp_path / "agents.db"))
     parent = repository.create_session(
@@ -92,7 +94,7 @@ def test_pi_async_subagent_recovery_leaves_historical_task_untouched(
             "title": "Pi parent",
             "project_path": str(tmp_path),
             "status": "running",
-            "metadata": _pi_metadata(),
+            "metadata": {**_pi_metadata(), "task_mode": task_mode},
         }
     )
     child = repository.create_session(
