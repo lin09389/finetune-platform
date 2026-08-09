@@ -529,12 +529,25 @@ function parseStartTurn(frame: RuntimeFrame): TurnRecord {
   };
 }
 
-function factsFromSessionState(state: PlatformSessionState): AdapterFacts {
+function factsFromSessionState(state: PlatformSessionState, adapterFacts?: unknown): AdapterFacts {
   if (!state.model) throw new Error("coding-agent restore model fact is unavailable");
   if (!state.workspace_id || !state.approval_policy_version) {
     throw new Error("coding-agent restore Workspace or approval fact is unavailable");
   }
   const model = parseModelFact(state.model);
+  if (adapterFacts !== undefined && adapterFacts !== null) {
+    const rebuilt = parseFacts(adapterFacts);
+    if (rebuilt.resources.manifestDigest !== state.resource_manifest_digest) {
+      throw new Error("coding-agent restore resource manifest digest conflict");
+    }
+    if (
+      rebuilt.workspace.workspaceId !== state.workspace_id
+      || rebuilt.approval.policyVersion !== state.approval_policy_version
+    ) {
+      throw new Error("coding-agent restore adapter facts conflict");
+    }
+    return { ...rebuilt, model };
+  }
   const emptyResources = {
     schemaVersion: "platform.resource-manifest.v1" as const,
     resources: [],
@@ -567,6 +580,7 @@ function parseRestore(frame: RuntimeFrame): {
   const payload = asRecord(frame.payload);
   const restoreState = asRecord(payload?.restore_state);
   const restoredSessionState = payload?.session_state as PlatformSessionState | null | undefined;
+  const adapterFacts = payload?.adapter_facts;
   if (!restoreState && !restoredSessionState) throw new Error("coding-agent restore state is unavailable");
   if (restoredSessionState) {
     const sourceOperationId = typeof payload?.source_operation_id === "string" ? payload.source_operation_id : null;
@@ -590,7 +604,7 @@ function parseRestore(frame: RuntimeFrame): {
     ? parseFacts(Array.isArray(restoreState.tools)
       ? restoreState.tools.map(asRecord).find((item) => item?.[PI_RUNTIME_ADAPTER_FACTS_KEY] !== undefined)?.[PI_RUNTIME_ADAPTER_FACTS_KEY]
       : undefined)
-    : factsFromSessionState(sessionState as PlatformSessionState);
+    : factsFromSessionState(sessionState as PlatformSessionState, adapterFacts);
   const pendingRecord = pending
     ? {
         invocationId: text(pending.invocation_id, "restore invocation_id"),

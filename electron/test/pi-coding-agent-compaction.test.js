@@ -1,10 +1,14 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
 const test = require('node:test');
+const { join } = require('node:path');
+const { tmpdir } = require('node:os');
 
 const { CodingAgentHost, PI_RUNTIME_ADAPTER_FACTS_KEY } = require('../pi-runtime/dist/coding-agent-host');
-const { createPlatformSessionStore } = require('../pi-runtime/dist/platform-session-store');
+const { createPlatformSessionStore, platformSessionStateDigest } = require('../pi-runtime/dist/platform-session-store');
 const { computePlatformManifestDigest } = require('../pi-runtime/dist/platform-resource-loader');
 const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
 
@@ -136,7 +140,57 @@ function modelError(request) {
   });
 }
 
-test('platform store keeps native branch tree and redacts large persisted content', async () => {
+function resourceFacts(root, content) {
+  const bytes = Buffer.from(content, 'utf8');
+  const manifest = {
+    schemaVersion: 'platform.resource-manifest.v1',
+    resources: [{
+      kind: 'context',
+      canonicalReference: 'AGENTS.md',
+      digest: createHash('sha256').update(bytes).digest('hex'),
+      byteSize: bytes.byteLength,
+      precedence: 0,
+      trustOrigin: 'workspace',
+    }],
+    totalByteSize: bytes.byteLength,
+  };
+  return {
+    manifest: { ...manifest, manifestDigest: computePlatformManifestDigest(manifest) },
+    facts: {
+      schemaVersion: 'platform.agent-session-facts.v1',
+      host: 'coding-agent',
+      model: state().model,
+      workspace: { workspaceId: 'workspace-1' },
+      approval: { policyVersion: 'approval.v1' },
+      resources: { ...manifest, manifestDigest: computePlatformManifestDigest(manifest), workspaceRoot: root },
+    },
+  };
+}
+
+function completionHost() {
+  const sent = [];
+  let host;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type !== 'model.sample') return;
+    const request = outbound.payload.request;
+    host.handleFrame(frame('model.completion', request.sequence + 1, request.request_id, {
+      completion: {
+        contract_kind: 'result',
+        request_id: request.request_id,
+        operation_id: request.operation_id,
+        session_id: request.session_id,
+        stop_reason: 'stop',
+        assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'resource restore response' }] },
+        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
+        completed_at: NOW,
+      },
+    }));
+  }, () => {});
+  return { host, sent };
+}
+
+test('platform store rejects oversized persisted content until a backing ResultStore seam exists', async () => {
   const events = [];
   const store = await createPlatformSessionStore({
     cwd: '/virtual/workspace',
@@ -162,7 +216,10 @@ test('platform store keeps native branch tree and redacts large persisted conten
       path: 'C:\\Users\\JHJ\\private.txt',
     },
   });
-  store.appendMessage({ role: 'assistant', content: 'x'.repeat(70_000) });
+  assert.throws(
+    () => store.appendMessage({ role: 'assistant', content: 'x'.repeat(70_000) }),
+    /oversized.*backing store/i,
+  );
   store.branch(first);
   store.appendMessage({ role: 'user', content: 'branch' });
 
@@ -174,7 +231,7 @@ test('platform store keeps native branch tree and redacts large persisted conten
   assert.equal(serialized.includes('secret-must-not-persist'), false);
   assert.equal(serialized.includes('C:\\Users\\JHJ\\private.txt'), false);
   assert.equal(serialized.includes('x'.repeat(70_000)), false);
-  assert.ok(serialized.includes('result_ref'));
+  assert.equal(serialized.includes('result_ref'), false);
   assert.equal(store.sessionManager.getSessionFile(), undefined);
   assert.equal(store.sessionManager.isPersisted(), false);
   store.dispose();
@@ -269,6 +326,80 @@ test('real Coding Agent Host restores an in-memory tree and emits native compact
     && item.payload.session_state.native_event === 'compaction_end'));
   assert.ok(host.getSessionManager().getEntries().some((entry) => entry.type === 'compaction'));
   await host.close();
+});
+
+test('real Coding Agent Host restores a rebuilt nonempty manifest through private runtime.restore facts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-host-restore-resources-'));
+  const content = '# trusted restart context\n';
+  try {
+    await writeFile(join(root, 'AGENTS.md'), content, 'utf8');
+    const { manifest, facts } = resourceFacts(root, content);
+    const restored = state();
+    restored.resource_manifest_digest = manifest.manifestDigest;
+    const { host, sent } = completionHost();
+    await host.restore(frame('runtime.restore', 0, 'turn-1', {
+      restore_sequence: 0,
+      snapshot_ref: null,
+      pending_invocation_id: null,
+      restore_state: null,
+      session_state: restored,
+      source_operation_id: 'operation-1',
+      adapter_facts: facts,
+      }, 'restore-operation'));
+    await host.enqueue(frame('runtime.enqueue_followup', 1, 'queue-restore', {
+      followup: {
+        contract_kind: 'command',
+        command_id: 'command-restore',
+        operation_id: 'queue-operation-restore',
+        session_id: 'session-1',
+        text: 'continue with the trusted context',
+        idempotency_key: 'queue-key-restore',
+        sequence: 0,
+        queued_at: NOW,
+        queue_entry_id: 'queue-restore',
+        turn_id: 'turn-1',
+      },
+    }, 'queue-operation-restore'));
+    const request = sent.find((item) => item.type === 'model.sample').payload.request;
+    assert.match(JSON.stringify(request.messages), /trusted restart context/);
+    assert.equal(JSON.stringify(request.messages).includes(root), false);
+    await host.close();
+
+    await writeFile(join(root, 'AGENTS.md'), '# drifted restart context\n', 'utf8');
+    const failed = completionHost();
+    const drifted = state();
+    drifted.resource_manifest_digest = manifest.manifestDigest;
+    await assert.rejects(
+      failed.host.restore(frame('runtime.restore', 0, 'turn-1', {
+        restore_sequence: 0,
+        snapshot_ref: null,
+        pending_invocation_id: null,
+        restore_state: null,
+        session_state: drifted,
+        source_operation_id: 'operation-1',
+        adapter_facts: facts,
+      }, 'restore-operation')),
+      /coding-agent restore failed/,
+    );
+    assert.equal(failed.sent.some((item) => item.type === 'model.sample'), false);
+    await failed.host.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Python and TypeScript canonical session-state digest agrees for Unicode state', () => {
+  const unicode = state();
+  unicode.entries = [{
+    id: 'unicode-entry',
+    parentId: null,
+    type: 'message',
+    timestamp: NOW,
+    message: { role: 'user', content: '检查状态 · 你好 · 😀' },
+  }];
+  unicode.branch = unicode.entries;
+  unicode.tree = [{ entry: { id: 'unicode-entry', parentId: null, type: 'message' }, children: [] }];
+  assert.equal(platformSessionStateDigest(unicode), 'e788f488dfd7f6c7638f63f30ed73eb16474c75eece784e4a9629270ef6426f7');
 });
 
 test('real Coding Agent Host bounds native retry and persists exhaustion', async () => {

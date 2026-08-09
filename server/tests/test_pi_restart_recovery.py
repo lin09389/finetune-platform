@@ -5,7 +5,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from agent_runtime.contracts import RuntimeCapabilities, RuntimeIdentity
+from agent_runtime.contracts import (
+    RuntimeCapabilities,
+    RuntimeIdentity,
+    platform_session_state_digest,
+)
 from agent_runtime.pi_provider import PiRuntimeProvider
 from agent_runtime.protocol import FrameType, LifecyclePayload, TurnStartedFrame, decode_frame
 from agent_runtime.recovery import classify_pi_recovery
@@ -266,6 +270,7 @@ async def test_restart_restore_carries_atomically_committed_pi_compaction_state(
         phase="compacted",
         native_event="compaction_end",
         state=compacted_state,
+        state_digest=platform_session_state_digest(compacted_state),
     )
     assert write.duplicate is False
 

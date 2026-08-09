@@ -30,7 +30,9 @@ class PiApprovalStale(PiApprovalError):
 
 
 class PiRestoreStateUnavailable(PiApprovalError):
-    pass
+    def __init__(self, message: str, *, reason_code: str = "missing_restore_image") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 @dataclass(frozen=True, slots=True)

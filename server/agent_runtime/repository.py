@@ -21,7 +21,7 @@ from typing import Any
 from core.db_manager import get_db_pool
 from core.storage import APP_DB_PATH, run_schema_migrations
 
-from .contracts import FORBIDDEN_SECRET_FIELD_NAMES
+from .contracts import FORBIDDEN_SECRET_FIELD_NAMES, verify_platform_session_state_digest
 from .reducer import SNAPSHOT_SCHEMA_VERSION, replay_events, state_digest
 
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -248,6 +248,11 @@ class AgentRuntimeRepository:
     def record_pi_session_state(self, **kwargs: Any) -> RuntimeWriteResult:
         """Atomically append a normalized Pi session-state event and snapshot."""
 
+        if not verify_platform_session_state_digest(
+            kwargs.get("state"),
+            kwargs.get("state_digest"),
+        ):
+            raise AgentRuntimeRepositoryError("Pi session-state digest mismatch")
         with self.unit_of_work() as uow:
             result = uow.record_pi_session_state(**kwargs)
         return result

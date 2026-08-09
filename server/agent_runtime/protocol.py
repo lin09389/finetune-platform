@@ -11,7 +11,7 @@ import secrets
 from enum import StrEnum
 from typing import Annotated, Any, Final, Literal
 
-from pydantic import Field, TypeAdapter, ValidationError, model_validator
+from pydantic import Field, TypeAdapter, ValidationError, field_serializer, model_validator
 
 from .contracts import (
     FORBIDDEN_SECRET_FIELD_NAMES,
@@ -21,6 +21,7 @@ from .contracts import (
     CanonicalToolInvocation,
     CanonicalToolResult,
     FollowUpCommand,
+    FrozenJsonObject,
     Heartbeat,
     ModelCompletion,
     ModelError,
@@ -38,6 +39,7 @@ from .contracts import (
     SteeringCommand,
     TurnRequest,
     UtcDateTime,
+    thaw_json,
 )
 
 MAX_CONTROL_FRAME_BYTES: Final[int] = 1_048_576
@@ -152,6 +154,14 @@ class RestorePayload(RuntimeDomainModel):
     restore_state: RuntimeRestoreState | None = None
     session_state: PlatformSessionState | None = None
     source_operation_id: NonEmptyId | None = None
+    # Private Python -> Worker adapter facts.  This field is intentionally
+    # attached only to the authenticated restore frame; the recovery
+    # coordinator persists a safe payload without resource roots.
+    adapter_facts: FrozenJsonObject | None = None
+
+    @field_serializer("adapter_facts")
+    def serialize_adapter_facts(self, value: FrozenJsonObject | None) -> Any:
+        return thaw_json(value) if value is not None else None
 
     @model_validator(mode="after")
     def validate_restore_correlation(self) -> RestorePayload:

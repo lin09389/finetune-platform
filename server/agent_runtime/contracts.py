@@ -11,6 +11,8 @@ usage counters such as ``completion_tokens`` are allowed.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import math
 import re
@@ -742,6 +744,40 @@ class PlatformSessionState(RuntimeDomainModel):
         return thaw_json(value) if value is not None else None
 
 
+def platform_session_state_canonical_json(value: PlatformSessionState | Mapping[str, Any]) -> str:
+    """Return the cross-language canonical JSON used for Pi state digests."""
+
+    state = value if isinstance(value, PlatformSessionState) else PlatformSessionState.model_validate(value)
+    return json.dumps(
+        state.model_dump(mode="json"),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def platform_session_state_digest(value: PlatformSessionState | Mapping[str, Any]) -> str:
+    """Hash the normalized PlatformSessionState wire payload as UTF-8."""
+
+    return hashlib.sha256(platform_session_state_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def verify_platform_session_state_digest(
+    value: PlatformSessionState | Mapping[str, Any],
+    supplied_digest: object,
+) -> bool:
+    """Compare a Worker digest without treating the supplied value as authority."""
+
+    if not isinstance(supplied_digest, str):
+        return False
+    try:
+        expected = platform_session_state_digest(value)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected, supplied_digest)
+
+
 class PiSessionStateEvent(RuntimeDomainModel):
     """Wire envelope for one normalized native Pi session-state observation."""
 
@@ -782,6 +818,8 @@ class PiSessionStateEvent(RuntimeDomainModel):
     def validate_state_correlation(self) -> PiSessionStateEvent:
         if self.state.session_id != self.session_id or self.state.operation_id != self.operation_id:
             raise ValueError("Pi session-state correlation mismatch")
+        if not verify_platform_session_state_digest(self.state, self.state_digest):
+            raise ValueError("Pi session-state digest mismatch")
         return self
 
 

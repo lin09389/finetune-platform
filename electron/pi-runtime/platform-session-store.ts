@@ -240,27 +240,15 @@ function sanitizeValue(value: unknown): unknown {
   return result;
 }
 
-function persistedResultRef(value: string): JsonObject {
-  const digest = createHash("sha256").update(value, "utf8").digest("hex");
-  return {
-    result_ref: {
-      ref_id: `pi-session-${digest.slice(0, 32)}`,
-      artifact_kind: "snapshot",
-      byte_length: Buffer.byteLength(value, "utf8"),
-      content_type: "text/plain",
-      digest_sha256: digest,
-    },
-  } as unknown as JsonObject;
-}
-
 function persistedValue(value: unknown, key?: string): unknown {
   if (typeof value === "string") {
     const redacted = value
       .replace(AUTH_VALUE_PATTERN, "[REDACTED]")
       .replace(PRIVATE_PATH_PATTERN, "[REDACTED_PATH]");
-    return Buffer.byteLength(redacted, "utf8") > MAX_INLINE_TEXT_BYTES
-      ? persistedResultRef(redacted)
-      : redacted;
+    if (Buffer.byteLength(redacted, "utf8") > MAX_INLINE_TEXT_BYTES) {
+      throw new Error("platform session state contains oversized text; ResultRef backing store is unavailable");
+    }
+    return redacted;
   }
   if (Array.isArray(value)) {
     return value
@@ -311,6 +299,10 @@ function stateDigest(value: unknown): string {
   return createHash("sha256")
     .update(JSON.stringify(stableValue(value)), "utf8")
     .digest("hex");
+}
+
+export function platformSessionStateDigest(value: PlatformSessionState): string {
+  return stateDigest(value);
 }
 
 function canonicalValue(value: unknown): string {
@@ -738,23 +730,28 @@ export class PlatformSessionStore {
   }
 
   appendMessage(message: Message): string {
-    const safeMessage = sanitizeValue(message);
+    const safeMessage = persistedValue(sanitizeValue(message));
     if (!safeMessage || typeof safeMessage !== "object") throw new Error("platform session message is invalid");
     return this.sessionManager.appendMessage(safeMessage as Message);
   }
 
   appendCompaction(summary: string, firstKeptEntryId: string, tokensBefore: number): string {
     if (!Number.isSafeInteger(tokensBefore) || tokensBefore < 0) throw new Error("platform session tokensBefore is invalid");
+    const safeSummary = persistedValue(safeText(summary, "summary"));
+    if (typeof safeSummary !== "string") throw new Error("platform session summary is invalid");
     return this.sessionManager.appendCompaction(
-      safeText(summary, "summary"),
+      safeSummary,
       safeText(firstKeptEntryId, "firstKeptEntryId"),
       tokensBefore,
     );
   }
 
   appendModelChange(provider: string, modelId: string): string {
-    const safeProvider = safeText(provider, "provider");
-    const safeModelId = safeText(modelId, "modelId");
+    const safeProvider = persistedValue(safeText(provider, "provider"));
+    const safeModelId = persistedValue(safeText(modelId, "modelId"));
+    if (typeof safeProvider !== "string" || typeof safeModelId !== "string") {
+      throw new Error("platform session model is invalid");
+    }
     const entryId = this.sessionManager.appendModelChange(safeProvider, safeModelId);
     this.currentModel = {
       ...(this.currentModel || {}),
@@ -765,41 +762,54 @@ export class PlatformSessionStore {
   }
 
   appendThinkingLevelChange(level: string): string {
-    const safeLevel = safeText(level, "level");
+    const safeLevel = persistedValue(safeText(level, "level"));
+    if (typeof safeLevel !== "string") throw new Error("platform session thinking level is invalid");
     const entryId = this.sessionManager.appendThinkingLevelChange(safeLevel);
     this.currentThinkingLevel = safeLevel;
     return entryId;
   }
 
   appendCustomEntry(customType: string, data?: unknown): string {
-    return this.sessionManager.appendCustomEntry(safeText(customType, "customType"), sanitizeValue(data));
+    const safeType = persistedValue(safeText(customType, "customType"));
+    if (typeof safeType !== "string") throw new Error("platform session customType is invalid");
+    return this.sessionManager.appendCustomEntry(safeType, persistedValue(sanitizeValue(data)));
   }
 
   appendSessionInfo(name: string): string {
-    return this.sessionManager.appendSessionInfo(safeText(name, "name"));
+    const safeName = persistedValue(safeText(name, "name"));
+    if (typeof safeName !== "string") throw new Error("platform session name is invalid");
+    return this.sessionManager.appendSessionInfo(safeName);
   }
 
   appendCustomMessageEntry(customType: string, content: string | unknown[], display: boolean, details?: unknown): string {
     if (typeof display !== "boolean") throw new Error("platform session display is invalid");
-    const safeContent = sanitizeValue(content);
+    const safeContent = persistedValue(sanitizeValue(content));
     if (typeof safeContent !== "string" && !Array.isArray(safeContent)) {
       throw new Error("platform session custom message content is invalid");
     }
     return this.sessionManager.appendCustomMessageEntry(
-      safeText(customType, "customType"),
+      (() => {
+        const safeType = persistedValue(safeText(customType, "customType"));
+        if (typeof safeType !== "string") throw new Error("platform session customType is invalid");
+        return safeType;
+      })(),
       safeContent as Parameters<SessionManager["appendCustomMessageEntry"]>[1],
       display,
-      sanitizeValue(details),
+      persistedValue(sanitizeValue(details)),
     );
   }
 
   appendLabelChange(targetId: string, label: string | undefined): string {
-    return this.sessionManager.appendLabelChange(safeText(targetId, "targetId"), label);
+    const safeLabel = label === undefined ? undefined : persistedValue(safeText(label, "label"));
+    if (safeLabel !== undefined && typeof safeLabel !== "string") throw new Error("platform session label is invalid");
+    return this.sessionManager.appendLabelChange(safeText(targetId, "targetId"), safeLabel);
   }
 
   branchWithSummary(branchFromId: string | null, summary: string, details?: unknown): string {
     if (branchFromId !== null) safeText(branchFromId, "branchFromId");
-    return this.sessionManager.branchWithSummary(branchFromId, safeText(summary, "summary"), sanitizeValue(details));
+    const safeSummary = persistedValue(safeText(summary, "summary"));
+    if (typeof safeSummary !== "string") throw new Error("platform session summary is invalid");
+    return this.sessionManager.branchWithSummary(branchFromId, safeSummary, persistedValue(sanitizeValue(details)));
   }
 
   branch(branchFromId: string): void {

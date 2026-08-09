@@ -45,6 +45,7 @@ from agent_runtime.contracts import (
     ToolExecutionMode,
     TurnRequest,
     freeze_json_object,
+    platform_session_state_digest,
 )
 from pydantic import ValidationError
 
@@ -73,6 +74,23 @@ def _binding() -> RuntimeBinding:
         ),
         negotiated_capabilities=RuntimeCapabilities(),
         bound_at=UTC_NOW,
+    )
+
+
+def _session_state() -> PlatformSessionState:
+    return PlatformSessionState(
+        session_id="sess-1",
+        operation_id="op-1",
+        turn_id="turn-1",
+        leaf_id="entry-1",
+        entries=(freeze_json_object({"id": "entry-1", "type": "message"}),),
+        branch=(freeze_json_object({"id": "entry-1", "parentId": None}),),
+        tree=(freeze_json_object({"id": "entry-1", "type": "message"}),),
+        model=freeze_json_object({"provider": "test", "modelId": "build-default"}),
+        thinking_level="low",
+        resource_manifest_digest=DIGEST,
+        workspace_id="workspace-1",
+        approval_policy_version="policy-1",
     )
 
 
@@ -203,40 +221,14 @@ def _all_domain_instances() -> list[object]:
             result_ref=_result_ref(),
             created_at=UTC_NOW,
         ),
-        PlatformSessionState(
-            session_id="sess-1",
-            operation_id="op-1",
-            turn_id="turn-1",
-            leaf_id="entry-1",
-            entries=(freeze_json_object({"id": "entry-1", "type": "message"}),),
-            branch=(freeze_json_object({"id": "entry-1", "parentId": None}),),
-            tree=(freeze_json_object({"id": "entry-1", "type": "message"}),),
-            model=freeze_json_object({"provider": "test", "modelId": "build-default"}),
-            thinking_level="low",
-            resource_manifest_digest=DIGEST,
-            workspace_id="workspace-1",
-            approval_policy_version="policy-1",
-        ),
+        _session_state(),
         PiSessionStateEvent(
             session_id="sess-1",
             operation_id="op-1",
             phase="journal",
             native_event="entry_appended",
-            state_digest=DIGEST,
-            state=PlatformSessionState(
-                session_id="sess-1",
-                operation_id="op-1",
-                turn_id="turn-1",
-                leaf_id="entry-1",
-                entries=(freeze_json_object({"id": "entry-1", "type": "message"}),),
-                branch=(freeze_json_object({"id": "entry-1", "parentId": None}),),
-                tree=(freeze_json_object({"id": "entry-1", "type": "message"}),),
-                model=freeze_json_object({"provider": "test", "modelId": "build-default"}),
-                thinking_level="low",
-                resource_manifest_digest=DIGEST,
-                workspace_id="workspace-1",
-                approval_policy_version="policy-1",
-            ),
+            state_digest=platform_session_state_digest(_session_state()),
+            state=_session_state(),
         ),
         Heartbeat(
             runtime_instance_id="rt-1",

@@ -63,6 +63,7 @@ _MANUAL_REASON_CODES = frozenset(
         "unknown_mutation_outcome",
         "unknown_invocation_result",
         "missing_restore_image",
+        "resource_manifest_mismatch",
         "recovery_timeout",
         "restore_delivery_failed",
         "binding_correlation_mismatch",
@@ -81,6 +82,7 @@ _USER_MESSAGES = {
     "unknown_mutation_outcome": "A Pi mutation may have run before restart. Review it before retrying.",
     "unknown_invocation_result": "A Pi tool result is unknown. Review the session before retrying.",
     "missing_restore_image": "The exact Pi continuation image is missing. Review the session before continuing.",
+    "resource_manifest_mismatch": "The Pi Workspace resources changed during recovery. Review the session before continuing.",
     "recovery_timeout": "Pi recovery timed out. Review the session before continuing.",
     "restore_delivery_failed": "Pi recovery could not reach the Worker. Review the session before continuing.",
     "binding_correlation_mismatch": "The Pi runtime binding is inconsistent. Review the session before continuing.",
@@ -741,6 +743,7 @@ class PiRecoveryCoordinator:
         worker: Any,
         *,
         restore_state_transform: Callable[[str, RuntimeRestoreState], RuntimeRestoreState] | None = None,
+        restore_adapter_facts: Callable[[str, PlatformSessionState], Mapping[str, Any]] | None = None,
         timeout_seconds: float | None = None,
     ) -> list[PiRecoveryDispatch]:
         """Claim all safe active Pi restores for one compatible Worker.
@@ -780,12 +783,13 @@ class PiRecoveryCoordinator:
                     decision,
                     worker,
                     restore_state_transform=restore_state_transform,
+                    restore_adapter_facts=restore_adapter_facts,
                     timeout_seconds=timeout_seconds,
                 )
-            except PiRestoreStateUnavailable:
+            except PiRestoreStateUnavailable as exc:
                 failed = PiRecoveryDecision(
                     "manual_review",
-                    "missing_restore_image",
+                    exc.reason_code if exc.reason_code in _MANUAL_REASON_CODES else "missing_restore_image",
                     "review_pi_recovery",
                     turn_id=decision.turn_id,
                     operation_id=decision.operation_id,
@@ -823,6 +827,7 @@ class PiRecoveryCoordinator:
         worker: Any,
         *,
         restore_state_transform: Callable[[str, RuntimeRestoreState], RuntimeRestoreState] | None,
+        restore_adapter_facts: Callable[[str, PlatformSessionState], Mapping[str, Any]] | None,
         timeout_seconds: float | None,
     ) -> PiRecoveryDispatch:
         if decision.snapshot_id is None or decision.snapshot_sequence is None or decision.turn_id is None or decision.operation_id is None:
@@ -832,6 +837,7 @@ class PiRecoveryCoordinator:
         if snapshot is None:
             raise PiRestoreStateUnavailable("recovery snapshot disappeared")
         pending_state: RuntimeRestoreState | None = None
+        adapter_facts: Mapping[str, Any] | None = None
         if decision.pending_invocation_id:
             row = self.repository.get_invocation(decision.pending_invocation_id)
             if row is None:
@@ -853,6 +859,10 @@ class PiRecoveryCoordinator:
                 restore_payload["source_operation_id"] = restored_state.operation_id
             except Exception as exc:  # noqa: BLE001 - corrupt restore images fail closed
                 raise PiRestoreStateUnavailable("durable Pi session-state image is invalid") from exc
+            if restore_adapter_facts is not None:
+                adapter_facts = restore_adapter_facts(session_id, restored_state)
+                if not isinstance(adapter_facts, Mapping):
+                    raise PiRestoreStateUnavailable("Pi restore adapter facts are invalid")
         if pending_state is not None:
             restore_payload["pending_invocation_id"] = decision.pending_invocation_id
             restore_payload["restore_state"] = pending_state.model_dump(mode="json")
@@ -897,6 +907,12 @@ class PiRecoveryCoordinator:
         # claims bind only after the operation and recovery state are durable.
         if not write.duplicate:
             self._bind_worker(session_id, worker)
+        frame_payload = dict(restore_payload)
+        if adapter_facts is not None:
+            # The adapter/resource roots exist only on this authenticated
+            # Python-to-Worker frame.  The safe restore_payload accepted above
+            # is the only value written to the SQLite operation/journal.
+            frame_payload["adapter_facts"] = dict(adapter_facts)
         frame = RestoreFrame(
             frame_id=restore_frame_id,
             correlation_id=decision.turn_id,
@@ -904,7 +920,7 @@ class PiRecoveryCoordinator:
             operation_id=restore_operation_id,
             sequence=int(write.journal["sequence"]),
             sent_at=datetime.now(UTC),
-            payload=RestorePayload.model_validate(restore_payload),
+            payload=RestorePayload.model_validate(frame_payload),
         )
         return PiRecoveryDispatch(
             session_id=session_id,

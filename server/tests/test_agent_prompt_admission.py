@@ -530,13 +530,14 @@ def test_late_old_owner_cancellation_cannot_interrupt_reclaimed_prompt(tmp_path:
         AgentSessionRepository(db_path),
         model_call=lambda _messages: "done",
     )
+    lease_now = datetime.now(UTC)
     old_lease = service.repository.acquire_prompt_lease(
         session_id=session_id,
         prompt_id="prompt-old",
         command_id="command-old",
         owner_instance_id=service.background_manager._owner_instance_id,
         payload={"content": "old"},
-        now=_utc(),
+        now=lease_now,
         lease_seconds=5,
     )
     service.repository.update_session(
@@ -570,7 +571,7 @@ def test_late_old_owner_cancellation_cannot_interrupt_reclaimed_prompt(tmp_path:
             command_id="command-new",
             owner_instance_id="instance-new",
             payload={"content": "new"},
-            now=_utc(seconds=5),
+            now=lease_now + timedelta(seconds=5),
             lease_seconds=30,
         )
         service.repository.update_session(

@@ -15,7 +15,11 @@ from agent_session.session_state_machine import AgentSessionStateMachine
 
 from core.db_manager import get_db_pool
 
-from .contracts import MAX_INLINE_TEXT_BYTES, PlatformSessionState
+from .contracts import (
+    MAX_INLINE_TEXT_BYTES,
+    PlatformSessionState,
+    verify_platform_session_state_digest,
+)
 from .reducer import (
     SNAPSHOT_SCHEMA_VERSION,
     classify_recovery,
@@ -82,19 +86,6 @@ _PI_SESSION_HIDDEN_KEYS = frozenset(
 )
 
 
-def _pi_result_ref(value: str) -> dict[str, object]:
-    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
-    return {
-        "result_ref": {
-            "ref_id": f"pi-session-{digest[:32]}",
-            "artifact_kind": "snapshot",
-            "byte_length": len(value.encode("utf-8")),
-            "content_type": "text/plain",
-            "digest_sha256": digest,
-        }
-    }
-
-
 def _sanitize_pi_session_value(value: Any, *, key: str | None = None) -> Any:
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
@@ -116,7 +107,9 @@ def _sanitize_pi_session_value(value: Any, *, key: str | None = None) -> Any:
         if not isinstance(safe, str):
             return safe
         if len(safe.encode("utf-8")) > MAX_INLINE_TEXT_BYTES:
-            return _pi_result_ref(safe)
+            raise AgentRuntimeRepositoryError(
+                "Pi session-state contains oversized text; ResultRef backing store is unavailable"
+            )
         return safe
     return _as_json_value(value)
 
@@ -134,6 +127,15 @@ def _prepare_pi_session_state(value: Mapping[str, Any]) -> dict[str, Any]:
         raise AgentRuntimeRepositoryError("Pi session-state serialization failed")
     _reject_secret_keys(prepared)
     return prepared
+
+
+def _verify_pi_session_state_digest(value: Mapping[str, Any], supplied_digest: object) -> None:
+    try:
+        valid = verify_platform_session_state_digest(value, supplied_digest)
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise AgentRuntimeRepositoryError("Pi session-state digest mismatch")
 
 
 class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
@@ -1881,6 +1883,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         phase: str,
         native_event: str,
         state: Mapping[str, Any],
+        state_digest: str,
     ) -> RuntimeWriteResult:
         """Persist one normalized Pi state and its recovery snapshot atomically.
 
@@ -1891,6 +1894,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
 
         if not phase or not native_event:
             raise AgentRuntimeRepositoryError("Pi session-state identity is incomplete")
+        _verify_pi_session_state_digest(state, state_digest)
         prepared = _prepare_pi_session_state(state)
         if prepared.get("session_id") != session_id or prepared.get("operation_id") != operation_id:
             raise RuntimeIdentityConflict("Pi session-state correlation conflict")

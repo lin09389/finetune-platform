@@ -445,7 +445,7 @@
             "turn_id": "turn-1",
             "workspace_id": "workspace-1"
           },
-          "state_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          "state_digest": "30740113a997f1fc1b5388fe208eab2f54471ed621947763b4beb475db721505"
         }
       },
       "schema_version": "agent.pi.runtime.v1",

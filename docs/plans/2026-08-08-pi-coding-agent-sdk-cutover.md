@@ -385,8 +385,10 @@ delivery, corrupt/gapped state, and cancellation during compaction.
 
 Version compaction and tree DTOs in `agent.pi.runtime.v1`. Commit transcript
 entries, compaction summary references, active branch, model/thinking changes,
-and resource-manifest digest through one UnitOfWork. Large content uses
-`ResultRef`; hidden reasoning and secrets are redacted before persistence.
+and resource-manifest digest through one UnitOfWork. Large content may use an
+already-backed `ResultRef`; until a Python-authority upload seam exists,
+oversized native content is rejected. Hidden reasoning and secrets are
+redacted before persistence.
 
 **Step 3: Restore an in-memory Pi session**
 
@@ -405,49 +407,60 @@ git add electron/pi-runtime server/agent_runtime server/tests/test_pi_session_tr
 git commit -m "feat(agent): persist pi session compaction and tree state"
 ```
 
-**Task 12 acceptance record (2026-08-09; one atomic local commit, not pushed):**
+**Task 12 follow-up acceptance record (2026-08-09; one atomic local commit, not pushed):**
 
-Implemented the Build-only native SDK boundary with `SessionManager.inMemory()`
-and public session-tree APIs for branch/fork/reset/navigation. Native
-`compaction_start`/`compaction_end` and `auto_retry_start`/`auto_retry_end`
-events are converted to normalized platform state events; retry is bounded to
-two retries and exhaustion is terminal. The platform store observes native
-entries once, records the active branch/tree, and emits a pre-compaction state
-before the SDK compaction call. Python adds strict session-state DTOs and
-commits each normalized transcript/tree/model/thinking/resource-digest fact
-and its folded snapshot through the same SQLite UnitOfWork. Duplicate frame
-identity is idempotent; unknown phase/native event, sequence gap, corrupt
-snapshot, unresolved `ResultRef`, and compaction cancellation fail closed.
-Wave B recovery now carries the durable Pi state through the existing
-`runtime.restore` path with an explicit source-operation correlation; no new
-recovery, lease, or ownership mechanism was added.
+Closed the two recovery-integrity gaps found in review. Python now recomputes
+`PlatformSessionState` using sorted-key canonical JSON, `ensure_ascii=False`,
+and UTF-8 SHA-256 before the repository/UoW write; the supplied digest is
+constant-time compared and is never used as a snapshot digest. The protocol
+and provider reject a mismatch with a stable, secret-free error before any
+session-state journal, snapshot, or new outbox row. TypeScript uses the same
+canonicalization for native events, and the golden fixture plus Unicode parity
+test use a real digest.
+
+Coding-agent restart recovery now rebuilds the current trusted resource
+manifest through the existing Python Task 11 adapter-facts seam. It compares
+the rebuilt digest with the durable state, attaches the verified model,
+Workspace, approval, and resource facts only to the authenticated private
+`runtime.restore` frame, and persists a safe restore payload without roots.
+Missing, changed, or mismatched resources become `needs_manual_review` and do
+not send `runtime.restore`; the empty-manifest restore path remains intact.
+
+The ResultStore audit confirmed that Python `ManagedResultStore` can provide
+opaque filesystem refs with integrity and authorization checks, but the current
+PlatformSessionStore has no safe Python-authority upload/commit seam for native
+large transcript content. Therefore Pi state admission now fails closed at the
+65,536-byte inline limit before the native append, and never emits a fake or
+unbacked `ResultRef`. A separately scoped upload/resolve protocol is required
+before Pi state can persist larger recoverable content.
 
 Verification passed:
 
 - `npm run build:pi-runtime`.
-- The affected Node command covering compaction/store/host/resources/SDK gate/
-  protocol/worker: 52 passed, 0 failed; the dedicated compaction file: 4/4.
-- The focused Python command covering runtime recovery, UnitOfWork/contracts,
-  Worker registry, Pi host, restart recovery, session-tree recovery, and
-  protocol: 177 collected, 177 passed, 0 skipped.
-  The new session-tree/restart integration cases passed 4/4 and 7/7.
-- `test_agent_prompt_admission.py`: 16/16 passed under a process-local frozen
-  clock because its existing `_utc()` fixture is fixed at 12:00 UTC while the
-  current wall clock is later; the product code and test source were not
-  changed for this environmental correction.
-- Precise Ruff, Python `py_compile`, `git diff --check`, and the production
-  Pi/runtime scan for the sensitive fixture values all passed. No dependency
-  or lockfile was changed.
+- `node --test electron/test/pi-coding-agent-compaction.test.js`: 6 passed,
+  0 failed.
+- Affected real SDK host/store/resource/protocol command: 45 passed, 0 failed.
+- Task 12 Python seam command (`test_pi_session_tree_recovery.py`,
+  `test_pi_restart_recovery.py`, `test_agent_runtime_contracts.py`): 84 passed.
+- Wave B recovery/UoW/prompt-admission command: 52 passed; Task 11 resource,
+  adapter-facts, and ResultStore command: 56 collected, 55 passed, 1 skipped.
+- Python protocol parity: 58 passed; TypeScript golden parity: 1 passed.
+- Exact changed-file Ruff, `py_compile`, `git diff --check`, and the
+  production sensitive-value/path scan passed. No dependency or lockfile was
+  changed. An initial aggregate pytest invocation was stopped after its
+  fixed-time prompt fixture blocked; the split commands above are the final
+  evidence, after making that existing test clock-relative.
 
-Limitations and rollback boundary: a state-only restore with a non-empty
-resource-manifest digest is rejected unless the matching Python resource facts
-are available; the host never substitutes an empty manifest silently. Large
-transcript/summary text is represented by `ResultRef` and an unresolved ref is
-not replayed automatically. The change adds no migration and does not touch
-DeepAgents, Train/Hybrid, the client protocol, or the untracked `pi/` checkout.
-Revert the single Task 12 commit (SHA is recorded in the task handoff) to
-remove this behavior; the prior Core/DeepAgents rollback paths and SQLite
-schema remain intact.
+Limitations and rollback boundary: resource roots remain private to the
+authenticated local restore frame; they are not persisted in SQLite/session
+state/public DTOs/renderer payloads. Pi state larger than the inline limit is
+currently rejected until a scoped authoritative artifact-upload seam exists.
+This follow-up does not add a migration, Pi JSONL dependency, second recovery
+or lease mechanism, or any Task 13 behavior, and does not touch DeepAgents,
+Train/Hybrid, the client protocol, or the untracked `pi/` checkout. Revert the
+single follow-up commit recorded in the handoff to restore the prior Task 12
+behavior; the prior Core/DeepAgents rollback paths and SQLite schema remain
+intact.
 
 ### Task 13: Retire duplicate Goal, Phase, WorkUnit, and subagent control for Pi
 

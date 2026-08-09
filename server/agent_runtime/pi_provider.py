@@ -22,13 +22,19 @@ from typing import Any
 from agent_session.repository import AgentSessionRepository
 from agent_session.runtime_contract import PI_BUILD_PROMPT, resolve_runtime_provider
 
-from .approval_resume import PiApprovalResolution, PiApprovalResumeCoordinator
+from .approval_resume import (
+    PiApprovalResolution,
+    PiApprovalResumeCoordinator,
+    PiRestoreStateUnavailable,
+)
 from .contracts import (
     CancellationRequest,
     CancelReason,
     CanonicalToolResult,
+    PlatformSessionState,
     TurnRequest,
     thaw_json,
+    verify_platform_session_state_digest,
 )
 from .intervention import PiInterventionService
 from .protocol import (
@@ -323,6 +329,62 @@ def _restore_state_for_host(
     return restore_state.model_copy(update={"tools": tuple(tools)})
 
 
+def _restore_adapter_facts_for_state(
+    session: Mapping[str, Any],
+    state: PlatformSessionState,
+    *,
+    trusted_platform_root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Rebuild current trusted resources for a durable session-state image."""
+
+    try:
+        marker = _adapter_marker(
+            session,
+            "coding-agent",
+            trusted_platform_root=trusted_platform_root,
+        )
+    except PiRuntimeSelectionError as exc:
+        raise PiRestoreStateUnavailable(
+            "Pi resource manifest could not be rebuilt",
+            reason_code="resource_manifest_mismatch",
+        ) from exc
+    raw = marker.get(_PI_RUNTIME_ADAPTER_FACTS_KEY)
+    if not isinstance(raw, Mapping):
+        raise PiRestoreStateUnavailable(
+            "Pi resource manifest could not be rebuilt",
+            reason_code="resource_manifest_mismatch",
+        )
+    thawed = thaw_json(raw)
+    if not isinstance(thawed, dict):
+        raise PiRestoreStateUnavailable(
+            "Pi resource manifest could not be rebuilt",
+            reason_code="resource_manifest_mismatch",
+        )
+    facts = dict(thawed)
+    resources = facts.get("resources")
+    if not isinstance(resources, Mapping) or resources.get("manifestDigest") != state.resource_manifest_digest:
+        raise PiRestoreStateUnavailable(
+            "Pi resource manifest does not match the durable session state",
+            reason_code="resource_manifest_mismatch",
+        )
+    if state.model is None or state.workspace_id is None or state.approval_policy_version is None:
+        raise PiRestoreStateUnavailable("durable Pi adapter facts are incomplete")
+    if facts.get("workspace") != {"workspaceId": state.workspace_id} or facts.get("approval") != {
+        "policyVersion": state.approval_policy_version
+    }:
+        raise PiRestoreStateUnavailable(
+            "Pi Workspace or approval facts do not match the durable session state",
+            reason_code="resource_manifest_mismatch",
+        )
+    # The model/thinking transition is part of the verified durable state.  The
+    # resource roots and manifest bytes are rebuilt from the current Python
+    # authority above and are never taken from the Worker state.
+    facts["model"] = thaw_json(state.model)
+    facts["workspace"] = {"workspaceId": state.workspace_id}
+    facts["approval"] = {"policyVersion": state.approval_policy_version}
+    return facts
+
+
 class PiRuntimeProvider:
     """Durable Python control plane for explicit Pi Build sessions."""
 
@@ -583,9 +645,18 @@ class PiRuntimeProvider:
                 trusted_platform_root=self._trusted_platform_root,
             )
 
+        def restore_adapter_facts(session_id: str, state: PlatformSessionState) -> Mapping[str, Any]:
+            session = self._session(session_id)
+            return _restore_adapter_facts_for_state(
+                session,
+                state,
+                trusted_platform_root=self._trusted_platform_root,
+            )
+
         dispatches = self._recovery.prepare_for_worker(
             registration,
             restore_state_transform=restore_state_transform if host == "coding-agent" else None,
+            restore_adapter_facts=restore_adapter_facts if host == "coding-agent" else None,
             timeout_seconds=timeout,
         )
         summary = dict(self._recovery.last_summary)
@@ -990,6 +1061,8 @@ class PiRuntimeProvider:
             or event.state.operation_id != handle.operation_id
         ):
             raise RuntimeIdentityConflict("Pi session-state correlation conflict")
+        if not verify_platform_session_state_digest(event.state, event.state_digest):
+            raise PiRuntimeError("Pi session-state digest mismatch")
         self.repository.record_pi_session_state(
             session_id=frame.session_id,
             frame_id=frame.frame_id,
@@ -997,6 +1070,7 @@ class PiRuntimeProvider:
             phase=event.phase,
             native_event=event.native_event,
             state=thaw_json(event.state.model_dump(mode="python")),
+            state_digest=event.state_digest,
         )
         self._publish_committed(frame.session_id)
 

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * Strict wire DTO/decoder mirror for agent.pi.runtime.v1.
  *
@@ -112,6 +114,20 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => stableValue(item));
+  if (!isObject(value)) return value;
+  return Object.fromEntries(
+    Object.keys(value).sort().map((key) => [key, stableValue(value[key])]),
+  );
+}
+
+function platformSessionStateDigest(value: JsonObject): string {
+  return createHash("sha256")
+    .update(JSON.stringify(stableValue(value)), "utf8")
+    .digest("hex");
 }
 
 function assertNoForbiddenSecretFields(value: unknown, path: string): void {
@@ -692,6 +708,10 @@ function requirePlatformSessionStateEvent(value: unknown, path: string): JsonObj
   }
   const digest = requireHexDigest(value.state_digest, `${path}.state_digest`);
   if (digest === null) throw new ProtocolError(`${path}.state_digest is required`);
+  const state = requirePlatformSessionState(value.state, `${path}.state`);
+  if (platformSessionStateDigest(state) !== digest) {
+    throw new ProtocolError(`${path}.state_digest does not match state`);
+  }
   return asJsonObject({
     contract_kind: "event",
     session_id: requireString(value.session_id, `${path}.session_id`),
@@ -699,7 +719,7 @@ function requirePlatformSessionStateEvent(value: unknown, path: string): JsonObj
     phase,
     native_event: nativeEvent,
     state_digest: digest,
-    state: requirePlatformSessionState(value.state, `${path}.state`),
+    state,
   });
 }
 
@@ -1157,7 +1177,7 @@ function validatePayload(type: FrameType, payload: unknown): JsonObject {
     case "runtime.restore":
       assertExactKeys(
         payload,
-        new Set(["restore_sequence", "snapshot_ref", "pending_invocation_id", "restore_state", "session_state", "source_operation_id"]),
+        new Set(["restore_sequence", "snapshot_ref", "pending_invocation_id", "restore_state", "session_state", "source_operation_id", "adapter_facts"]),
         "payload",
         new Set(["restore_sequence"]),
       );
@@ -1180,6 +1200,9 @@ function validatePayload(type: FrameType, payload: unknown): JsonObject {
           ? null
           : requirePlatformSessionState(payload.session_state, "payload.session_state"),
         source_operation_id: requireOptionalString(payload.source_operation_id, "payload.source_operation_id"),
+        adapter_facts: payload.adapter_facts === undefined || payload.adapter_facts === null
+          ? null
+          : requireJsonObject(payload.adapter_facts, "payload.adapter_facts"),
       });
     case "runtime.close_session":
       assertExactKeys(payload, new Set(["reason"]), "payload");
