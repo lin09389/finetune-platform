@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent_runtime.resource_manifest import (
+    RESOURCE_MANIFEST_SCHEMA_VERSION,
+    ResourceManifestError,
+    build_trusted_resource_manifest,
+)
 from cloud_models import CloudProviderRepository
 
 from agent_session.model_capabilities import agent_model_tool_calling_status
@@ -15,7 +21,12 @@ from agent_session.models import (
     AgentSessionPreferencesUpdate,
     AgentSessionResponse,
 )
-from agent_session.permission import default_deepagents_permission_metadata, normalize_autonomy_mode
+from agent_session.permission import (
+    default_deepagents_permission_metadata,
+    normalize_autonomy_mode,
+    permission_policy_for_agent,
+)
+from agent_session.runtime_contract import resolve_runtime_provider
 from agent_session.runtime_policy import build_agent_runtime_policy
 from agent_session.state import ensure_session_state
 from api.workspace import resolve_agent_workspace
@@ -30,7 +41,46 @@ SAVED_CLOUD_PROVIDER_PRIORITY = ("deepseek", "openrouter", "openai")
 _CALLER_METADATA_KEYS = frozenset({"orchestration_mode", "runtime_provider"})
 _ORCHESTRATION_MODES = frozenset({"legacy", "shadow", "controlled"})
 _RUNTIME_PROVIDERS = frozenset({"deepagents", "pi"})
+_PI_ADAPTER_FACTS_KEY = "pi_adapter_facts"
+_PI_MODEL_FACT_SCHEMA = "platform.model.v1"
+_PI_APPROVAL_POLICY_VERSION = "approval.v1"
+_PI_MODEL_API_OPENAI = "openai-completions"
+_PI_MODEL_API_ANTHROPIC = "anthropic-messages"
+_PI_MODEL_CONTEXT_WINDOW = 128_000
+_PI_MODEL_MAX_TOKENS = 16_384
 cloud_provider_repository = CloudProviderRepository(secure_storage)
+
+
+def _safe_pi_fact_identity(value: object) -> str | None:
+    """Accept only persisted provider/model identities safe for the Pi fact."""
+
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > 256:
+        return None
+    lowered = candidate.lower()
+    if any(
+        marker in lowered
+        for marker in (
+            "api_key",
+            "apikey",
+            "authorization",
+            "bearer ",
+            "credential",
+            "password",
+            "provider_secret",
+            "runtime_token",
+            "secret",
+            "token",
+            "https://",
+            "http://",
+        )
+    ):
+        return None
+    if any(character in candidate for character in ("?", "&", "#", "=", "\\", "\r", "\n")):
+        return None
+    return candidate
 
 
 class SessionLifecycleService:
@@ -68,6 +118,188 @@ class SessionLifecycleService:
                 safe["runtime_provider"] = normalized_provider
         return safe
 
+    def refresh_pi_adapter_facts(
+        self,
+        session: Mapping[str, Any],
+        *,
+        provider: str | None,
+        model: str | None,
+        model_configured: bool,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Refresh server-owned Pi facts from the current persisted authority.
+
+        Creation writes the first snapshot, while prompt startup calls this
+        again after resolving any persisted model change.  Resource declarations
+        stay declarative here; ``PiRuntimeProvider`` recompiles their content
+        and digest through ``TrustedResourceManifest`` immediately before
+        accepting a turn.
+        """
+
+        next_metadata = dict(metadata if metadata is not None else session.get("metadata") or {})
+        next_metadata.pop(_PI_ADAPTER_FACTS_KEY, None)
+        facts = self._compile_pi_adapter_facts(
+            session,
+            provider=provider,
+            model=model,
+            model_configured=model_configured,
+            metadata=next_metadata,
+        )
+        if facts is not None:
+            next_metadata[_PI_ADAPTER_FACTS_KEY] = facts
+        return next_metadata
+
+    def _compile_pi_adapter_facts(
+        self,
+        session: Mapping[str, Any],
+        *,
+        provider: str | None,
+        model: str | None,
+        model_configured: bool,
+        metadata: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Compile the existing ``platform.agent-session-facts.v1`` payload.
+
+        This compiler intentionally has no caller-facing input for facts.  The
+        model identity comes from the session columns, Workspace identity/path
+        is revalidated through the Workspace resolver, approval is exercised
+        through the existing permission policy, and resources are fixed to
+        server-selected Workspace declarations.
+        """
+
+        try:
+            runtime_provider = resolve_runtime_provider(metadata)
+        except ValueError:
+            return None
+        task_mode = str(metadata.get("task_mode") or "build").strip().lower()
+        if (
+            runtime_provider != "pi"
+            or str(session.get("agent_id") or "build") != "build"
+            or task_mode in {"train", "hybrid"}
+            or not model_configured
+        ):
+            return None
+
+        provider_identity = _safe_pi_fact_identity(provider)
+        model_identity = _safe_pi_fact_identity(model)
+        if provider_identity is None or model_identity is None:
+            return None
+
+        workspace_raw = metadata.get("workspace")
+        workspace = workspace_raw if isinstance(workspace_raw, Mapping) else {}
+        workspace_id = _safe_pi_fact_identity(workspace.get("id"))
+        workspace_path = workspace.get("path")
+        project_path = session.get("project_path")
+        if (
+            workspace_id is None
+            or not isinstance(project_path, str)
+            or not project_path.strip()
+            or not isinstance(workspace_path, str)
+            or not workspace_path.strip()
+        ):
+            return None
+        user_id = metadata.get("user_id")
+        user_id = user_id if isinstance(user_id, str) and user_id.strip() else None
+        try:
+            resolved_project_path, resolved_workspace_id = resolve_agent_workspace(
+                workspace_id,
+                project_path,
+                user_id=user_id,
+            )
+            if resolved_workspace_id != workspace_id:
+                return None
+            if Path(resolved_project_path).resolve() != Path(project_path).resolve():
+                return None
+            if Path(workspace_path).resolve() != Path(resolved_project_path).resolve():
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+        agent_id = str(session.get("agent_id") or "build")
+        agent = self.service.agent_registry.get(agent_id)
+        if agent is None or not agent.can_start_directly:
+            return None
+        try:
+            # Keep approval semantics in the existing policy implementation;
+            # the Pi fact carries only its version, never a second policy.
+            permission_policy = permission_policy_for_agent(agent, agent_id, dict(metadata))
+            if permission_policy.autonomy_mode() not in {"safe_auto", "confirm_all", "read_only"}:
+                return None
+            permission_policy.interrupt_on()
+        except Exception:
+            return None
+
+        resource_declarations = self._pi_workspace_resource_declarations(resolved_project_path)
+        facts: dict[str, Any] = {
+            "model": {
+                "schemaVersion": _PI_MODEL_FACT_SCHEMA,
+                "provider": provider_identity,
+                "modelId": model_identity,
+                "api": self._pi_model_api(provider_identity),
+                "name": model_identity,
+                "reasoning": False,
+                "input": ["text"],
+                "contextWindow": _PI_MODEL_CONTEXT_WINDOW,
+                "maxTokens": _PI_MODEL_MAX_TOKENS,
+            },
+            "workspace": {"workspaceId": workspace_id},
+            "approval": {"policyVersion": _PI_APPROVAL_POLICY_VERSION},
+            "resources": {
+                "schemaVersion": RESOURCE_MANIFEST_SCHEMA_VERSION,
+                "resources": resource_declarations,
+            },
+        }
+        candidate_metadata = dict(metadata)
+        candidate_metadata[_PI_ADAPTER_FACTS_KEY] = facts
+        candidate_session = dict(session)
+        candidate_session.update(
+            {
+                "project_path": resolved_project_path,
+                "provider": provider_identity,
+                "model": model_identity,
+                "metadata": candidate_metadata,
+            }
+        )
+        try:
+            # This validates the server-selected declarations now.  The
+            # provider intentionally repeats the read/hash at turn start so a
+            # changed file cannot leave a stale manifest in the worker.
+            build_trusted_resource_manifest(candidate_session)
+        except ResourceManifestError:
+            return None
+        return facts
+
+    @staticmethod
+    def _pi_workspace_resource_declarations(project_path: str) -> list[dict[str, Any]]:
+        """Return only the canonical Workspace context selected by the server."""
+
+        try:
+            root = Path(project_path).resolve(strict=True)
+            agents_file = root / "AGENTS.md"
+            if not agents_file.is_file():
+                return []
+        except (OSError, RuntimeError, ValueError):
+            return []
+        return [
+            {
+                "kind": "context",
+                "canonicalReference": "AGENTS.md",
+                "precedence": 0,
+                "trustOrigin": "workspace",
+            }
+        ]
+
+    @staticmethod
+    def _pi_model_api(provider: str) -> str:
+        if provider.strip().lower() == "anthropic":
+            return _PI_MODEL_API_ANTHROPIC
+        try:
+            config = cloud_provider_repository.get(provider)
+        except Exception:
+            config = {}
+        interface = str(config.get("interface_format") or "").strip().lower() if isinstance(config, dict) else ""
+        return _PI_MODEL_API_ANTHROPIC if interface == "anthropic-messages" else _PI_MODEL_API_OPENAI
+
     def create_session(self, request: AgentSessionCreate, user_id: str | None = None) -> AgentSessionResponse:
         project_path, workspace_id = resolve_agent_workspace(
             request.workspace_id,
@@ -101,6 +333,19 @@ class SessionLifecycleService:
             )
         if user_id:
             metadata["user_id"] = user_id
+        metadata = self.refresh_pi_adapter_facts(
+            {
+                "agent_id": agent.id,
+                "project_path": project_path,
+                "provider": provider,
+                "model": model,
+                "metadata": metadata,
+            },
+            provider=provider,
+            model=model,
+            model_configured=model_configured,
+            metadata=metadata,
+        )
         session = self.service.repository.create_session(
             {
                 "chat_session_id": request.chat_session_id,

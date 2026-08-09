@@ -388,7 +388,25 @@ class BackgroundTaskManagerService:
             )
             metadata["failure_kind"] = None
             metadata["next_action"] = None
-            if effective_provider != session.get("provider") or effective_model != session.get("model"):
+            pi_runtime = self._is_pi_runtime(metadata)
+            if pi_runtime:
+                metadata = self.service.lifecycle.refresh_pi_adapter_facts(
+                    {
+                        **session,
+                        "provider": effective_provider,
+                        "model": effective_model,
+                        "metadata": metadata,
+                    },
+                    provider=effective_provider,
+                    model=effective_model,
+                    model_configured=model_configured,
+                    metadata=metadata,
+                )
+            if (
+                effective_provider != session.get("provider")
+                or effective_model != session.get("model")
+                or pi_runtime
+            ):
                 session = repository.update_session(
                     session_id,
                     provider=effective_provider,
@@ -426,7 +444,7 @@ class BackgroundTaskManagerService:
                 content=request.content,
                 payload={"role": "user", "source": "prompt", "prompt_id": prompt_id},
             )
-            if self._is_pi_runtime(metadata):
+            if pi_runtime:
                 metadata["runtime_provider"] = "pi"
                 metadata["runtime"] = "pi"
                 metadata["pi_thread_id"] = f"agent_session:{session_id}:pi"
@@ -678,11 +696,25 @@ class BackgroundTaskManagerService:
         ):
             status = self.service.lifecycle.get_model_configuration_status(provider, model, configured)
             raise AgentConfigurationError(str(status["message"] or "Agent 模型未配置：请先在模型运行/Agent 工作台选择 provider 和 model。"))
-        if provider != session.get("provider") or model != session.get("model"):
+        pi_runtime = self._is_pi_runtime(metadata)
+        if pi_runtime:
+            metadata = self.service.lifecycle.refresh_pi_adapter_facts(
+                {
+                    **session,
+                    "provider": provider,
+                    "model": model,
+                    "metadata": metadata,
+                },
+                provider=provider,
+                model=model,
+                model_configured=configured,
+                metadata=metadata,
+            )
+        if provider != session.get("provider") or model != session.get("model") or pi_runtime:
             repository.update_session(session_id, provider=provider, model=model, metadata=metadata)
             session = repository.get_session(session_id) or session
 
-        if self._is_pi_runtime(metadata):
+        if pi_runtime:
             metadata["runtime_provider"] = "pi"
             metadata["runtime"] = "pi"
             metadata["pi_thread_id"] = f"agent_session:{session_id}:pi"
