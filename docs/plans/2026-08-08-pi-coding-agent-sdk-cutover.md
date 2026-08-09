@@ -462,6 +462,19 @@ single follow-up commit recorded in the handoff to restore the prior Task 12
 behavior; the prior Core/DeepAgents rollback paths and SQLite schema remain
 intact.
 
+**Main-thread integration record (2026-08-09):** Task 12 was integrated into
+`master` as `1e05711` followed by the integrity remediation `a681630`. The
+main-thread Python Pi/Wave B/UnitOfWork/ResultStore/application suite passed
+309 tests with one Windows executable-mode case skipped. The complete Electron
+desktop suite passed 119 tests with one historical isolated-spike case skipped.
+The Pi TypeScript build, precise changed-file Ruff and Python byte compilation,
+`git diff --check`, and the production sensitive-value scan passed. No client
+files changed, so the client build was not part of this Task 12 acceptance.
+Rollback requires reverting `a681630` and then `1e05711`; persisted journal and
+snapshot facts remain readable, while sessions containing native state larger
+than 65,536 bytes continue to fail closed until an authoritative artifact
+upload/resolve seam is delivered.
+
 ### Task 13: Retire duplicate Goal, Phase, WorkUnit, and subagent control for Pi
 
 **Files:**
