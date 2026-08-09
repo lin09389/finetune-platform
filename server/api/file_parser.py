@@ -2,6 +2,8 @@
 文件解析 API 端点
 支持文件上传、解析、向量化、检索
 """
+import asyncio
+import inspect
 import logging
 import os
 import shutil
@@ -11,9 +13,106 @@ from typing import Any
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
+from core.config import settings
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/files", tags=["文件解析"])
+
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+_MAX_BATCH_FILES = 10
+
+
+class _UploadTooLarge(Exception):
+    """Internal marker for a bounded upload that exceeded its byte limit."""
+
+
+async def _await_cancellation_safely(awaitable: Any) -> Any:
+    """Keep an async/threaded operation alive until it finishes after cancellation."""
+    task = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        raise
+
+
+def _run_async_callable_in_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a sync or async callable on a worker thread."""
+    result = func(*args, **kwargs)
+    if inspect.isawaitable(result):
+
+        async def await_result() -> Any:
+            return await result
+
+        return asyncio.run(await_result())
+    return result
+
+
+async def _run_off_loop(func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run parser/vector/storage work away from the request event loop."""
+    return await _await_cancellation_safely(
+        asyncio.to_thread(_run_async_callable_in_thread, func, *args, **kwargs)
+    )
+
+
+def _safe_filename(filename: str | None) -> str:
+    """Return a display/storage name without user-controlled path components."""
+    candidate = (filename or "").replace("\x00", "").replace("\\", "/")
+    candidate = os.path.basename(candidate)
+    return candidate if candidate and candidate not in (".", "..") else "uploaded_file"
+
+
+async def _write_upload_in_chunks(
+    file: UploadFile,
+    destination: str,
+    max_size: int,
+) -> int:
+    """Copy an upload to disk while reading no more than one bounded chunk."""
+    if file.size is not None and file.size > max_size:
+        raise _UploadTooLarge
+
+    file_size = 0
+    with open(destination, "wb") as output:
+        while True:
+            read_size = min(_UPLOAD_CHUNK_SIZE, max_size - file_size + 1)
+            chunk = await _await_cancellation_safely(file.read(read_size))
+            if not chunk:
+                break
+
+            next_size = file_size + len(chunk)
+            if next_size > max_size:
+                raise _UploadTooLarge
+
+            await _run_off_loop(output.write, chunk)
+            file_size = next_size
+
+    return file_size
+
+
+def _upload_too_large_error(max_size: int) -> HTTPException:
+    return HTTPException(
+        status_code=413,
+        detail=f"文件大小超过服务器限制，最大允许 {max_size} 字节",
+    )
+
+
+async def _close_upload(file: UploadFile) -> None:
+    """Close an upload handle without hiding an active request cancellation."""
+    try:
+        result = file.close()
+        if inspect.isawaitable(result):
+            await _await_cancellation_safely(result)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
 
 
 class FileUploadResponse(BaseModel):
@@ -84,7 +183,7 @@ class MultiFileUploadResponse(BaseModel):
 @router.post("/upload", response_model=FileUploadResponse)
 async def upload_file(
     file: UploadFile = File(...),
-    enable_vectorization: bool = Form(True, description="是否启用向量化")
+    enable_vectorization: bool = Form(True, description="是否启用向量化"),
 ):
     """
     上传并解析文件
@@ -99,37 +198,39 @@ async def upload_file(
     from core.file_parser import get_file_parser, get_file_vector_service
 
     parser = get_file_parser()
-
-    if not parser.is_supported(file.filename):
-        raise HTTPException(
-            status_code=400,
-            detail=f"不支持的文件类型: {file.filename}。支持的类型: PDF, Word, Excel, TXT, MD, CSV, JSON"
-        )
-
-    temp_dir = tempfile.mkdtemp()
-    # 路径遍历防护：清理文件名
-    safe_name = os.path.basename(file.filename).replace("\x00", "")
-    if not safe_name or safe_name in (".", ".."):
-        safe_name = "uploaded_file"
-    temp_file_path = os.path.join(temp_dir, safe_name)
+    filename = _safe_filename(file.filename)
+    temp_dir: str | None = None
 
     try:
-        content = await file.read()
-        with open(temp_file_path, 'wb') as f:
-            f.write(content)
+        if not parser.is_supported(filename):
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的文件类型: {filename}。支持的类型: PDF, Word, Excel, TXT, MD, CSV, JSON",
+            )
 
-        parsed_file = await parser.parse_file(temp_file_path, file.filename)
+        temp_dir = tempfile.mkdtemp()
+        temp_file_path = os.path.join(temp_dir, filename)
 
-        parser.save_file_content(parsed_file.file_id, parsed_file.content)
+        try:
+            await _write_upload_in_chunks(file, temp_file_path, settings.max_upload_size)
+        except _UploadTooLarge as exc:
+            raise _upload_too_large_error(settings.max_upload_size) from exc
+
+        parsed_file = await _run_off_loop(parser.parse_file, temp_file_path, filename)
+
+        await _run_off_loop(parser.save_file_content, parsed_file.file_id, parsed_file.content)
 
         if enable_vectorization:
             try:
                 vector_service = get_file_vector_service()
-                collection_name, doc_ids = await vector_service.index_file(parsed_file)
+                collection_name, _doc_ids = await _run_off_loop(
+                    vector_service.index_file,
+                    parsed_file,
+                )
                 parsed_file.vector_collection = collection_name
                 logger.info(f"文件已向量化: {parsed_file.file_id}, 集合: {collection_name}")
-            except Exception as e:
-                logger.warning(f"文件向量化失败: {e}")
+            except Exception as exc:
+                logger.warning("文件向量化失败: %s", type(exc).__name__)
 
         return FileUploadResponse(
             file_id=parsed_file.file_id,
@@ -138,28 +239,27 @@ async def upload_file(
             file_size=parsed_file.file_size,
             total_chars=len(parsed_file.content),
             total_chunks=len(parsed_file.chunks),
-            created_at=parsed_file.created_at
+            created_at=parsed_file.created_at,
         )
 
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        if temp_dir is not None:
+            await _run_off_loop(shutil.rmtree, temp_dir, ignore_errors=True)
+        await _close_upload(file)
 
 
 @router.post("/upload/multiple", response_model=MultiFileUploadResponse)
 async def upload_multiple_files(
     files: list[UploadFile] = File(...),
-    enable_vectorization: bool = Form(True, description="是否启用向量化")
+    enable_vectorization: bool = Form(True, description="是否启用向量化"),
 ):
     """
     批量上传并解析多个文件
 
     最多同时上传10个文件
     """
-    if len(files) > 10:
-        raise HTTPException(
-            status_code=400,
-            detail="最多同时上传10个文件"
-        )
+    if len(files) > _MAX_BATCH_FILES:
+        raise HTTPException(status_code=400, detail="最多同时上传10个文件")
 
     from core.file_parser import get_file_parser, get_file_vector_service
 
@@ -171,53 +271,63 @@ async def upload_multiple_files(
     failed_count = 0
 
     for file in files:
-        temp_dir = tempfile.mkdtemp()
-        temp_file_path = os.path.join(temp_dir, file.filename)
+        filename = _safe_filename(file.filename)
+        temp_dir: str | None = None
 
         try:
-            if not parser.is_supported(file.filename):
+            if not parser.is_supported(filename):
                 failed_count += 1
-                logger.warning(f"跳过不支持的文件类型: {file.filename}")
+                logger.warning("跳过不支持的文件类型")
                 continue
 
-            content = await file.read()
-            with open(temp_file_path, 'wb') as f:
-                f.write(content)
+            temp_dir = tempfile.mkdtemp()
+            temp_file_path = os.path.join(temp_dir, filename)
 
-            parsed_file = await parser.parse_file(temp_file_path, file.filename)
-            parser.save_file_content(parsed_file.file_id, parsed_file.content)
+            await _write_upload_in_chunks(file, temp_file_path, settings.max_upload_size)
+
+            parsed_file = await _run_off_loop(parser.parse_file, temp_file_path, filename)
+            await _run_off_loop(parser.save_file_content, parsed_file.file_id, parsed_file.content)
 
             if vector_service:
                 try:
-                    collection_name, doc_ids = await vector_service.index_file(parsed_file)
+                    collection_name, _doc_ids = await _run_off_loop(
+                        vector_service.index_file,
+                        parsed_file,
+                    )
                     parsed_file.vector_collection = collection_name
-                except Exception as e:
-                    logger.warning(f"文件向量化失败 ({file.filename}): {e}")
+                except Exception as exc:
+                    logger.warning("文件向量化失败: %s", type(exc).__name__)
 
-            results.append(FileUploadResponse(
-                file_id=parsed_file.file_id,
-                filename=parsed_file.filename,
-                file_type=parsed_file.file_type.value,
-                file_size=parsed_file.file_size,
-                total_chars=len(parsed_file.content),
-                total_chunks=len(parsed_file.chunks),
-                created_at=parsed_file.created_at
-            ))
+            results.append(
+                FileUploadResponse(
+                    file_id=parsed_file.file_id,
+                    filename=parsed_file.filename,
+                    file_type=parsed_file.file_type.value,
+                    file_size=parsed_file.file_size,
+                    total_chars=len(parsed_file.content),
+                    total_chunks=len(parsed_file.chunks),
+                    created_at=parsed_file.created_at,
+                )
+            )
             success_count += 1
 
-        except Exception as e:
-            logger.error(f"文件处理失败 ({file.filename}): {e}")
+        except _UploadTooLarge as exc:
+            raise _upload_too_large_error(settings.max_upload_size) from exc
+        except Exception as exc:
+            logger.error("文件处理失败: %s", type(exc).__name__)
             failed_count += 1
 
         finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            if temp_dir is not None:
+                await _run_off_loop(shutil.rmtree, temp_dir, ignore_errors=True)
+            await _close_upload(file)
 
     return MultiFileUploadResponse(
         files=results,
         total_files=len(files),
         success_count=success_count,
         failed_count=failed_count,
-        message=f"成功上传 {success_count} 个文件，失败 {failed_count} 个"
+        message=f"成功上传 {success_count} 个文件，失败 {failed_count} 个",
     )
 
 
