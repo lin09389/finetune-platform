@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 from agent_runtime.contracts import RuntimeCapabilities, RuntimeIdentity
 from agent_runtime.pi_provider import PiRuntimeProvider, PiRuntimeSelectionError
-from agent_runtime.protocol import decode_frame
+from agent_runtime.protocol import (
+    LifecyclePayload,
+    ToolStartedFrame,
+    TurnCompletedFrame,
+    TurnStartedFrame,
+    decode_frame,
+)
 from agent_runtime.repository import AgentRuntimeRepository
 from agent_runtime.worker_registry import WorkerRegistry
 from agent_session.repository import AgentSessionRepository
@@ -123,3 +129,60 @@ async def test_invalid_python_host_selection_fails_closed_before_worker_dispatch
     with pytest.raises(PiRuntimeSelectionError, match="host selection"):
         await provider.start_turn("session-1", "read the file")
     assert not repository.list_journal("session-1")
+
+
+@pytest.mark.asyncio
+async def test_coding_agent_inbound_domains_are_journaled_in_arrival_order_not_dropped_by_local_sequences(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
+    repository, registry, provider = _runtime(tmp_path, adapter_facts=True)
+    handle = await provider.start_turn("session-1", "read the file")
+    registry.require("runtime-1").connection.pop_outbound(0.1)
+
+    await provider.handle_frame(
+        TurnStartedFrame(
+            frame_id="lifecycle-start",
+            correlation_id=handle.turn_id,
+            session_id="session-1",
+            operation_id=handle.operation_id,
+            sequence=900,
+            sent_at=NOW,
+            payload=LifecyclePayload(turn_id=handle.turn_id),
+        ),
+        runtime_instance_id="runtime-1",
+    )
+    await provider.handle_frame(
+        ToolStartedFrame(
+            frame_id="lifecycle-tool",
+            correlation_id="tool-call-1",
+            session_id="session-1",
+            operation_id=handle.operation_id,
+            sequence=0,
+            sent_at=NOW,
+            payload=LifecyclePayload(turn_id=handle.turn_id, tool_call_id="tool-call-1"),
+        ),
+        runtime_instance_id="runtime-1",
+    )
+    await provider.handle_frame(
+        TurnCompletedFrame(
+            frame_id="lifecycle-completed",
+            correlation_id=handle.turn_id,
+            session_id="session-1",
+            operation_id=handle.operation_id,
+            sequence=1,
+            sent_at=NOW,
+            payload=LifecyclePayload(turn_id=handle.turn_id),
+        ),
+        runtime_instance_id="runtime-1",
+    )
+
+    journal = repository.list_journal("session-1")
+    assert [event["event_type"] for event in journal] == [
+        "runtime.command.accepted",
+        "turn.started",
+        "tool.started",
+        "turn.completed",
+    ]
+    assert [event["sequence"] for event in journal] == list(range(len(journal)))

@@ -117,6 +117,71 @@ function startFrame(tools = []) {
   return frame('runtime.start_turn', 0, 'turn-1', { turn: turn(tools) });
 }
 
+function cancelFrameValue({ correlationId = 'turn-1', operationId = 'cancel-operation-1', targetOperationId = 'operation-1' } = {}) {
+  return frame('runtime.cancel', 0, correlationId, {
+    cancel: {
+      contract_kind: 'command',
+      operation_id: operationId,
+      session_id: 'session-1',
+      target_operation_id: targetOperationId,
+      reason: 'user',
+      idempotency_key: `cancel:${operationId}`,
+      requested_at: NOW,
+    },
+  }, operationId);
+}
+
+function restoreStateFor(pending = {}) {
+  const invocation = {
+    contract_kind: 'request',
+    invocation_id: 'invocation-1',
+    tool_call_id: 'call-1',
+    operation_id: 'operation-1',
+    session_id: 'session-1',
+    turn_id: 'turn-1',
+    canonical_tool_name: 'workspace.read_file',
+    arguments: {},
+    idempotency_key: 'invocation-1',
+    sequence: 1,
+    attempt: 1,
+    requested_at: NOW,
+    ...pending,
+  };
+  return {
+    state: {
+      system_prompt: 'build prompt',
+      model_ref: 'server-authoritative-model',
+      messages: [
+        { role: 'user', content: 'read the file', timestamp: 1 },
+        {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: invocation.tool_call_id, name: invocation.canonical_tool_name, arguments: {} }],
+          api: 'openai-completions',
+          provider: 'python-provider',
+          model: 'persisted-model',
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: 'toolUse',
+          timestamp: 2,
+        },
+      ],
+      tools: [
+        { [PI_RUNTIME_ADAPTER_FACTS_KEY]: adapterFacts() },
+        { name: 'workspace.read_file', description: 'Read an approved file', parameters: { type: 'object', properties: {}, additionalProperties: false } },
+      ],
+      pending_invocation: invocation,
+    },
+    invocation,
+  };
+}
+
+async function waitFor(predicate, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('test condition timed out');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 function startFrameWithoutFacts() {
   return frame('runtime.start_turn', 0, 'turn-1', { turn: { ...turn(), tools: [] } });
 }
@@ -224,12 +289,210 @@ test('coding-agent host uses one published AgentSession and disposes its platfor
   const manager = host.getSessionManager();
   assert.equal(manager.getSessionFile(), undefined);
   assert.ok(journal.length >= 0);
+  assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
 
   // A disposed observer must not remain attached to the SDK SessionManager.
   const before = host.getJournalEntryCount();
   manager.appendMessage({ role: 'user', content: 'after close', timestamp: Date.now() });
   assert.equal(host.getJournalEntryCount(), before);
   host.dispose();
+  assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+});
+
+test('coding-agent host uses native steering/follow-up with durable queue identity and accepted-before-consumed ordering', async () => {
+  const sent = [];
+  let host;
+  let firstRequest;
+  let modelSamples = 0;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type !== 'model.sample') return;
+    modelSamples += 1;
+    if (modelSamples === 1) firstRequest = outbound.payload.request;
+    else host.handleFrame(completionFor(outbound.payload.request, `response-${modelSamples}`));
+  }, () => {});
+
+  const startRun = host.start(startFrame());
+  await waitFor(() => firstRequest !== undefined);
+  const steering = frame('runtime.enqueue_steering', 1, 'queue-1', {
+    steering: {
+      contract_kind: 'command',
+      command_id: 'command-1',
+      operation_id: 'queue-operation-1',
+      session_id: 'session-1',
+      text: 'steer me',
+      idempotency_key: 'queue-key-1',
+      sequence: 0,
+      queued_at: NOW,
+      queue_entry_id: 'queue-1',
+      turn_id: 'turn-1',
+    },
+  }, 'queue-operation-1');
+  const mismatchedNestedOperation = {
+    ...steering,
+    payload: { steering: { ...steering.payload.steering, operation_id: 'wrong-operation' } },
+  };
+  await assert.rejects(() => host.enqueue(mismatchedNestedOperation), /correlation/);
+  const followup = frame('runtime.enqueue_followup', 2, 'queue-2', {
+    followup: {
+      contract_kind: 'command',
+      command_id: 'command-2',
+      operation_id: 'queue-operation-2',
+      session_id: 'session-1',
+      text: 'follow up',
+      idempotency_key: 'queue-key-2',
+      sequence: 1,
+      queued_at: NOW,
+      queue_entry_id: 'queue-2',
+      turn_id: 'turn-1',
+    },
+  }, 'queue-operation-2');
+  await host.enqueue(steering);
+  await host.enqueue(steering);
+  await assert.rejects(() => host.enqueue(frame('runtime.enqueue_steering', 3, 'queue-1', {
+    steering: {
+      ...steering.payload.steering,
+      command_id: 'conflicting-command',
+    },
+  }, 'queue-operation-1')), /identity conflict/);
+  await host.enqueue(followup);
+  host.handleFrame(completionFor(firstRequest));
+  await startRun;
+
+  const queueEvents = sent.filter((item) => item.type === 'queue.accepted' || item.type === 'queue.consumed');
+  assert.deepEqual(queueEvents.map((item) => `${item.type}:${item.correlation_id}`), [
+    'queue.accepted:queue-1',
+    'queue.accepted:queue-2',
+    'queue.consumed:queue-1',
+    'queue.consumed:queue-2',
+  ]);
+  assert.equal(queueEvents[0].operation_id, 'queue-operation-1');
+  assert.equal(queueEvents[1].operation_id, 'queue-operation-2');
+});
+
+test('coding-agent host cancellation validates exact correlation and emits one failed terminal frame', async () => {
+  const sent = [];
+  let host;
+  let sampled = false;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type === 'model.sample') sampled = true;
+  }, () => {});
+  const startRun = host.start(startFrame());
+  await waitFor(() => sampled);
+  assert.throws(() => host.cancel(cancelFrameValue({ correlationId: 'stale-turn' })), /correlation/);
+  assert.throws(() => host.cancel(cancelFrameValue({ targetOperationId: 'stale-operation' })), /target/);
+  host.cancel(cancelFrameValue());
+  await assert.rejects(startRun);
+  const terminal = sent.filter((item) => item.type === 'turn.completed' || item.type === 'turn.failed');
+  assert.deepEqual(terminal.map((item) => item.type), ['turn.failed']);
+  assert.equal(terminal[0].payload.detail, 'cancelled');
+  assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+});
+
+test('coding-agent restore cancellation closes deterministically and rejects stale exact result', async () => {
+  const sent = [];
+  let finished = 0;
+  const host = new CodingAgentHost((outbound) => { sent.push(outbound); }, () => { finished += 1; });
+  const restored = restoreStateFor();
+  const restoreRun = host.restore(frame('runtime.restore', 0, restored.invocation.invocation_id, {
+    restore_sequence: 1,
+    snapshot_ref: null,
+    pending_invocation_id: restored.invocation.invocation_id,
+    restore_state: restored.state,
+  }, 'restore-operation-1'));
+  host.cancel(cancelFrameValue());
+  await assert.rejects(restoreRun, /restore failed/);
+  await waitFor(() => finished === 1);
+  assert.deepEqual(sent.filter((item) => item.type === 'turn.completed' || item.type === 'turn.failed').map((item) => item.type), ['turn.failed']);
+  assert.equal(host.handleFrame(frame('tool.result', 2, restored.invocation.invocation_id, {
+    result: {
+      contract_kind: 'result',
+      invocation_id: restored.invocation.invocation_id,
+      tool_call_id: restored.invocation.tool_call_id,
+      operation_id: restored.invocation.operation_id,
+      session_id: restored.invocation.session_id,
+      status: 'success',
+      inline_text: 'stale',
+      output: null,
+      result_ref: null,
+      completed_at: NOW,
+    },
+  })), false);
+  assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+});
+
+test('coding-agent exact restore preserves inline, structured, result_ref, and error tool results', async () => {
+  const cases = [
+    {
+      type: 'tool.result',
+      result: { status: 'success', inline_text: 'inline success', output: null, result_ref: null },
+      expectedText: 'inline success',
+      expectedDetails: {},
+      expectedError: false,
+    },
+    {
+      type: 'tool.result',
+      result: { status: 'success', inline_text: null, output: { value: 'structured success' }, result_ref: null },
+      expectedText: JSON.stringify({ value: 'structured success' }),
+      expectedDetails: { value: 'structured success' },
+      expectedError: false,
+    },
+    {
+      type: 'tool.result',
+      result: {
+        status: 'success', inline_text: null, output: null,
+        result_ref: { ref_id: 'artifact-1', artifact_kind: 'tool_output', byte_length: 10, content_type: 'text/plain', digest_sha256: null },
+      },
+      expectedText: '{"result_ref":{"artifact_kind":"tool_output","byte_length":10,"content_type":"text/plain","digest_sha256":null,"ref_id":"artifact-1"}}',
+      expectedDetails: { result_ref: { ref_id: 'artifact-1', artifact_kind: 'tool_output', byte_length: 10, content_type: 'text/plain', digest_sha256: null } },
+      expectedError: false,
+    },
+    {
+      type: 'tool.error',
+      result: { status: 'error', inline_text: null, output: null, result_ref: null, error_code: 'permission_denied', error_message: 'permission denied' },
+      expectedText: 'permission denied',
+      expectedDetails: { error_code: 'permission_denied', error_message: 'permission denied' },
+      expectedError: true,
+    },
+  ];
+
+  for (const [index, testCase] of cases.entries()) {
+    const sent = [];
+    let host;
+    let finished = 0;
+    host = new CodingAgentHost((outbound) => {
+      sent.push(outbound);
+      if (outbound.type === 'model.sample') host.handleFrame(completionFor(outbound.payload.request, `restored-${index}`));
+    }, () => { finished += 1; });
+    const restored = restoreStateFor();
+    await host.restore(frame('runtime.restore', 0, restored.invocation.invocation_id, {
+      restore_sequence: 1,
+      snapshot_ref: null,
+      pending_invocation_id: restored.invocation.invocation_id,
+      restore_state: restored.state,
+    }, 'restore-operation-1'));
+    const result = {
+      contract_kind: 'result',
+      invocation_id: restored.invocation.invocation_id,
+      tool_call_id: restored.invocation.tool_call_id,
+      operation_id: restored.invocation.operation_id,
+      session_id: restored.invocation.session_id,
+      ...testCase.result,
+      completed_at: NOW,
+    };
+    assert.equal(host.handleFrame(frame(testCase.type, 2, restored.invocation.invocation_id, { result })), true);
+    await waitFor(() => finished === 1);
+    const sample = sent.find((item) => item.type === 'model.sample');
+    const message = sample.payload.request.messages.at(-1);
+    assert.equal(message.toolCallId, restored.invocation.tool_call_id);
+    assert.equal(message.toolName, restored.invocation.canonical_tool_name);
+    assert.deepEqual(message.details, testCase.expectedDetails);
+    assert.equal(message.isError, testCase.expectedError);
+    assert.equal(message.content[0].text, testCase.expectedText);
+    assert.equal(sent.filter((item) => item.type === 'tool.invoke').length, 0);
+    assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+  }
 });
 
 test('coding-agent host projects only the persisted Gateway tool and preserves result_ref on exact restore', async () => {
@@ -426,6 +689,94 @@ test('explicit coding-agent worker runs the real AgentSession composition for a 
   assert.equal(coreLikeToolInvokes, 0);
   child.stdin.write('{"type":"close"}\n');
   await once(child, 'exit');
+});
+
+test('coding-agent worker executes one live projected Gateway read through the Python boundary', async (t) => {
+  const tool = {
+    name: 'workspace.read_file',
+    description: 'Read an approved file',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+  };
+  let completed = false;
+  let modelSamples = 0;
+  const invocations = [];
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  server.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const value = JSON.parse(raw.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify(handshakeAccepted()));
+        setTimeout(() => socket.send(JSON.stringify(startFrame([tool]))), 10);
+      } else if (value.type === 'model.sample') {
+        modelSamples += 1;
+        socket.send(JSON.stringify(modelSamples === 1 ? completionWithTool(value.payload.request) : completionFor(value.payload.request, 'live read complete')));
+      } else if (value.type === 'tool.invoke') {
+        const invocation = value.payload.invocation;
+        invocations.push(invocation);
+        socket.send(JSON.stringify(frame('tool.result', 3, invocation.invocation_id, {
+          result: {
+            contract_kind: 'result',
+            invocation_id: invocation.invocation_id,
+            tool_call_id: invocation.tool_call_id,
+            operation_id: invocation.operation_id,
+            session_id: invocation.session_id,
+            status: 'success',
+            inline_text: 'live Gateway read',
+            output: { value: 'approved by Python Gateway' },
+            result_ref: null,
+            completed_at: NOW,
+          },
+        })));
+      } else if (value.type === 'turn.completed') {
+        completed = true;
+      }
+    });
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
+    PI_SESSION_HOST: 'coding-agent',
+  });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  await child.waitStatus((value) => value.type === 'ready');
+  await waitFor(() => completed, 4_000);
+  assert.equal(modelSamples, 2);
+  assert.equal(invocations.length, 1);
+  assert.equal(invocations[0].canonical_tool_name, 'workspace.read_file');
+  child.stdin.write('{"type":"close"}\n');
+  await once(child, 'exit');
+});
+
+test('coding-agent host close is idempotent for disconnect-style shutdown', async () => {
+  let sampled = false;
+  const host = new CodingAgentHost((outbound) => {
+    if (outbound.type === 'model.sample') sampled = true;
+  }, () => {});
+  const startRun = host.start(startFrame());
+  await waitFor(() => sampled);
+  await Promise.all([host.close(), host.close()]);
+  await assert.rejects(startRun);
+  host.dispose();
+  assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+});
+
+test('coding-agent host surfaces outbound transport rejection and never reports completed', async () => {
+  const sent = [];
+  let sampled = false;
+  const host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type === 'model.sample') {
+      sampled = true;
+      return Promise.reject(new Error('transport unavailable'));
+    }
+    return undefined;
+  }, () => {});
+  const startRun = host.start(startFrame());
+  const startFailure = assert.rejects(startRun);
+  await waitFor(() => sampled);
+  await startFailure;
+  assert.equal(sent.some((item) => item.type === 'turn.completed'), false);
+  assert.equal(sent.filter((item) => item.type === 'turn.failed').length, 1);
 });
 
 test('invalid PI_SESSION_HOST fails closed before transport and never defaults to Core', async (t) => {

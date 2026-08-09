@@ -27,7 +27,7 @@ from core.config import settings
 
 from .contracts import RuntimeCapabilities, RuntimeIdentity
 from .model_broker import ModelBroker
-from .pi_provider import PiRuntimeProvider, set_default_pi_runtime_provider
+from .pi_provider import PiRuntimeProvider, PiRuntimeSelectionError, set_default_pi_runtime_provider
 from .protocol import MAX_CONTROL_FRAME_BYTES, FrameType, ProtocolError, RuntimeFrame, decode_frame
 from .repository import AgentRuntimeRepository
 from .worker_registry import (
@@ -192,6 +192,7 @@ class RuntimeBootstrapResponse(_StrictDTO):
     protocol_version: Literal["agent.pi.runtime.v1"]
     websocket_url: str
     websocket_path: str
+    session_host: Literal["core", "coding-agent"]
     token: str = Field(repr=False, min_length=32)
 
 
@@ -339,6 +340,7 @@ def register_runtime_routes(
             body = await request.body()
             parsed = json.loads(body.decode("utf-8"))
             payload = RuntimeBootstrapRequest.model_validate(parsed)
+            session_host = live_runtime_provider.bootstrap_session_host()
             grant = live_registry.bootstrap(
                 identity=RuntimeIdentity(
                     runtime_name=payload.runtime_name,
@@ -350,7 +352,7 @@ def register_runtime_routes(
             )
         except WorkerIdentityConflict:
             return _reject_response(409, "runtime bootstrap identity conflict")
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError, WorkerNotReadyError) as exc:
+        except (PiRuntimeSelectionError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError, WorkerNotReadyError) as exc:
             del exc
             return _reject_response(400, "invalid runtime bootstrap request")
         path = WEBSOCKET_PATH_TEMPLATE.format(
@@ -364,6 +366,7 @@ def register_runtime_routes(
             protocol_version="agent.pi.runtime.v1",
             websocket_url=_websocket_url(request, path),
             websocket_path=path,
+            session_host=session_host,
             token=grant.token.reveal(),
         )
         return JSONResponse(

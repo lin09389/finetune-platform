@@ -66,7 +66,6 @@ interface TurnRecord {
   readonly sessionId: string;
   readonly turnId: string;
   readonly promptText: string;
-  readonly systemPrompt?: string;
   readonly modelRef: string;
   readonly tools: readonly JsonObject[];
   readonly facts: AdapterFacts;
@@ -88,6 +87,8 @@ interface QueuedIntervention {
   readonly kind: "steering" | "followup";
   readonly text: string;
   readonly operationId: string;
+  accepted: boolean;
+  consumptionPending: boolean;
   consumed: boolean;
 }
 
@@ -113,10 +114,6 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 function text(value: unknown, field: string): string {
   if (typeof value !== "string" || value.trim().length === 0) throw new Error(`coding-agent ${field} is invalid`);
   return value;
-}
-
-function optionalText(value: unknown): string | undefined {
-  return value === undefined || value === null ? undefined : typeof value === "string" ? value : undefined;
 }
 
 function exactKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
@@ -173,6 +170,68 @@ function safeMessageDetail(_value: unknown): string {
   // User/model/tool content is not copied into lifecycle frames. Details are
   // deliberately stable so secrets cannot cross the renderer/public boundary.
   return "message completed";
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(",")}]`;
+  const record = asRecord(value);
+  if (record) {
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function safePersistedError(value: unknown): string {
+  const detail = textValue(value).trim();
+  if (
+    !detail
+    || detail.length > 8_000
+    || /api[_-]?key|authorization|bearer\s|sk-[a-z0-9]|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|var|tmp|etc|private|opt|mnt|workspace)(?:[\\/]|$)|https?:\/\/\S+|\?[^\s]+=/i.test(detail)
+  ) {
+    return "canonical tool execution failed";
+  }
+  return detail;
+}
+
+function exactToolResultMessage(raw: Record<string, unknown>, pending: PendingRestoredInvocation): ToolResultMessage {
+  const isError = raw.status !== "success";
+  const output = raw.output === null || raw.output === undefined ? undefined : jsonObject(raw.output, "tool output");
+  const resultRef = raw.result_ref === null || raw.result_ref === undefined ? undefined : jsonObject(raw.result_ref, "result_ref");
+  const inlineText = typeof raw.inline_text === "string" ? raw.inline_text : undefined;
+  let details: JsonObject;
+  let contentText: string;
+  if (!isError) {
+    if (inlineText !== undefined) {
+      contentText = inlineText;
+      details = output || resultRef ? ({ ...(output || {}), ...(resultRef ? { result_ref: resultRef } : {}) } as JsonObject) : {};
+    } else if (output) {
+      details = output;
+      contentText = stableJson(output);
+    } else if (resultRef) {
+      details = { result_ref: resultRef } as JsonObject;
+      contentText = stableJson(details);
+    } else {
+      throw new Error("coding-agent successful tool result is incomplete");
+    }
+  } else {
+    const errorCode = text(raw.error_code, "error_code");
+    const errorMessage = safePersistedError(raw.error_message);
+    details = {
+      ...(output || {}),
+      error_code: errorCode,
+      error_message: errorMessage,
+    } as JsonObject;
+    contentText = errorMessage;
+  }
+  return {
+    role: "toolResult",
+    toolCallId: pending.toolCallId,
+    toolName: pending.toolName,
+    content: [{ type: "text", text: contentText }],
+    details,
+    isError,
+    timestamp: Date.now(),
+  };
 }
 
 function messageRole(value: unknown): string {
@@ -291,7 +350,6 @@ function parseStartTurn(frame: RuntimeFrame): TurnRecord {
     sessionId: text(raw.session_id, "session_id"),
     turnId: text(raw.turn_id, "turn_id"),
     promptText: text(raw.prompt_text, "prompt_text"),
-    systemPrompt: optionalText(raw.system_prompt),
     modelRef: text(raw.model_ref, "model_ref"),
     tools,
     facts,
@@ -323,7 +381,6 @@ function parseRestore(frame: RuntimeFrame): { turn: TurnRecord; pending: Pending
       sessionId,
       turnId,
       promptText: "",
-      systemPrompt: optionalText(state.system_prompt),
       modelRef: text(state.model_ref, "restore model_ref"),
       tools,
       facts,
@@ -352,7 +409,9 @@ export class CodingAgentHost {
   private approvalId: string | null = null;
   private restoreRun: Promise<void> | null = null;
   private closeRun: Promise<void> | null = null;
+  private initializeRun: Promise<void> | null = null;
   private outbound = Promise.resolve();
+  private outboundError: unknown = null;
   private sequence = 0;
   private messageSequence = 0;
   private disposed = false;
@@ -360,6 +419,9 @@ export class CodingAgentHost {
   private finished = false;
   private journalEntryCount = 0;
   private activeToolNames: string[] = [];
+  private terminal: "completed" | "failed" | null = null;
+  private agentSessionDisposeCount = 0;
+  private platformStoreDisposeCount = 0;
 
   constructor(sendFrame: SendFrame, onFinished: Finished) {
     if (typeof sendFrame !== "function" || typeof onFinished !== "function") {
@@ -382,21 +444,31 @@ export class CodingAgentHost {
     return this.journalEntryCount;
   }
 
+  getDisposeCounts(): { agentSession: number; platformStore: number } {
+    return {
+      agentSession: this.agentSessionDisposeCount,
+      platformStore: this.platformStoreDisposeCount,
+    };
+  }
+
   async start(frame: RuntimeFrame): Promise<void> {
     if (this.turn || this.disposed) throw new Error("coding-agent host is already active");
     this.turn = parseStartTurn(frame);
     try {
-      await this.initialize([]);
+      this.initializeRun = this.initialize([]);
+      await this.initializeRun;
+      if (this.cancelled || this.disposed) throw new Error("coding-agent turn was cancelled during initialization");
       this.emitLifecycle("turn.started", { turn_id: this.turn.turnId });
       await this.flushOutbound();
       await this.session!.prompt(this.turn.promptText);
       await this.session!.waitForIdle();
-      if (this.cancelled) this.emitLifecycle("turn.failed", { turn_id: this.turn.turnId, detail: "cancelled" });
-      else this.emitLifecycle("turn.completed", { turn_id: this.turn.turnId, detail: "completed" });
+      await this.flushOutbound();
+      if (this.cancelled) this.emitTerminal("cancelled");
+      else this.emitTerminal("completed", true);
       await this.flushOutbound();
     } catch (error) {
-      if (this.turn && !this.cancelled) this.emitLifecycle("turn.failed", { turn_id: this.turn.turnId, detail: "coding_agent_failed" });
-      await this.flushOutbound();
+      if (this.turn) this.emitFailure(this.cancelled ? "cancelled" : "coding_agent_failed");
+      try { await this.flushOutbound(); } catch (_transportError) { /* preserve the original turn failure */ }
       throw error instanceof Error ? new Error("coding-agent host failed") : new Error("coding-agent host failed");
     } finally {
       await this.close();
@@ -410,7 +482,9 @@ export class CodingAgentHost {
     this.turn = restored.turn;
     this.pendingRestore = restored.pending;
     try {
-      await this.initialize(restored.messages);
+      this.initializeRun = this.initialize(restored.messages);
+      await this.initializeRun;
+      if (this.cancelled || this.disposed) throw new Error("coding-agent restore was cancelled during initialization");
     } catch (error) {
       await this.close();
       this.finishOnce();
@@ -421,12 +495,20 @@ export class CodingAgentHost {
   async enqueue(frame: RuntimeFrame): Promise<void> {
     const turn = this.requireTurn();
     const payload = asRecord(frame.payload);
+    if (frame.type !== "runtime.enqueue_steering" && frame.type !== "runtime.enqueue_followup") {
+      throw new Error("coding-agent intervention type is invalid");
+    }
     const command = asRecord(payload?.[frame.type === "runtime.enqueue_steering" ? "steering" : "followup"]);
     if (!command) throw new Error("coding-agent intervention is invalid");
-    if (frame.session_id !== turn.sessionId || frame.operation_id !== turn.operationId) throw new Error("coding-agent intervention correlation conflict");
+    if (
+      frame.session_id !== turn.sessionId
+      || command.session_id !== turn.sessionId
+      || command.operation_id !== frame.operation_id
+    ) throw new Error("coding-agent intervention correlation conflict");
     const commandTurnId = text(command.turn_id, "intervention turn_id");
     if (commandTurnId !== turn.turnId) throw new Error("coding-agent intervention turn conflict");
     const queueEntryId = text(command.queue_entry_id, "queue_entry_id");
+    if (frame.correlation_id !== queueEntryId) throw new Error("coding-agent intervention correlation conflict");
     const commandId = text(command.command_id, "command_id");
     const idempotencyKey = text(command.idempotency_key, "idempotency_key");
     const intervention: QueuedIntervention = {
@@ -435,7 +517,9 @@ export class CodingAgentHost {
       idempotencyKey,
       kind: frame.type === "runtime.enqueue_steering" ? "steering" : "followup",
       text: text(command.text, "text"),
-      operationId: turn.operationId,
+      operationId: frame.operation_id,
+      accepted: false,
+      consumptionPending: false,
       consumed: false,
     };
     if (this.cancelled || this.disposed || !this.session) throw new Error("coding-agent intervention is stale");
@@ -444,6 +528,7 @@ export class CodingAgentHost {
       if (existing.commandId !== commandId || existing.idempotencyKey !== idempotencyKey || existing.text !== intervention.text || existing.kind !== intervention.kind) {
         throw new Error("coding-agent intervention identity conflict");
       }
+      if (existing.operationId !== intervention.operationId) throw new Error("coding-agent intervention identity conflict");
       return;
     }
     this.pendingInterventions.set(queueEntryId, intervention);
@@ -453,6 +538,7 @@ export class CodingAgentHost {
       await this.session.prompt(intervention.text, {
         streamingBehavior: intervention.kind === "steering" ? "steer" : "followUp",
       });
+      intervention.accepted = true;
       this.emitLifecycle("queue.accepted", {
         turn_id: turn.turnId,
         queue_entry_id: queueEntryId,
@@ -460,7 +546,8 @@ export class CodingAgentHost {
         idempotency_key: idempotencyKey,
         kind: intervention.kind,
         state: "accepted",
-      }, queueEntryId);
+      }, queueEntryId, intervention.operationId);
+      if (intervention.consumptionPending) this.emitConsumed(intervention);
       await this.flushOutbound();
     } catch (error) {
       this.pendingInterventions.delete(queueEntryId);
@@ -473,24 +560,32 @@ export class CodingAgentHost {
     if (frame) {
       const payload = asRecord(frame.payload);
       const cancel = asRecord(payload?.cancel);
-      if (!cancel || frame.session_id !== turn.sessionId || text(cancel.session_id, "cancel session_id") !== turn.sessionId) {
+      if (
+        frame.type !== "runtime.cancel"
+        || !cancel
+        || frame.session_id !== turn.sessionId
+        || frame.correlation_id !== turn.turnId
+        || text(cancel.session_id, "cancel session_id") !== turn.sessionId
+        || text(cancel.operation_id, "cancel operation_id") !== frame.operation_id
+      ) {
         throw new Error("coding-agent cancellation correlation conflict");
       }
       if (text(cancel.target_operation_id, "target_operation_id") !== turn.operationId) throw new Error("coding-agent cancellation target conflict");
     }
     if (this.cancelled || this.disposed) return;
     this.cancelled = true;
+    this.pendingRestore = null;
+    this.emitTerminal("cancelled");
     this.toolOperations?.abort();
     void this.session?.abort().catch(() => undefined);
-    if (this.pendingRestore && !this.restoreRun) {
-      void this.close().then(() => this.finishOnce());
-    }
+    void this.close().then(() => this.finishOnce());
   }
 
   async close(): Promise<void> {
     if (this.closeRun) return this.closeRun;
     this.closeRun = (async () => {
       try {
+        try { await this.initializeRun; } catch (_initializeError) { /* dispose partial composition below */ }
         if (this.session && !this.session.isIdle) await this.session.abort();
       } catch (_error) {
         // Dispose below is still deterministic when the SDK abort rejects.
@@ -510,8 +605,14 @@ export class CodingAgentHost {
     // The SDK session and the platform observer have separate lifetimes. Both
     // are disposed exactly once, with the observer removed after the SDK has
     // stopped producing append events.
-    this.session?.dispose();
-    this.store?.dispose();
+    if (this.session) {
+      this.session.dispose();
+      this.agentSessionDisposeCount += 1;
+    }
+    if (this.store) {
+      this.store.dispose();
+      this.platformStoreDisposeCount += 1;
+    }
     this.session = null;
     this.toolOperations = null;
     this.runner = null;
@@ -599,7 +700,9 @@ export class CodingAgentHost {
       customTools: [...customTools],
     });
     this.session = result.session;
-    if (turn.systemPrompt) this.session.agent.state.systemPrompt = turn.systemPrompt;
+    // AgentSession.prompt() restores the SDK base prompt before each turn. The
+    // persisted PI_BUILD_PROMPT is intentionally not assigned here; formal
+    // prompt/resource injection is deferred to Task 11's resource boundary.
     const active = this.session.getActiveToolNames();
     if (active.length !== turn.tools.length || active.some((name, index) => name !== turn.tools[index].name)) {
       throw new Error("coding-agent tool activation failed closed");
@@ -660,6 +763,15 @@ export class CodingAgentHost {
     if (!message) return;
     const intervention = [...this.pendingInterventions.values()].find((item) => !item.consumed && item.text === message);
     if (!intervention) return;
+    this.emitConsumed(intervention);
+  }
+
+  private emitConsumed(intervention: QueuedIntervention): void {
+    if (intervention.consumed) return;
+    if (!intervention.accepted) {
+      intervention.consumptionPending = true;
+      return;
+    }
     intervention.consumed = true;
     this.emitLifecycle("queue.consumed", {
       turn_id: this.requireTurn().turnId,
@@ -668,7 +780,7 @@ export class CodingAgentHost {
       idempotency_key: intervention.idempotencyKey,
       kind: intervention.kind,
       state: "consumed",
-    }, intervention.queueEntryId);
+    }, intervention.queueEntryId, intervention.operationId);
   }
 
   private handleApprovalResolution(frame: RuntimeFrame): boolean {
@@ -677,9 +789,12 @@ export class CodingAgentHost {
     const resolution = asRecord(payload?.resolution);
     if (!pending || !resolution) return false;
     if (
-      frame.correlation_id !== pending.invocationId
+      frame.type !== "runtime.resolve_approval"
+      || frame.session_id !== pending.sessionId
+      || frame.correlation_id !== pending.invocationId
       || resolution.invocation_id !== pending.invocationId
       || resolution.tool_call_id !== pending.toolCallId
+      || resolution.operation_id !== frame.operation_id
       || resolution.session_id !== pending.sessionId
       || resolution.decision !== "approve" && resolution.decision !== "reject"
     ) return false;
@@ -701,34 +816,22 @@ export class CodingAgentHost {
     this.pendingRestore = null;
     this.restoreRun = (async () => {
       this.emitLifecycle("turn.started", { turn_id: turn.turnId });
-      const isError = raw.status !== "success";
-      const resultRef = raw.result_ref === null || raw.result_ref === undefined ? undefined : jsonObject(raw.result_ref, "result_ref");
-      const output = raw.output === null || raw.output === undefined ? undefined : jsonObject(raw.output, "tool output");
-      const inlineText = typeof raw.inline_text === "string" ? raw.inline_text : "";
-      const exactText = inlineText || (resultRef ? `[result_ref:${text(resultRef.ref_id, "result_ref.ref_id")}]` : output ? "tool result" : "tool result");
-      const toolResult: ToolResultMessage = {
-        role: "toolResult",
-        toolCallId: pending.toolCallId,
-        toolName: pending.toolName,
-        content: [{ type: "text", text: exactText }],
-        details: resultRef ? { result_ref: resultRef } : output || {},
-        isError,
-        timestamp: Date.now(),
-      };
+      const toolResult = exactToolResultMessage(raw, pending);
       // AgentSession persists this exact message through the real
       // SessionManager/PlatformSessionStore observer when continue() emits
       // message_end; there is no regenerated tool call.
       session.agent.state.messages = [...session.agent.state.messages, toolResult];
       await session.agent.continue();
       await session.waitForIdle();
-      if (this.cancelled) this.emitLifecycle("turn.failed", { turn_id: turn.turnId, detail: "cancelled" });
-      else this.emitLifecycle("turn.completed", { turn_id: turn.turnId, detail: isError ? "tool_result_error" : "completed" });
+      await this.flushOutbound();
+      if (this.cancelled) this.emitTerminal("cancelled");
+      else this.emitTerminal(toolResult.isError ? "tool_result_error" : "completed", true);
       await this.flushOutbound();
       await this.close();
       this.finishOnce();
     })().catch(async () => {
-      this.emitLifecycle("turn.failed", { turn_id: turn.turnId, detail: "restore_failed" });
-      await this.flushOutbound();
+      this.emitFailure(this.cancelled ? "cancelled" : "restore_failed");
+      try { await this.flushOutbound(); } catch (_transportError) { /* preserve the original restore failure */ }
       await this.close();
       this.finishOnce();
     });
@@ -747,7 +850,7 @@ export class CodingAgentHost {
   }
 
   private emitSnapshot(candidate: { readonly snapshot_id: string; readonly operation_id: string; readonly session_id: string; readonly sequence: number; readonly state_digest: string; readonly created_at: string }): void {
-    this.emitFrame({
+    this.observeFrame({
       schema_version: "agent.pi.runtime.v1",
       frame_id: id("pi-snapshot", candidate.sequence),
       correlation_id: candidate.snapshot_id,
@@ -775,14 +878,15 @@ export class CodingAgentHost {
     type: "turn.started" | "turn.completed" | "turn.failed" | "message.started" | "message.completed" | "tool.started" | "tool.completed" | "queue.accepted" | "queue.consumed",
     payload: Record<string, unknown>,
     correlationId?: string,
+    operationId?: string,
   ): void {
     const turn = this.requireTurn();
-    this.emitFrame({
+    this.observeFrame({
       schema_version: "agent.pi.runtime.v1",
       frame_id: id("pi-lifecycle", ++this.sequence),
       correlation_id: correlationId || turn.turnId,
       session_id: turn.sessionId,
-      operation_id: turn.operationId,
+      operation_id: operationId || turn.operationId,
       sequence: this.sequence,
       type,
       sent_at: now(),
@@ -790,14 +894,39 @@ export class CodingAgentHost {
     });
   }
 
-  private emitFrame(frame: RuntimeFrame): void {
-    if (this.disposed) return;
+  private emitFrame(frame: RuntimeFrame): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     const safe = encodeForTransport(frame);
-    this.outbound = this.outbound.then(() => this.sendFrame(safe)).catch(() => undefined);
+    const task = this.outbound.then(() => this.sendFrame(safe));
+    this.outbound = task.catch((error) => this.recordOutboundError(error));
+    return task;
+  }
+
+  private observeFrame(frame: RuntimeFrame): void {
+    void this.emitFrame(frame).catch((error) => this.recordOutboundError(error));
+  }
+
+  private recordOutboundError(error: unknown): void {
+    this.outboundError ??= error;
   }
 
   private async flushOutbound(): Promise<void> {
     await this.outbound;
+    if (this.outboundError !== null) throw new Error("coding-agent transport failed");
+  }
+
+  private emitTerminal(detail: string, completed = false): void {
+    if (this.terminal) return;
+    this.terminal = completed ? "completed" : "failed";
+    this.emitLifecycle(completed ? "turn.completed" : "turn.failed", {
+      turn_id: this.requireTurn().turnId,
+      detail,
+    });
+  }
+
+  private emitFailure(detail: string): void {
+    if (this.terminal === "completed" && this.outboundError !== null) this.terminal = null;
+    this.emitTerminal(detail);
   }
 
   private finishOnce(): void {

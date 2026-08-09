@@ -206,11 +206,15 @@ tests 11/11 passed; all other Task 9 required checks remained passing.
 
 **Files:**
 - Create: `electron/pi-runtime/coding-agent-host.ts`
+- Modify: `electron/main.js`
 - Modify: `electron/pi-runtime/worker.ts`
 - Modify: `electron/pi-runtime/turn-host.ts`
 - Modify: `server/agent_runtime/pi_provider.py`
+- Modify: `server/agent_runtime/websocket.py`
 - Test: `electron/test/pi-coding-agent-host.test.js`
+- Test: `electron/test/pi-runtime-bootstrap.test.js`
 - Test: `server/tests/test_pi_coding_agent_host.py`
+- Test: `server/tests/test_pi_runtime_websocket.py`
 
 **Step 1: Characterize the accepted Task 8 behavior**
 
@@ -247,33 +251,50 @@ git add electron/pi-runtime server/agent_runtime/pi_provider.py server/tests/tes
 git commit -m "feat(agent): host pi build sessions with coding agent sdk"
 ```
 
-**Task 10 acceptance record (2026-08-09):** Implemented the rollback-gated
-`CodingAgentHost`. Explicit `PI_SESSION_HOST=coding-agent` creates one
-published SDK `AgentSession` through `createAgentSessionFromServices`, backed
-by `SessionManager.inMemory()` and the Task 9 model, Gateway-tool, bounded
-resource, and observed session-store adapters. Native SDK message/tool events
-map to the existing runtime lifecycle frames; intervention delivery uses the
-public `prompt(..., { streamingBehavior })` steering/follow-up queue and
-`abort()`. Python commits queue/approval facts first and supplies a
-non-sensitive adapter-facts marker; restored approvals append the exact
-persisted tool result and continue without regenerating the tool call.
+**Task 10 acceptance record (2026-08-09; original commit `4180ee7` retained):**
+Implemented the rollback-gated `CodingAgentHost`. Explicit
+`PI_SESSION_HOST=coding-agent` creates one published SDK `AgentSession` through
+`createAgentSessionFromServices`, backed by `SessionManager.inMemory()` and
+the Task 9 model, Gateway-tool, bounded-resource, and observed session-store
+adapters. Native SDK message/tool events map to the existing runtime lifecycle
+frames; intervention delivery uses the public
+`prompt(..., { streamingBehavior })` steering/follow-up queue and `abort()`.
+Python commits queue/approval facts first and supplies a non-sensitive
+adapter-facts marker; restored approvals append the exact persisted tool result
+and continue without regenerating the tool call.
 
-The default or invalid/incomplete path is fail-closed: `core` remains the
-Task 8 host, invalid host values never select a fallback, and explicit coding
-agent selection rejects missing SDK, model, projection, Workspace, approval,
-or resource facts without invoking Core. Host close/disconnect disposes the
-SDK session and platform observer once. Provider/model/secret, Workspace,
+The review hardening keeps the default or invalid/incomplete path fail-closed:
+`core` remains the Task 8 host, invalid host values never select a fallback,
+and explicit coding-agent selection rejects missing SDK, model, projection,
+Workspace, approval, or resource facts without invoking Core. Python's private
+bootstrap DTO now carries the strict `session_host` choice; Electron main
+validates it and passes only that validated choice in the minimal utility
+process environment. Missing/invalid bootstrap host values reject before
+forking. Host close, disconnect, and restore-wait cancellation dispose the SDK
+session and platform observer exactly once, and every accepted queue command
+emits `queue.accepted` before its matching `queue.consumed` event with durable
+operation identity. Cancellation validates turn and nested operation
+correlation and emits one failed terminal frame without a completed frame.
+Inline, structured, result-ref, and tool-error restores use bounded,
+deterministic ToolResultMessage content/details with the persisted tool call
+identity and no regenerated invocation. Outbound transport rejection is
+surfaced before completion. Python journals independently scoped lifecycle
+adapter sequences in arrival order, while model/tool request facts remain
+owned by their respective Python boundaries.
+
+The SDK base prompt is intentionally used for Task 10; the persisted
+`PI_BUILD_PROMPT` is not assigned to `agent.state.systemPrompt` because
+`AgentSession.prompt()` resets that value. Formal platform prompt/resource/
+Skills injection remains Task 11 work. Provider/model/secret, Workspace,
 approval, Gateway, and Python journal/outbox authority remain on the Python
-side; no credential value is placed in frames, adapter facts, or Node
-environment state. Task 8 characterization coverage remains in the focused
-Core intervention/worker suites, with coding-agent tests adding no-tool,
-Gateway projection, result-ref restore, stale approval, reconnect selection,
-and lifecycle evidence. Verification: `npm run build:pi-runtime` passed;
-the combined Host/Core Node command passed 15 tests; the focused Python
-command passed 25 tests; the Task 9 adapter suite passed 11 tests;
-`npm run test:package-policy` passed 8 tests; `git diff --check` passed; the
-precise changed-file secret/leakage scan found 0 runtime credential-value
-matches. Task 11 has not started.
+side; no credential value is placed in frames, adapter facts, CLI/query
+strings, logs, database state, or Node environment state. Verification passed:
+`npm run build:pi-runtime`; the combined Host/Core Node command 22/22;
+bootstrap 3/3; Task 9 adapter suite 11/11; focused Python host/approval/
+cancellation command 26/26; Python websocket suite 10/10;
+`npm run test:package-policy` 8/8; precise Ruff; Python byte compilation;
+`git diff --check`; and the changed-file secret/leakage scan with 0 runtime
+credential-value matches. Task 11 has not started.
 
 ### Task 11: Enable native prompt engineering, context, templates, and Skills
 

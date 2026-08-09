@@ -70,6 +70,7 @@ function assertPiBootstrapResponse(payload, runtimeInstanceId, processBindingId)
     'protocol_version',
     'websocket_url',
     'websocket_path',
+    'session_host',
     'token',
   ];
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)
@@ -83,6 +84,7 @@ function assertPiBootstrapResponse(payload, runtimeInstanceId, processBindingId)
     || payload.protocol_version !== 'agent.pi.runtime.v1'
     || typeof payload.websocket_url !== 'string'
     || typeof payload.websocket_path !== 'string'
+    || (payload.session_host !== 'core' && payload.session_host !== 'coding-agent')
     || typeof payload.token !== 'string'
     || payload.token.length < 32) {
     throw piBootstrapError('PI_RUNTIME_BOOTSTRAP_INVALID');
@@ -138,7 +140,10 @@ async function requestPiRuntimeBootstrap({ internalServiceKey, runtimeInstanceId
   return assertPiBootstrapResponse(payload, runtimeInstanceId, processBindingId);
 }
 
-function minimalPiWorkerEnvironment({ websocketUrl, token, runtimeInstanceId, processBindingId }) {
+function minimalPiWorkerEnvironment({ websocketUrl, token, runtimeInstanceId, processBindingId, sessionHost }) {
+  if (sessionHost !== 'core' && sessionHost !== 'coding-agent') {
+    throw piBootstrapError('PI_RUNTIME_BOOTSTRAP_INVALID');
+  }
   const environment = {};
   for (const key of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP']) {
     if (typeof process.env[key] === 'string' && process.env[key]) environment[key] = process.env[key];
@@ -150,6 +155,7 @@ function minimalPiWorkerEnvironment({ websocketUrl, token, runtimeInstanceId, pr
     PI_RUNTIME_INSTANCE_ID: runtimeInstanceId,
     PI_RUNTIME_PROCESS_BINDING_ID: processBindingId,
     PI_RUNTIME_VERSION,
+    PI_SESSION_HOST: sessionHost,
   };
 }
 
@@ -171,6 +177,7 @@ async function spawnPiRuntime({ internalServiceKey, runtimeInstanceId }) {
       token: bootstrap.token,
       runtimeInstanceId,
       processBindingId,
+      sessionHost: bootstrap.session_host,
     }),
   });
   child.__finetuneUtilityProcess = true;

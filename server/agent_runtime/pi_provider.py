@@ -294,6 +294,11 @@ class PiRuntimeProvider:
         self._completion_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._approval_resume = PiApprovalResumeCoordinator(repository, self.session_repository)
 
+    def bootstrap_session_host(self) -> str:
+        """Return the process-authoritative host selected for new Pi workers."""
+
+        return _session_host()
+
     def _session(self, session_id: str) -> dict[str, Any]:
         session = self.session_repository.get_session(session_id)
         if not isinstance(session, dict):

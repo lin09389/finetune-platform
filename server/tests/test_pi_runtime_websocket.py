@@ -174,13 +174,15 @@ def test_bootstrap_token_is_hidden_from_dto_repr_and_capability_drift_is_stable(
         protocol_version="agent.pi.runtime.v1",
         websocket_url="ws://127.0.0.1:8010/internal/agent-runtime/ws/runtime-1/process-1",
         websocket_path="/internal/agent-runtime/ws/runtime-1/process-1",
+        session_host="core",
         token="secret-runtime-token-that-must-not-appear",
     )
     assert "secret-runtime-token" not in repr(dto)
 
     app, _ = make_app()
     with TestClient(LoopbackClientApp(app)) as client:
-        bootstrap(client)
+        default_payload = bootstrap(client)
+        assert default_payload["session_host"] == "core"
         payload = {
             "schema_version": "agent.pi.runtime.bootstrap.v1",
             "runtime_name": "pi",
@@ -199,6 +201,33 @@ def test_bootstrap_token_is_hidden_from_dto_repr_and_capability_drift_is_stable(
         )
         assert response.status_code == 409
         assert response.json() == {"detail": "runtime bootstrap identity conflict"}
+
+
+def test_bootstrap_reports_python_authoritative_session_host_and_rejects_invalid_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _ = make_app()
+    with TestClient(LoopbackClientApp(app)) as client:
+        monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
+        response = bootstrap(client, instance_id="runtime-coding", binding_id="process-coding")
+        assert response["session_host"] == "coding-agent"
+        assert "api_key" not in json.dumps(response).lower()
+
+        monkeypatch.setenv("PI_SESSION_HOST", "deepagents")
+        rejected = client.post(
+            BOOTSTRAP_PATH,
+            headers={"Authorization": f"Bearer {INTERNAL_KEY}"},
+            json={
+                "schema_version": "agent.pi.runtime.bootstrap.v1",
+                "runtime_name": "pi",
+                "runtime_version": "0.83.0",
+                "runtime_instance_id": "runtime-invalid",
+                "process_binding_id": "process-invalid",
+                "protocol_version": "agent.pi.runtime.v1",
+                "capabilities": RuntimeCapabilities().model_dump(mode="json"),
+            },
+        )
+        assert rejected.status_code == 400
 
 
 def test_real_websocket_authentication_negotiation_heartbeat_and_bidirectional_frame() -> None:
