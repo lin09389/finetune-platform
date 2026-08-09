@@ -28,6 +28,7 @@ from .contracts import (
     CancelReason,
     CanonicalToolResult,
     TurnRequest,
+    thaw_json,
 )
 from .intervention import PiInterventionService
 from .protocol import (
@@ -37,6 +38,7 @@ from .protocol import (
     ResolveApprovalFrame,
     RestoreFrame,
     RuntimeFrame,
+    SessionStateFrame,
     SnapshotCandidateFrame,
     StartTurnFrame,
     ToolErrorFrame,
@@ -927,6 +929,9 @@ class PiRuntimeProvider:
         if frame.type is FrameType.RUNTIME_SNAPSHOT_CANDIDATE:
             await self._handle_snapshot_candidate(frame, runtime_instance_id=runtime_instance_id)
             return
+        if frame.type is FrameType.RUNTIME_SESSION_STATE:
+            await self._handle_session_state(frame, runtime_instance_id=runtime_instance_id)
+            return
         if frame.type in _LIFECYCLE_TYPES:
             await self._handle_lifecycle(frame, runtime_instance_id=runtime_instance_id)
             return
@@ -960,6 +965,38 @@ class PiRuntimeProvider:
                 "created_at": candidate.created_at.isoformat(),
                 "runtime": "pi",
             },
+        )
+        self._publish_committed(frame.session_id)
+
+    async def _handle_session_state(
+        self,
+        frame: RuntimeFrame,
+        *,
+        runtime_instance_id: str,
+    ) -> None:
+        if not isinstance(frame, SessionStateFrame):
+            raise PiRuntimeError("invalid Pi session-state frame")
+        event = frame.payload.session_state
+        handle = self._ensure_handle(
+            session_id=frame.session_id,
+            operation_id=event.operation_id,
+            turn_id=event.state.turn_id,
+            runtime_instance_id=runtime_instance_id,
+        )
+        if (
+            event.session_id != handle.session_id
+            or event.operation_id != handle.operation_id
+            or event.state.session_id != handle.session_id
+            or event.state.operation_id != handle.operation_id
+        ):
+            raise RuntimeIdentityConflict("Pi session-state correlation conflict")
+        self.repository.record_pi_session_state(
+            session_id=frame.session_id,
+            frame_id=frame.frame_id,
+            operation_id=frame.operation_id,
+            phase=event.phase,
+            native_event=event.native_event,
+            state=thaw_json(event.state.model_dump(mode="python")),
         )
         self._publish_committed(frame.session_id)
 

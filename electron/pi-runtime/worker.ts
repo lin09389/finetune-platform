@@ -33,6 +33,7 @@ const PI_TO_PYTHON_TYPES = new Set([
   "model.sample",
   "tool.invoke",
   "runtime.snapshot_candidate",
+  "runtime.session_state",
   "runtime.heartbeat",
   "turn.started",
   "turn.completed",

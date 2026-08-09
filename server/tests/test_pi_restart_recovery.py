@@ -211,6 +211,80 @@ async def test_restarted_provider_sends_one_deterministic_restore_before_continu
 
 
 @pytest.mark.asyncio
+async def test_restart_restore_carries_atomically_committed_pi_compaction_state(
+    tmp_path: Path,
+) -> None:
+    _db_path, repository, handle = await _start_turn(tmp_path)
+    compacted_state = {
+        "contract_kind": "event",
+        "schema_version": "platform.session-state.v1",
+        "session_id": "session-1",
+        "operation_id": handle.operation_id,
+        "turn_id": handle.turn_id,
+        "leaf_id": "compaction-1",
+        "entries": [
+            {
+                "id": "user-1",
+                "parentId": None,
+                "type": "message",
+                "timestamp": "2026-08-09T04:00:00Z",
+                "message": {"role": "user", "content": "before compaction"},
+            },
+            {
+                "id": "compaction-1",
+                "parentId": "user-1",
+                "type": "compaction",
+                "timestamp": "2026-08-09T04:00:01Z",
+                "summary": "compaction summary ref",
+                "firstKeptEntryId": "user-1",
+                "tokensBefore": 42,
+            },
+        ],
+        "branch": [],
+        "tree": [],
+        "model": {
+            "schemaVersion": "platform.model.v1",
+            "provider": "python-provider",
+            "modelId": "persisted-model",
+            "api": "openai-completions",
+            "name": "Persisted model",
+            "reasoning": False,
+            "input": ["text"],
+            "contextWindow": 4096,
+            "maxTokens": 512,
+        },
+        "thinking_level": "medium",
+        "resource_manifest_digest": "a" * 64,
+        "tools": [],
+        "workspace_id": "workspace-1",
+        "approval_policy_version": "approval.v1",
+    }
+    write = repository.record_pi_session_state(
+        session_id="session-1",
+        frame_id="pi-compaction-state-1",
+        operation_id=handle.operation_id,
+        phase="compacted",
+        native_event="compaction_end",
+        state=compacted_state,
+    )
+    assert write.duplicate is False
+
+    registry_b = WorkerRegistry(repository=repository)
+    _worker(registry_b, "runtime-compaction-recovery", "process-compaction-recovery")
+    provider_b = PiRuntimeProvider(registry=registry_b, repository=repository)
+    provider_b.prepare_restart_recovery("session-1")
+
+    result = await provider_b.recover_for_worker("runtime-compaction-recovery", timeout=None)
+    assert result["sent"] == 1
+    restored = decode_frame(registry_b.require("runtime-compaction-recovery").connection.pop_outbound(0.1))
+    assert restored.type is FrameType.RUNTIME_RESTORE
+    assert restored.payload.session_state is not None
+    assert restored.payload.session_state.leaf_id == "compaction-1"
+    assert restored.payload.session_state.entries[-1]["type"] == "compaction"
+    assert restored.payload.session_state.thinking_level == "medium"
+
+
+@pytest.mark.asyncio
 async def test_recovering_pi_session_rejects_expired_lease_takeover_before_restore(
     tmp_path: Path,
 ) -> None:

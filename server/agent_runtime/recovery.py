@@ -23,7 +23,13 @@ from agent_session.status import (
 )
 
 from .approval_resume import PiApprovalResumeCoordinator, PiRestoreStateUnavailable
-from .contracts import ResultArtifactKind, ResultRef, RuntimeRestoreState
+from .contracts import (
+    PlatformSessionState,
+    ResultArtifactKind,
+    ResultRef,
+    RuntimeRestoreState,
+    thaw_json,
+)
 from .protocol import RestoreFrame, RestorePayload
 from .reducer import SNAPSHOT_SCHEMA_VERSION, ReducerError, replay_events, state_digest
 from .repository import AgentRuntimeRepository, RuntimeWriteResult, canonical_json, utc_now
@@ -838,6 +844,15 @@ class PiRecoveryCoordinator:
             "restore_sequence": decision.snapshot_sequence,
             "snapshot_ref": snapshot_ref.model_dump(mode="json"),
         }
+        snapshot_state = snapshot.get("state")
+        pi_session_state = snapshot_state.get("pi_session") if isinstance(snapshot_state, Mapping) else None
+        if pi_session_state is not None:
+            try:
+                restored_state = PlatformSessionState.model_validate(pi_session_state)
+                restore_payload["session_state"] = thaw_json(restored_state.model_dump(mode="python"))
+                restore_payload["source_operation_id"] = restored_state.operation_id
+            except Exception as exc:  # noqa: BLE001 - corrupt restore images fail closed
+                raise PiRestoreStateUnavailable("durable Pi session-state image is invalid") from exc
         if pending_state is not None:
             restore_payload["pending_invocation_id"] = decision.pending_invocation_id
             restore_payload["restore_state"] = pending_state.model_dump(mode="json")

@@ -17,6 +17,7 @@
     "runtime.heartbeat",
     "runtime.resolve_approval",
     "runtime.restore",
+    "runtime.session_state",
     "runtime.snapshot_candidate",
     "runtime.start_turn",
     "tool.completed",
@@ -415,6 +416,43 @@
       "sequence": 0,
       "session_id": "sess-1",
       "type": "runtime.snapshot_candidate"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "payload": {
+        "session_state": {
+          "contract_kind": "event",
+          "native_event": "compaction_start",
+          "operation_id": "op-1",
+          "phase": "before_compaction",
+          "session_id": "sess-1",
+          "state": {
+            "approval_policy_version": "approval.v1",
+            "branch": [],
+            "contract_kind": "event",
+            "entries": [],
+            "leaf_id": null,
+            "model": null,
+            "operation_id": "op-1",
+            "resource_manifest_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "schema_version": "platform.session-state.v1",
+            "session_id": "sess-1",
+            "thinking_level": null,
+            "tools": [],
+            "tree": [],
+            "turn_id": "turn-1",
+            "workspace_id": "workspace-1"
+          },
+          "state_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "runtime.session_state"
     },
     {
       "correlation_id": "corr-1",

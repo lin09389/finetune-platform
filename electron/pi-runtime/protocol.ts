@@ -20,6 +20,7 @@ export const OPAQUE_CORRELATION_KEYS = new Set([
   "usage",
   "assistant_message",
   "restore_state",
+  "session_state",
 ]);
 
 export const FRAME_TYPES = [
@@ -39,6 +40,7 @@ export const FRAME_TYPES = [
   "model.sample",
   "tool.invoke",
   "runtime.snapshot_candidate",
+  "runtime.session_state",
   "runtime.heartbeat",
   "turn.started",
   "turn.completed",
@@ -596,6 +598,111 @@ function requireRestoreState(value: unknown, path: string): JsonObject {
   });
 }
 
+function requirePlatformSessionState(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "schema_version",
+      "session_id",
+      "operation_id",
+      "turn_id",
+      "leaf_id",
+      "entries",
+      "branch",
+      "tree",
+      "model",
+      "thinking_level",
+      "resource_manifest_digest",
+      "tools",
+      "workspace_id",
+      "approval_policy_version",
+    ]),
+    path,
+    new Set([
+      "session_id",
+      "operation_id",
+      "entries",
+      "branch",
+      "tree",
+      "resource_manifest_digest",
+    ]),
+  );
+  if (
+    (value.contract_kind !== undefined && value.contract_kind !== "event")
+    || (value.schema_version !== undefined && value.schema_version !== "platform.session-state.v1")
+  ) {
+    throw new ProtocolError(`${path} is not a platform session-state event`);
+  }
+  const digest = requireHexDigest(value.resource_manifest_digest, `${path}.resource_manifest_digest`);
+  if (digest === null) throw new ProtocolError(`${path}.resource_manifest_digest is required`);
+  const entries = Array.isArray(value.entries)
+    ? value.entries.map((item, index) => requireJsonObject(item, `${path}.entries[${index}]`))
+    : (() => { throw new ProtocolError(`${path}.entries must be an array`); })();
+  const branch = Array.isArray(value.branch)
+    ? value.branch.map((item, index) => requireJsonObject(item, `${path}.branch[${index}]`))
+    : (() => { throw new ProtocolError(`${path}.branch must be an array`); })();
+  const tree = Array.isArray(value.tree)
+    ? value.tree.map((item, index) => requireJsonObject(item, `${path}.tree[${index}]`))
+    : (() => { throw new ProtocolError(`${path}.tree must be an array`); })();
+  const tools = value.tools === undefined
+    ? []
+    : Array.isArray(value.tools)
+      ? value.tools.map((item, index) => requireJsonObject(item, `${path}.tools[${index}]`))
+      : (() => { throw new ProtocolError(`${path}.tools must be an array`); })();
+  return asJsonObject({
+    contract_kind: "event",
+    schema_version: "platform.session-state.v1",
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    turn_id: requireOptionalString(value.turn_id, `${path}.turn_id`),
+    leaf_id: requireOptionalString(value.leaf_id, `${path}.leaf_id`),
+    entries,
+    branch,
+    tree,
+    model: value.model === undefined || value.model === null
+      ? null
+      : requireJsonObject(value.model, `${path}.model`),
+    thinking_level: requireOptionalString(value.thinking_level, `${path}.thinking_level`),
+    resource_manifest_digest: digest,
+    tools,
+    workspace_id: requireOptionalString(value.workspace_id, `${path}.workspace_id`),
+    approval_policy_version: requireOptionalString(value.approval_policy_version, `${path}.approval_policy_version`),
+  });
+}
+
+function requirePlatformSessionStateEvent(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) throw new ProtocolError(`${path} must be an object`);
+  assertExactKeys(
+    value,
+    new Set(["contract_kind", "session_id", "operation_id", "phase", "native_event", "state_digest", "state"]),
+    path,
+  );
+  if (value.contract_kind !== "event") throw new ProtocolError(`${path}.contract_kind must be event`);
+  const phase = requireString(value.phase, `${path}.phase`);
+  if (!["journal", "before_compaction", "compacted", "compaction_aborted", "retrying", "retry_succeeded", "retry_exhausted", "tree_changed", "restored"].includes(phase)) {
+    throw new ProtocolError(`${path}.phase is invalid`);
+  }
+  const nativeEvent = requireString(value.native_event, `${path}.native_event`);
+  if (!["entry_appended", "compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end", "branch", "restore"].includes(nativeEvent)) {
+    throw new ProtocolError(`${path}.native_event is invalid`);
+  }
+  const digest = requireHexDigest(value.state_digest, `${path}.state_digest`);
+  if (digest === null) throw new ProtocolError(`${path}.state_digest is required`);
+  return asJsonObject({
+    contract_kind: "event",
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    phase,
+    native_event: nativeEvent,
+    state_digest: digest,
+    state: requirePlatformSessionState(value.state, `${path}.state`),
+  });
+}
+
 function requireModelRequest(value: unknown, path: string): JsonObject {
   if (!isObject(value)) {
     throw new ProtocolError(`${path} must be an object`);
@@ -1050,7 +1157,7 @@ function validatePayload(type: FrameType, payload: unknown): JsonObject {
     case "runtime.restore":
       assertExactKeys(
         payload,
-        new Set(["restore_sequence", "snapshot_ref", "pending_invocation_id", "restore_state"]),
+        new Set(["restore_sequence", "snapshot_ref", "pending_invocation_id", "restore_state", "session_state", "source_operation_id"]),
         "payload",
         new Set(["restore_sequence"]),
       );
@@ -1069,6 +1176,10 @@ function validatePayload(type: FrameType, payload: unknown): JsonObject {
         snapshot_ref: requireOptionalResultRef(payload.snapshot_ref, "payload.snapshot_ref"),
         pending_invocation_id: pendingInvocationId,
         restore_state: restoreState,
+        session_state: payload.session_state === undefined || payload.session_state === null
+          ? null
+          : requirePlatformSessionState(payload.session_state, "payload.session_state"),
+        source_operation_id: requireOptionalString(payload.source_operation_id, "payload.source_operation_id"),
       });
     case "runtime.close_session":
       assertExactKeys(payload, new Set(["reason"]), "payload");
@@ -1100,6 +1211,9 @@ function validatePayload(type: FrameType, payload: unknown): JsonObject {
     case "runtime.snapshot_candidate":
       assertExactKeys(payload, new Set(["snapshot"]), "payload");
       return asJsonObject({ snapshot: requireSnapshot(payload.snapshot, "payload.snapshot") });
+    case "runtime.session_state":
+      assertExactKeys(payload, new Set(["session_state"]), "payload");
+      return asJsonObject({ session_state: requirePlatformSessionStateEvent(payload.session_state, "payload.session_state") });
     case "runtime.heartbeat":
       assertExactKeys(payload, new Set(["heartbeat"]), "payload");
       return asJsonObject({ heartbeat: requireHeartbeat(payload.heartbeat, "payload.heartbeat") });
@@ -1179,6 +1293,31 @@ export function validateRuntimeFrame(value: unknown): RuntimeFrame {
     const invocation = state && isObject(state.pending_invocation) ? state.pending_invocation : null;
     if (invocation && invocation.session_id !== frame.session_id) {
       throw new ProtocolError("restore session correlation mismatch");
+    }
+    const sessionState = isObject(frame.payload.session_state) ? frame.payload.session_state : null;
+    if (
+      sessionState
+      && sessionState.session_id !== frame.session_id
+    ) {
+      throw new ProtocolError("restore session-state correlation mismatch");
+    }
+    if (sessionState && sessionState.operation_id !== frame.operation_id) {
+      const sourceOperationId = typeof frame.payload.source_operation_id === "string"
+        ? frame.payload.source_operation_id
+        : null;
+      if (sourceOperationId === null || sourceOperationId !== sessionState.operation_id) {
+        throw new ProtocolError("restore session-state operation correlation mismatch");
+      }
+    }
+  }
+  if (frame.type === "runtime.session_state") {
+    const sessionState = isObject(frame.payload.session_state) ? frame.payload.session_state : null;
+    if (
+      !sessionState
+      || sessionState.session_id !== frame.session_id
+      || sessionState.operation_id !== frame.operation_id
+    ) {
+      throw new ProtocolError("session-state correlation mismatch");
     }
   }
   correlateEnvelope(frame);

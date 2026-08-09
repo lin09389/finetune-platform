@@ -85,6 +85,7 @@ def initial_runtime_state(session_id: str) -> dict[str, Any]:
         "approvals": {},
         "queue": {},
         "recovery": {},
+        "pi_session": None,
         "last_event_type": None,
         "_event_digests": {},
         "_sequence_digests": {},
@@ -300,6 +301,45 @@ def _apply_semantics(state: dict[str, Any], event_type: str, payload: dict[str, 
         status = _status_from_payload(payload)
         if status is not None:
             state["status"] = status
+    elif event_type == "runtime.pi.session_state":
+        phase = str(payload.get("phase") or "")
+        native_event = str(payload.get("native_event") or "")
+        if phase not in {
+            "journal",
+            "before_compaction",
+            "compacted",
+            "compaction_aborted",
+            "retrying",
+            "retry_succeeded",
+            "retry_exhausted",
+            "tree_changed",
+            "restored",
+        }:
+            raise ReducerError("Pi session-state phase is unknown")
+        if native_event not in {
+            "entry_appended",
+            "compaction_start",
+            "compaction_end",
+            "auto_retry_start",
+            "auto_retry_end",
+            "branch",
+            "restore",
+        }:
+            raise ReducerError("Pi session-state native event is unknown")
+        session_state = payload.get("session_state")
+        if not isinstance(session_state, Mapping):
+            raise ReducerError("Pi session-state event requires session_state")
+        if session_state.get("schema_version") != "platform.session-state.v1":
+            raise ReducerError("Pi session-state schema version is unsupported")
+        if str(session_state.get("session_id") or "") != str(state["session_id"]):
+            raise ReducerConflict("Pi session-state session_id conflicts with state")
+        if not str(session_state.get("operation_id") or ""):
+            raise ReducerError("Pi session-state operation_id is required")
+        state["pi_session"] = copy.deepcopy(dict(session_state))
+        state["recovery"]["pi_session"] = {
+            "phase": phase,
+            "native_event": native_event,
+        }
     else:
         status = _status_from_payload(payload)
         if status is not None and event_type.startswith("runtime."):

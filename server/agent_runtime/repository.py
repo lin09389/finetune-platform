@@ -245,6 +245,13 @@ class AgentRuntimeRepository:
             result = uow.append_runtime_event(**kwargs)
         return result
 
+    def record_pi_session_state(self, **kwargs: Any) -> RuntimeWriteResult:
+        """Atomically append a normalized Pi session-state event and snapshot."""
+
+        with self.unit_of_work() as uow:
+            result = uow.record_pi_session_state(**kwargs)
+        return result
+
     def suspend_tool_approval(self, **kwargs: Any) -> tuple[RuntimeWriteResult, dict[str, Any]]:
         with self.unit_of_work() as uow:
             result = uow.suspend_tool_approval(**kwargs)

@@ -1,0 +1,338 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+
+const { CodingAgentHost, PI_RUNTIME_ADAPTER_FACTS_KEY } = require('../pi-runtime/dist/coding-agent-host');
+const { createPlatformSessionStore } = require('../pi-runtime/dist/platform-session-store');
+const { computePlatformManifestDigest } = require('../pi-runtime/dist/platform-resource-loader');
+const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
+
+const NOW = '2026-08-09T00:00:00.000Z';
+const DIGEST = 'a'.repeat(64);
+const EMPTY_RESOURCE_MANIFEST_DIGEST = computePlatformManifestDigest({
+  schemaVersion: 'platform.resource-manifest.v1',
+  resources: [],
+  totalByteSize: 0,
+});
+
+function state() {
+  return {
+    contract_kind: 'event',
+    schema_version: 'platform.session-state.v1',
+    session_id: 'session-1',
+    operation_id: 'operation-1',
+    turn_id: 'turn-1',
+    leaf_id: null,
+    entries: [],
+    branch: [],
+    tree: [],
+    model: {
+      schemaVersion: 'platform.model.v1',
+      provider: 'python-provider',
+      modelId: 'persisted-model',
+      api: 'openai-completions',
+      name: 'Persisted model',
+      reasoning: false,
+      input: ['text'],
+      contextWindow: 4096,
+      maxTokens: 512,
+    },
+    thinking_level: 'off',
+    resource_manifest_digest: EMPTY_RESOURCE_MANIFEST_DIGEST,
+    tools: [],
+    workspace_id: 'workspace-1',
+    approval_policy_version: 'approval.v1',
+  };
+}
+
+function frame(type, sequence, correlationId, payload, operationId = 'operation-1') {
+  return decodeFrame(encodeFrame({
+    schema_version: 'agent.pi.runtime.v1',
+    frame_id: `frame-${sequence}-${type}`,
+    correlation_id: correlationId,
+    session_id: 'session-1',
+    operation_id: operationId,
+    sequence,
+    type,
+    sent_at: NOW,
+    payload,
+  }));
+}
+
+function compactionState() {
+  const restored = state();
+  const entries = [{
+    id: 'restore-user',
+    parentId: null,
+    type: 'message',
+    timestamp: NOW,
+    message: { role: 'user', content: 'u'.repeat(12_000) },
+  }, {
+    id: 'restore-assistant',
+    parentId: 'restore-user',
+    type: 'message',
+    timestamp: NOW,
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'a'.repeat(12_000) }],
+      api: 'openai-completions',
+      provider: 'python-provider',
+      model: 'persisted-model',
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: 'stop',
+      timestamp: 2,
+    },
+  }];
+  restored.entries = entries;
+  restored.branch = entries;
+  restored.leaf_id = 'restore-assistant';
+  restored.tree = [{
+    entry: { id: 'restore-user', parentId: null, type: 'message' },
+    children: [{ entry: { id: 'restore-assistant', parentId: 'restore-user', type: 'message' }, children: [] }],
+  }];
+  return restored;
+}
+
+function startFrame({ operationId = 'operation-1', turnId = 'turn-1', promptText = 'retry' } = {}) {
+  return frame('runtime.start_turn', 0, turnId, {
+    turn: {
+      contract_kind: 'command',
+      operation_id: operationId,
+      turn_id: turnId,
+      session_id: 'session-1',
+      prompt_text: promptText,
+      idempotency_key: `start-${operationId}`,
+      sequence: 0,
+      attempt: 1,
+      requested_at: NOW,
+      model_ref: 'server-authoritative-model',
+      tools: [{
+        [PI_RUNTIME_ADAPTER_FACTS_KEY]: {
+          schemaVersion: 'platform.agent-session-facts.v1',
+          host: 'coding-agent',
+          model: state().model,
+          workspace: { workspaceId: 'workspace-1' },
+          approval: { policyVersion: 'approval.v1' },
+          resources: { schemaVersion: 'platform.resource-manifest.v1', resources: [] },
+        },
+      }],
+    },
+  });
+}
+
+function modelError(request) {
+  return frame('model.error', request.sequence + 1, request.request_id, {
+    error: {
+      contract_kind: 'result',
+      request_id: request.request_id,
+      operation_id: request.operation_id,
+      session_id: request.session_id,
+      code: 'rate_limit',
+      message: 'rate limit',
+      retryable: true,
+      occurred_at: NOW,
+    },
+  });
+}
+
+test('platform store keeps native branch tree and redacts large persisted content', async () => {
+  const events = [];
+  const store = await createPlatformSessionStore({
+    cwd: '/virtual/workspace',
+    sessionId: 'session-tree',
+    operationId: 'operation-tree',
+    onJournalEntry: () => {},
+    onSnapshotCandidate: () => {},
+    onSessionState: (event) => events.push(event),
+    resourceManifestDigest: DIGEST,
+    model: {
+      provider: 'python-provider',
+      modelId: 'persisted-model',
+    },
+    thinkingLevel: 'medium',
+    tools: [],
+  });
+
+  const first = store.appendMessage({
+    role: 'user',
+    content: 'inspect',
+    details: {
+      authorization: 'Bearer secret-must-not-persist',
+      path: 'C:\\Users\\JHJ\\private.txt',
+    },
+  });
+  store.appendMessage({ role: 'assistant', content: 'x'.repeat(70_000) });
+  store.branch(first);
+  store.appendMessage({ role: 'user', content: 'branch' });
+
+  const latest = events.at(-1);
+  assert.equal(latest.phase, 'journal');
+  assert.equal(latest.state.schema_version, 'platform.session-state.v1');
+  assert.equal(latest.state.branch.at(-1).message.content, 'branch');
+  const serialized = JSON.stringify(latest.state);
+  assert.equal(serialized.includes('secret-must-not-persist'), false);
+  assert.equal(serialized.includes('C:\\Users\\JHJ\\private.txt'), false);
+  assert.equal(serialized.includes('x'.repeat(70_000)), false);
+  assert.ok(serialized.includes('result_ref'));
+  assert.equal(store.sessionManager.getSessionFile(), undefined);
+  assert.equal(store.sessionManager.isPersisted(), false);
+  store.dispose();
+});
+
+test('real Coding Agent Host restores an in-memory tree and emits native compaction state', async () => {
+  const sent = [];
+  let host;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type !== 'model.sample') return;
+    const request = outbound.payload.request;
+    host.handleFrame(frame('model.completion', request.sequence + 1, request.request_id, {
+      completion: {
+        contract_kind: 'result',
+        request_id: request.request_id,
+        operation_id: request.operation_id,
+        session_id: request.session_id,
+        stop_reason: 'stop',
+        assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'compact summary' }] },
+        usage: {
+          prompt_tokens: 1,
+          completion_tokens: 2,
+          total_tokens: 3,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+        },
+        completed_at: NOW,
+      },
+    }));
+  }, () => {});
+
+  const restored = state();
+  restored.session_id = 'session-1';
+  restored.operation_id = 'operation-1';
+  restored.turn_id = 'turn-1';
+  const assistant = {
+    id: 'assistant-entry',
+    parentId: 'thinking-entry',
+    type: 'message',
+    timestamp: NOW,
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'a'.repeat(12_000) }],
+      api: 'openai-completions',
+      provider: 'python-provider',
+      model: 'persisted-model',
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: 'stop',
+      timestamp: 2,
+    },
+  };
+  restored.entries = [{
+    id: 'root-entry',
+    parentId: null,
+    type: 'message',
+    timestamp: NOW,
+    message: { role: 'user', content: 'u'.repeat(12_000) },
+  }, {
+    id: 'thinking-entry',
+    parentId: 'root-entry',
+    type: 'thinking_level_change',
+    timestamp: NOW,
+    level: 'off',
+  }, assistant];
+  restored.leaf_id = 'assistant-entry';
+  restored.branch = restored.entries;
+  restored.tree = [{
+    entry: { id: 'root-entry', parentId: null, type: 'message' },
+    children: [{
+      entry: { id: 'thinking-entry', parentId: 'root-entry', type: 'thinking_level_change' },
+      children: [{ entry: { id: 'assistant-entry', parentId: 'thinking-entry', type: 'message' }, children: [] }],
+    }],
+  }];
+
+  await host.restore(frame('runtime.restore', 0, 'turn-1', {
+    restore_sequence: 0,
+    snapshot_ref: null,
+    pending_invocation_id: null,
+    restore_state: null,
+    session_state: restored,
+    source_operation_id: 'operation-1',
+  }, 'restore-operation'));
+  assert.equal(host.getSessionManager().getSessionFile(), undefined);
+  assert.equal(host.getSessionManager().getEntries().length, 3);
+
+  await host.compact('summarize the restored branch');
+  assert.ok(sent.some((item) => item.type === 'runtime.session_state'
+    && item.payload.session_state.phase === 'before_compaction'));
+  assert.ok(sent.some((item) => item.type === 'runtime.session_state'
+    && item.payload.session_state.native_event === 'compaction_end'));
+  assert.ok(host.getSessionManager().getEntries().some((entry) => entry.type === 'compaction'));
+  await host.close();
+});
+
+test('real Coding Agent Host bounds native retry and persists exhaustion', async () => {
+  const sent = [];
+  let samples = 0;
+  let host;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type === 'model.sample') {
+      samples += 1;
+      host.handleFrame(modelError(outbound.payload.request));
+    }
+  }, () => {});
+
+  await assert.rejects(host.start(startFrame()), /coding-agent host failed/);
+  assert.equal(samples, 3);
+  const stateEvents = sent
+    .filter((item) => item.type === 'runtime.session_state')
+    .map((item) => item.payload.session_state);
+  assert.equal(stateEvents.filter((event) => event.phase === 'retrying').length, 2);
+  assert.equal(stateEvents.at(-1).phase, 'retry_exhausted');
+  await host.close();
+});
+
+test('cancel during native compaction persists an aborted boundary and fails closed', async () => {
+  const sent = [];
+  let host;
+  let modelRequested = false;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type === 'model.sample') modelRequested = true;
+  }, () => {});
+
+  const restored = compactionState();
+  await host.restore(frame('runtime.restore', 0, 'turn-1', {
+    restore_sequence: 0,
+    snapshot_ref: null,
+    pending_invocation_id: null,
+    restore_state: null,
+    session_state: restored,
+  }));
+  const compactRun = host.compact('cancel compaction');
+  for (let index = 0; index < 100 && !modelRequested; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(modelRequested, true);
+  host.cancel(frame('runtime.cancel', 0, 'turn-1', {
+    cancel: {
+      contract_kind: 'command',
+      operation_id: 'cancel-operation',
+      session_id: 'session-1',
+      target_operation_id: 'operation-1',
+      reason: 'user',
+      idempotency_key: 'cancel-compaction-1',
+      requested_at: NOW,
+    },
+  }, 'cancel-operation'));
+  await assert.rejects(compactRun, /compaction was cancelled/);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const stateEvents = sent
+    .filter((item) => item.type === 'runtime.session_state')
+    .map((item) => item.payload.session_state);
+  assert.ok(stateEvents.some((event) => event.phase === 'before_compaction'));
+  assert.ok(stateEvents.some((event) => event.phase === 'compaction_aborted'));
+  assert.equal(host.getSessionManager().getEntries().some((entry) => entry.type === 'compaction'), false);
+  await host.close();
+});

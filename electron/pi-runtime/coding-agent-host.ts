@@ -15,7 +15,7 @@ import type {
   SessionManager,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Context, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { PlatformModelFact, PlatformModelRuntime } from "./platform-model-runtime";
 import {
@@ -35,6 +35,8 @@ import {
 import {
   createPlatformSessionStore,
   type PlatformSessionJournalEntry,
+  type PlatformSessionState,
+  type PlatformSessionStateEvent,
   type PlatformSessionStore,
 } from "./platform-session-store";
 import {
@@ -527,37 +529,91 @@ function parseStartTurn(frame: RuntimeFrame): TurnRecord {
   };
 }
 
-function parseRestore(frame: RuntimeFrame): { turn: TurnRecord; pending: PendingRestoredInvocation; messages: JsonObject[] } {
+function factsFromSessionState(state: PlatformSessionState): AdapterFacts {
+  if (!state.model) throw new Error("coding-agent restore model fact is unavailable");
+  if (!state.workspace_id || !state.approval_policy_version) {
+    throw new Error("coding-agent restore Workspace or approval fact is unavailable");
+  }
+  const model = parseModelFact(state.model);
+  const emptyResources = {
+    schemaVersion: "platform.resource-manifest.v1" as const,
+    resources: [],
+    totalByteSize: 0,
+    manifestDigest: computePlatformManifestDigest({
+      schemaVersion: "platform.resource-manifest.v1",
+      resources: [],
+      totalByteSize: 0,
+    }),
+  };
+  if (state.resource_manifest_digest !== emptyResources.manifestDigest) {
+    throw new Error("coding-agent restore resource manifest is unavailable");
+  }
+  return {
+    schemaVersion: PI_RUNTIME_ADAPTER_FACTS_SCHEMA,
+    host: "coding-agent",
+    model,
+    workspace: { workspaceId: state.workspace_id },
+    approval: { policyVersion: state.approval_policy_version },
+    resources: emptyResources,
+  };
+}
+
+function parseRestore(frame: RuntimeFrame): {
+  turn: TurnRecord;
+  pending: PendingRestoredInvocation | null;
+  messages: JsonObject[];
+  sessionState?: PlatformSessionState;
+} {
   const payload = asRecord(frame.payload);
-  const state = asRecord(payload?.restore_state);
-  if (!state) throw new Error("coding-agent restore state is unavailable");
-  const pending = asRecord(state.pending_invocation);
-  if (!pending) throw new Error("coding-agent restore invocation is unavailable");
-  const sessionId = text(pending.session_id, "restore session_id");
-  const operationId = text(pending.operation_id, "restore operation_id");
-  const turnId = text(pending.turn_id, "restore turn_id");
-  const invocationId = text(pending.invocation_id, "restore invocation_id");
-  const toolCallId = text(pending.tool_call_id, "restore tool_call_id");
-  const toolName = text(pending.canonical_tool_name, "restore tool name");
-  const messages = Array.isArray(state.messages) ? state.messages.map((item) => jsonObject(item, "restore message")) : [];
-  if (messages.length < 2) throw new Error("coding-agent restore messages are incomplete");
-  const tools = regularTools(state.tools);
-  const marker = Array.isArray(state.tools)
-    ? state.tools.map(asRecord).find((item) => item?.[PI_RUNTIME_ADAPTER_FACTS_KEY] !== undefined)?.[PI_RUNTIME_ADAPTER_FACTS_KEY]
-    : undefined;
-  const facts = parseFacts(marker);
+  const restoreState = asRecord(payload?.restore_state);
+  const restoredSessionState = payload?.session_state as PlatformSessionState | null | undefined;
+  if (!restoreState && !restoredSessionState) throw new Error("coding-agent restore state is unavailable");
+  if (restoredSessionState) {
+    const sourceOperationId = typeof payload?.source_operation_id === "string" ? payload.source_operation_id : null;
+    if (restoredSessionState.session_id !== frame.session_id
+      || (restoredSessionState.operation_id !== frame.operation_id
+        && sourceOperationId !== restoredSessionState.operation_id)) {
+      throw new Error("coding-agent restore session-state correlation conflict");
+    }
+  }
+  const pending = restoreState ? asRecord(restoreState.pending_invocation) : null;
+  const sessionState = restoredSessionState || undefined;
+  const sessionId = pending ? text(pending.session_id, "restore session_id") : text(sessionState?.session_id, "restore session_id");
+  const operationId = pending ? text(pending.operation_id, "restore operation_id") : text(sessionState?.operation_id, "restore operation_id");
+  const turnId = pending ? text(pending.turn_id, "restore turn_id") : text(sessionState?.turn_id, "restore turn_id");
+  const messages = pending && restoreState && Array.isArray(restoreState.messages)
+    ? restoreState.messages.map((item) => jsonObject(item, "restore message"))
+    : [];
+  if (pending && messages.length < 2) throw new Error("coding-agent restore messages are incomplete");
+  const tools = pending && restoreState ? regularTools(restoreState.tools) : [...(sessionState?.tools || [])];
+  const facts = pending && restoreState
+    ? parseFacts(Array.isArray(restoreState.tools)
+      ? restoreState.tools.map(asRecord).find((item) => item?.[PI_RUNTIME_ADAPTER_FACTS_KEY] !== undefined)?.[PI_RUNTIME_ADAPTER_FACTS_KEY]
+      : undefined)
+    : factsFromSessionState(sessionState as PlatformSessionState);
+  const pendingRecord = pending
+    ? {
+        invocationId: text(pending.invocation_id, "restore invocation_id"),
+        toolCallId: text(pending.tool_call_id, "restore tool_call_id"),
+        toolName: text(pending.canonical_tool_name, "restore tool name"),
+        operationId,
+        sessionId,
+        turnId,
+      }
+    : null;
   return {
     turn: {
       operationId,
       sessionId,
       turnId,
       promptText: "",
-      modelRef: text(state.model_ref, "restore model_ref"),
+      modelRef: pending && restoreState ? text(restoreState.model_ref, "restore model_ref") : text(sessionState?.model?.modelId, "restore model_ref"),
       tools,
       facts,
     },
-    pending: { invocationId, toolCallId, toolName, operationId, sessionId, turnId },
+    pending: pendingRecord,
     messages,
+    ...(sessionState ? { sessionState } : {}),
   };
 }
 
@@ -626,6 +682,37 @@ export class CodingAgentHost {
     };
   }
 
+  getSessionState(): PlatformSessionState {
+    if (!this.store) throw new Error("coding-agent session is not initialized");
+    return this.store.getState();
+  }
+
+  async compact(customInstructions?: string): Promise<void> {
+    const session = this.session;
+    if (!session || this.disposed || this.cancelled) throw new Error("coding-agent compaction is unavailable");
+    try {
+      await session.compact(customInstructions);
+      await session.waitForIdle();
+      if (this.modelBoundaryError) throw this.modelBoundaryError;
+      await this.flushOutbound();
+    } catch (_error) {
+      if (this.cancelled) throw new Error("coding-agent compaction was cancelled");
+      throw new Error("coding-agent compaction failed");
+    }
+  }
+
+  async navigateTree(targetId: string, options?: { summarize?: boolean; customInstructions?: string }): Promise<void> {
+    const session = this.session;
+    const store = this.store;
+    if (!session || !store || this.disposed || this.cancelled) throw new Error("coding-agent tree navigation is unavailable");
+    await session.navigateTree(text(targetId, "tree target"), {
+      summarize: options?.summarize === true,
+      customInstructions: options?.customInstructions,
+    });
+    store.notifyNativeState("tree_changed", "branch");
+    await this.flushOutbound();
+  }
+
   async start(frame: RuntimeFrame): Promise<void> {
     if (this.turn || this.disposed) throw new Error("coding-agent host is already active");
     const turn = parseStartTurn(frame);
@@ -669,7 +756,7 @@ export class CodingAgentHost {
     this.beginTurn(restored.turn);
     this.pendingRestore = restored.pending;
     try {
-      this.initializeRun ??= this.initialize(restored.messages, restored.turn);
+      this.initializeRun ??= this.initialize(restored.messages, restored.turn, restored.sessionState);
       await this.initializeRun;
       if (this.cancelled || this.disposed) throw new Error("coding-agent restore was cancelled during initialization");
     } catch (error) {
@@ -788,6 +875,14 @@ export class CodingAgentHost {
   private async settleTurn(): Promise<void> {
     this.toolOperations?.abort();
     try {
+      if (this.session?.isCompacting) {
+        this.session.abortCompaction();
+        // The public SDK abort path intentionally settles without always
+        // emitting compaction_end. Persist the fail-closed cancellation fact
+        // at the platform boundary so recovery never treats an interrupted
+        // compaction as committed.
+        this.store?.notifyNativeState("compaction_aborted", "compaction_end");
+      }
       if (this.session && !this.session.isIdle) await this.session.abort();
     } catch (_error) {
       // A subsequent session teardown remains the final orphan-promise guard.
@@ -943,7 +1038,11 @@ export class CodingAgentHost {
     this.activeToolNames = [...customTools.map((tool) => tool.name)];
   }
 
-  private async initialize(initialMessages: readonly JsonObject[], turn: TurnRecord): Promise<void> {
+  private async initialize(
+    initialMessages: readonly JsonObject[],
+    turn: TurnRecord,
+    restoreState?: PlatformSessionState,
+  ): Promise<void> {
     if (this.session || this.store) throw new Error("coding-agent session was initialized twice");
     const sdk = await loadPiCodingAgent();
     const root = turn.facts.resources.workspaceRoot || process.cwd();
@@ -971,6 +1070,19 @@ export class CodingAgentHost {
           this.emitSnapshot({ ...candidate, operation_id: activeTurn.operationId });
         }
       },
+      onSessionState: (event: PlatformSessionStateEvent) => {
+        const activeTurn = this.turn;
+        if (activeTurn && event.session_id === activeTurn.sessionId) this.emitSessionState(event);
+      },
+      resourceManifestDigest: turn.facts.resources.manifestDigest,
+      model: { provider: turn.facts.model.provider, modelId: turn.facts.model.modelId },
+      modelFact: turn.facts.model as unknown as JsonObject,
+      thinkingLevel: restoreState?.thinking_level || null,
+      tools: turn.tools,
+      turnId: turn.turnId,
+      workspaceId: turn.facts.workspace.workspaceId,
+      approvalPolicyVersion: turn.facts.approval.policyVersion,
+      ...(restoreState ? { restoreState } : {}),
     });
     for (const message of initialMessages) this.store.appendMessage(message as unknown as Message);
     this.createTurnAdapters(turn);
@@ -990,13 +1102,26 @@ export class CodingAgentHost {
         cwd: VIRTUAL_WORKSPACE_ROOT,
         agentDir: VIRTUAL_AGENT_ROOT,
         modelRuntime: this.modelRuntime as unknown as import("@earendil-works/pi-coding-agent").ModelRuntime,
-        settingsManager: sdk.SettingsManager.inMemory(),
+        settingsManager: sdk.SettingsManager.inMemory({
+          defaultThinkingLevel: (restoreState?.thinking_level || (turn.facts.model.reasoning ? "medium" : "off")) as ThinkingLevel,
+          compaction: {
+            enabled: true,
+            reserveTokens: 512,
+            keepRecentTokens: 2_048,
+          },
+          retry: {
+            enabled: true,
+            maxRetries: 2,
+            baseDelayMs: 25,
+          },
+        }),
         resourceLoader,
         diagnostics: [],
       },
       sessionManager: this.store.sessionManager,
       model: this.modelRuntime.model,
-      noTools: "all",
+      thinkingLevel: (restoreState?.thinking_level || (turn.facts.model.reasoning ? "medium" : "off")) as ThinkingLevel,
+        noTools: "all",
       tools: turn.tools.map((tool) => text(asRecord(tool)?.name, "tool name")),
       customTools: [...this.sessionToolDefinitions],
     });
@@ -1019,6 +1144,23 @@ export class CodingAgentHost {
 
   private handleNativeEvent(event: AgentSessionEvent): void {
     if (this.disposed) return;
+    if (event.type === "compaction_start") {
+      this.store?.notifyNativeState("before_compaction", "compaction_start");
+      return;
+    }
+    if (event.type === "compaction_end") {
+      this.store?.notifyNativeState(event.aborted ? "compaction_aborted" : "compacted", "compaction_end");
+      return;
+    }
+    if (event.type === "auto_retry_start") {
+      this.store?.notifyNativeState("retrying", "auto_retry_start");
+      return;
+    }
+    if (event.type === "auto_retry_end") {
+      if (!event.success) this.modelBoundaryError ??= new Error("coding-agent retry attempts exhausted");
+      this.store?.notifyNativeState(event.success ? "retry_succeeded" : "retry_exhausted", "auto_retry_end");
+      return;
+    }
     if (event.type === "message_start") {
       const role = messageRole(event.message);
       const messageId = this.messageId(event.message);
@@ -1175,6 +1317,20 @@ export class CodingAgentHost {
           created_at: candidate.created_at,
         },
       },
+    });
+  }
+
+  private emitSessionState(event: PlatformSessionStateEvent): void {
+    this.observeFrame({
+      schema_version: "agent.pi.runtime.v1",
+      frame_id: id("pi-session-state", ++this.sequence),
+      correlation_id: event.state.turn_id || event.session_id,
+      session_id: event.session_id,
+      operation_id: event.operation_id,
+      sequence: this.sequence,
+      type: "runtime.session_state",
+      sent_at: now(),
+      payload: { session_state: event as unknown as JsonObject },
     });
   }
 

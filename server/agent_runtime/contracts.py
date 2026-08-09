@@ -702,6 +702,89 @@ class SnapshotCandidate(RuntimeDomainModel):
         return value
 
 
+class PlatformSessionState(RuntimeDomainModel):
+    """Normalized, reasoning-free Pi session tree used for platform recovery.
+
+    The state is deliberately data-only.  Entry payloads remain opaque JSON
+    because the published Pi SDK owns their public shapes; the repository
+    sanitizes those values before this model is persisted.
+    """
+
+    contract_kind: Literal[ContractKind.EVENT] = ContractKind.EVENT
+    schema_version: Literal["platform.session-state.v1"] = "platform.session-state.v1"
+    session_id: NonEmptyId
+    operation_id: NonEmptyId
+    turn_id: NonEmptyId | None = None
+    leaf_id: NonEmptyId | None = None
+    entries: JsonObjectTuple
+    branch: JsonObjectTuple
+    tree: JsonObjectTuple
+    model: FrozenJsonObject | None = None
+    thinking_level: Annotated[str, Field(min_length=1, max_length=100)] | None = None
+    resource_manifest_digest: Annotated[str, Field(min_length=64, max_length=64)]
+    tools: JsonObjectTuple = ()
+    workspace_id: NonEmptyId | None = None
+    approval_policy_version: NonEmptyId | None = None
+
+    @field_validator("resource_manifest_digest")
+    @classmethod
+    def validate_resource_manifest_digest(cls, value: str) -> str:
+        if any(ch not in "0123456789abcdef" for ch in value):
+            raise ValueError("resource_manifest_digest must be lowercase hex")
+        return value
+
+    @field_serializer("entries", "branch", "tree", "tools")
+    def serialize_json_tuples(self, value: tuple[FrozenJsonObject, ...]) -> list[JsonValue]:
+        return [thaw_json(item) for item in value]
+
+    @field_serializer("model")
+    def serialize_model(self, value: FrozenJsonObject | None) -> JsonValue | None:
+        return thaw_json(value) if value is not None else None
+
+
+class PiSessionStateEvent(RuntimeDomainModel):
+    """Wire envelope for one normalized native Pi session-state observation."""
+
+    contract_kind: Literal[ContractKind.EVENT] = ContractKind.EVENT
+    session_id: NonEmptyId
+    operation_id: NonEmptyId
+    phase: Literal[
+        "journal",
+        "before_compaction",
+        "compacted",
+        "compaction_aborted",
+        "retrying",
+        "retry_succeeded",
+        "retry_exhausted",
+        "tree_changed",
+        "restored",
+    ]
+    native_event: Literal[
+        "entry_appended",
+        "compaction_start",
+        "compaction_end",
+        "auto_retry_start",
+        "auto_retry_end",
+        "branch",
+        "restore",
+    ]
+    state_digest: Annotated[str, Field(min_length=64, max_length=64)]
+    state: PlatformSessionState
+
+    @field_validator("state_digest")
+    @classmethod
+    def validate_state_digest(cls, value: str) -> str:
+        if any(ch not in "0123456789abcdef" for ch in value):
+            raise ValueError("state_digest must be lowercase hex")
+        return value
+
+    @model_validator(mode="after")
+    def validate_state_correlation(self) -> PiSessionStateEvent:
+        if self.state.session_id != self.session_id or self.state.operation_id != self.operation_id:
+            raise ValueError("Pi session-state correlation mismatch")
+        return self
+
+
 class Heartbeat(RuntimeDomainModel):
     contract_kind: Literal[ContractKind.EVENT] = ContractKind.EVENT
     runtime_instance_id: NonEmptyId
@@ -739,6 +822,8 @@ DOMAIN_MODEL_TYPES: Final[tuple[type[RuntimeDomainModel], ...]] = (
     FollowUpCommand,
     CancellationRequest,
     SnapshotCandidate,
+    PlatformSessionState,
+    PiSessionStateEvent,
     Heartbeat,
     RuntimeAcknowledgement,
 )

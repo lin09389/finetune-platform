@@ -68,6 +68,7 @@ PI_TO_PYTHON_FRAME_TYPES: Final[frozenset[FrameType]] = frozenset(
         FrameType.MODEL_SAMPLE,
         FrameType.TOOL_INVOKE,
         FrameType.RUNTIME_SNAPSHOT_CANDIDATE,
+        FrameType.RUNTIME_SESSION_STATE,
         FrameType.RUNTIME_HEARTBEAT,
         FrameType.TURN_STARTED,
         FrameType.TURN_COMPLETED,

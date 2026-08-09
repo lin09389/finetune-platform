@@ -28,6 +28,8 @@ from .contracts import (
     ModelStreamDelta,
     NonEmptyId,
     NonNegativeSequence,
+    PiSessionStateEvent,
+    PlatformSessionState,
     ResultRef,
     RuntimeAcknowledgement,
     RuntimeDomainModel,
@@ -56,6 +58,7 @@ _WIRE_DTO_KEYS_REQUIRING_CONTRACT_KIND: Final[frozenset[str]] = frozenset(
         "request",
         "invocation",
         "snapshot",
+        "session_state",
         "heartbeat",
     }
 )
@@ -70,6 +73,7 @@ OPAQUE_CORRELATION_KEYS: Final[frozenset[str]] = frozenset(
         "usage",
         "assistant_message",
         "restore_state",
+        "session_state",
     }
 )
 
@@ -95,6 +99,7 @@ class FrameType(StrEnum):
     MODEL_SAMPLE = "model.sample"
     TOOL_INVOKE = "tool.invoke"
     RUNTIME_SNAPSHOT_CANDIDATE = "runtime.snapshot_candidate"
+    RUNTIME_SESSION_STATE = "runtime.session_state"
     RUNTIME_HEARTBEAT = "runtime.heartbeat"
     TURN_STARTED = "turn.started"
     TURN_COMPLETED = "turn.completed"
@@ -145,6 +150,8 @@ class RestorePayload(RuntimeDomainModel):
     snapshot_ref: ResultRef | None = None
     pending_invocation_id: NonEmptyId | None = None
     restore_state: RuntimeRestoreState | None = None
+    session_state: PlatformSessionState | None = None
+    source_operation_id: NonEmptyId | None = None
 
     @model_validator(mode="after")
     def validate_restore_correlation(self) -> RestorePayload:
@@ -152,6 +159,11 @@ class RestorePayload(RuntimeDomainModel):
             invocation_id = self.restore_state.pending_invocation.invocation_id
             if self.pending_invocation_id != invocation_id:
                 raise ValueError("restore pending invocation correlation mismatch")
+        if self.session_state is not None:
+            if not self.session_state.session_id or not self.session_state.operation_id:
+                raise ValueError("restore session-state correlation is incomplete")
+            if self.source_operation_id is not None and self.source_operation_id != self.session_state.operation_id:
+                raise ValueError("restore source operation correlation mismatch")
         return self
 
 
@@ -199,6 +211,10 @@ class ToolInvokePayload(RuntimeDomainModel):
 
 class SnapshotCandidatePayload(RuntimeDomainModel):
     snapshot: SnapshotCandidate
+
+
+class SessionStatePayload(RuntimeDomainModel):
+    session_state: PiSessionStateEvent
 
 
 class HeartbeatPayload(RuntimeDomainModel):
@@ -257,6 +273,13 @@ class RestoreFrame(_FrameBase):
         state = self.payload.restore_state
         if state is not None and state.pending_invocation.session_id != self.session_id:
             raise ValueError("restore session correlation mismatch")
+        session_state = self.payload.session_state
+        if session_state is not None and session_state.session_id != self.session_id:
+            raise ValueError("restore session-state correlation mismatch")
+        if session_state is not None and session_state.operation_id != self.operation_id:
+            source_operation_id = self.payload.source_operation_id
+            if source_operation_id is None or source_operation_id != session_state.operation_id:
+                raise ValueError("restore session-state operation correlation mismatch")
         return self
 
 
@@ -308,6 +331,18 @@ class ToolInvokeFrame(_FrameBase):
 class SnapshotCandidateFrame(_FrameBase):
     type: Literal[FrameType.RUNTIME_SNAPSHOT_CANDIDATE] = FrameType.RUNTIME_SNAPSHOT_CANDIDATE
     payload: SnapshotCandidatePayload
+
+
+class SessionStateFrame(_FrameBase):
+    type: Literal[FrameType.RUNTIME_SESSION_STATE] = FrameType.RUNTIME_SESSION_STATE
+    payload: SessionStatePayload
+
+    @model_validator(mode="after")
+    def validate_session_state_correlation(self) -> SessionStateFrame:
+        state = self.payload.session_state
+        if state.session_id != self.session_id or state.operation_id != self.operation_id:
+            raise ValueError("session-state correlation mismatch")
+        return self
 
 
 class HeartbeatFrame(_FrameBase):
@@ -377,6 +412,7 @@ RuntimeFrame = Annotated[
     | ModelSampleFrame
     | ToolInvokeFrame
     | SnapshotCandidateFrame
+    | SessionStateFrame
     | HeartbeatFrame
     | TurnStartedFrame
     | TurnCompletedFrame

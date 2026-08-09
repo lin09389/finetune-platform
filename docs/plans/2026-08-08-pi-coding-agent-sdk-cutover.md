@@ -405,6 +405,50 @@ git add electron/pi-runtime server/agent_runtime server/tests/test_pi_session_tr
 git commit -m "feat(agent): persist pi session compaction and tree state"
 ```
 
+**Task 12 acceptance record (2026-08-09; one atomic local commit, not pushed):**
+
+Implemented the Build-only native SDK boundary with `SessionManager.inMemory()`
+and public session-tree APIs for branch/fork/reset/navigation. Native
+`compaction_start`/`compaction_end` and `auto_retry_start`/`auto_retry_end`
+events are converted to normalized platform state events; retry is bounded to
+two retries and exhaustion is terminal. The platform store observes native
+entries once, records the active branch/tree, and emits a pre-compaction state
+before the SDK compaction call. Python adds strict session-state DTOs and
+commits each normalized transcript/tree/model/thinking/resource-digest fact
+and its folded snapshot through the same SQLite UnitOfWork. Duplicate frame
+identity is idempotent; unknown phase/native event, sequence gap, corrupt
+snapshot, unresolved `ResultRef`, and compaction cancellation fail closed.
+Wave B recovery now carries the durable Pi state through the existing
+`runtime.restore` path with an explicit source-operation correlation; no new
+recovery, lease, or ownership mechanism was added.
+
+Verification passed:
+
+- `npm run build:pi-runtime`.
+- The affected Node command covering compaction/store/host/resources/SDK gate/
+  protocol/worker: 52 passed, 0 failed; the dedicated compaction file: 4/4.
+- The focused Python command covering runtime recovery, UnitOfWork/contracts,
+  Worker registry, Pi host, restart recovery, session-tree recovery, and
+  protocol: 177 collected, 177 passed, 0 skipped.
+  The new session-tree/restart integration cases passed 4/4 and 7/7.
+- `test_agent_prompt_admission.py`: 16/16 passed under a process-local frozen
+  clock because its existing `_utc()` fixture is fixed at 12:00 UTC while the
+  current wall clock is later; the product code and test source were not
+  changed for this environmental correction.
+- Precise Ruff, Python `py_compile`, `git diff --check`, and the production
+  Pi/runtime scan for the sensitive fixture values all passed. No dependency
+  or lockfile was changed.
+
+Limitations and rollback boundary: a state-only restore with a non-empty
+resource-manifest digest is rejected unless the matching Python resource facts
+are available; the host never substitutes an empty manifest silently. Large
+transcript/summary text is represented by `ResultRef` and an unresolved ref is
+not replayed automatically. The change adds no migration and does not touch
+DeepAgents, Train/Hybrid, the client protocol, or the untracked `pi/` checkout.
+Revert the single Task 12 commit (SHA is recorded in the task handoff) to
+remove this behavior; the prior Core/DeepAgents rollback paths and SQLite
+schema remain intact.
+
 ### Task 13: Retire duplicate Goal, Phase, WorkUnit, and subagent control for Pi
 
 **Files:**

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from types import TracebackType
 from typing import Any, Self
@@ -14,6 +15,7 @@ from agent_session.session_state_machine import AgentSessionStateMachine
 
 from core.db_manager import get_db_pool
 
+from .contracts import MAX_INLINE_TEXT_BYTES, PlatformSessionState
 from .reducer import (
     SNAPSHOT_SCHEMA_VERSION,
     classify_recovery,
@@ -57,6 +59,81 @@ class _ConnectionBoundSessionRepository:
             session_id,
             **updates,
         )
+
+
+_PI_SESSION_SECRET_KEYS = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "authorization",
+        "bearer",
+        "credential",
+        "credentials",
+        "password",
+        "provider_secret",
+        "runtime_token",
+        "secret",
+        "secrets",
+        "token",
+    }
+)
+_PI_SESSION_HIDDEN_KEYS = frozenset(
+    {"thinking", "scratchpad", "chain_of_thought", "chain-of-thought", "thoughts", "reasoning"}
+)
+
+
+def _pi_result_ref(value: str) -> dict[str, object]:
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return {
+        "result_ref": {
+            "ref_id": f"pi-session-{digest[:32]}",
+            "artifact_kind": "snapshot",
+            "byte_length": len(value.encode("utf-8")),
+            "content_type": "text/plain",
+            "digest_sha256": digest,
+        }
+    }
+
+
+def _sanitize_pi_session_value(value: Any, *, key: str | None = None) -> Any:
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for raw_key, nested in value.items():
+            name = str(raw_key)
+            normalized = name.lower().replace("-", "_")
+            if normalized in _PI_SESSION_SECRET_KEYS:
+                continue
+            if normalized in _PI_SESSION_HIDDEN_KEYS and not (
+                normalized == "reasoning" and isinstance(nested, bool)
+            ):
+                continue
+            result[name] = _sanitize_pi_session_value(nested, key=normalized)
+        return result
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        return [_sanitize_pi_session_value(item, key=key) for item in value]
+    if isinstance(value, str):
+        safe = sanitize_public_payload(value)
+        if not isinstance(safe, str):
+            return safe
+        if len(safe.encode("utf-8")) > MAX_INLINE_TEXT_BYTES:
+            return _pi_result_ref(safe)
+        return safe
+    return _as_json_value(value)
+
+
+def _prepare_pi_session_state(value: Mapping[str, Any]) -> dict[str, Any]:
+    safe = _sanitize_pi_session_value(_as_json_value(dict(value)))
+    if not isinstance(safe, dict):
+        raise AgentRuntimeRepositoryError("Pi session-state must be an object")
+    try:
+        PlatformSessionState.model_validate(safe)
+    except ValueError as exc:
+        raise AgentRuntimeRepositoryError("Pi session-state is invalid") from exc
+    prepared = _as_json_value(safe)
+    if not isinstance(prepared, dict):
+        raise AgentRuntimeRepositoryError("Pi session-state serialization failed")
+    _reject_secret_keys(prepared)
+    return prepared
 
 
 class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
@@ -1794,6 +1871,70 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         return RuntimeWriteResult(
             operation=operation, journal=journal, outbox=outbox, duplicate=False
         )
+
+    def record_pi_session_state(
+        self,
+        *,
+        session_id: str,
+        frame_id: str,
+        operation_id: str,
+        phase: str,
+        native_event: str,
+        state: Mapping[str, Any],
+    ) -> RuntimeWriteResult:
+        """Persist one normalized Pi state and its recovery snapshot atomically.
+
+        The journal event is the sole durable input.  The snapshot is folded
+        from the same connection after the event append, so a duplicate frame
+        is harmless and a failure in either write rolls back both facts.
+        """
+
+        if not phase or not native_event:
+            raise AgentRuntimeRepositoryError("Pi session-state identity is incomplete")
+        prepared = _prepare_pi_session_state(state)
+        if prepared.get("session_id") != session_id or prepared.get("operation_id") != operation_id:
+            raise RuntimeIdentityConflict("Pi session-state correlation conflict")
+        write = self.append_runtime_event(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            event_type="runtime.pi.session_state",
+            payload={
+                "phase": phase,
+                "native_event": native_event,
+                "session_state": prepared,
+            },
+        )
+        if write.duplicate:
+            return write
+        conn = self._require_connection()
+        sequence = int(write.journal["sequence"])
+        rows = conn.execute(
+            """
+            SELECT journal_id, frame_id AS event_id, session_id, sequence,
+                   frame_id, operation_id, event_type, payload_json,
+                   payload_digest, occurred_at
+            FROM agent_runtime_journal
+            WHERE session_id = ? AND sequence <= ?
+            ORDER BY sequence ASC
+            """,
+            (session_id, sequence),
+        ).fetchall()
+        prefix: list[dict[str, Any]] = []
+        for raw in rows:
+            event = dict(raw)
+            _decode_payload(event)
+            prefix.append(event)
+        folded = replay_events(prefix, session_id=session_id)
+        snapshot_id = "pi-session-snapshot-" + hashlib.sha256(frame_id.encode("utf-8")).hexdigest()[:32]
+        self.save_snapshot(
+            session_id=session_id,
+            snapshot_id=snapshot_id,
+            sequence=sequence,
+            state=folded,
+        )
+        self._fail_after("snapshot")
+        return write
 
     def suspend_tool_approval(
         self,
