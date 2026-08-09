@@ -62,7 +62,7 @@ async def register(request: RegisterRequest):
     auth = get_jwt_auth()
 
     # 注册用户
-    user_id = auth.register_user(
+    user_id = await auth.register_user_async(
         username=request.username,
         password=request.password,
     )
@@ -89,7 +89,7 @@ async def login(request: LoginRequest):
     auth = get_jwt_auth()
 
     # 验证用户名密码
-    user_id = auth.authenticate(request.username, request.password)
+    user_id = await auth.authenticate_async(request.username, request.password)
     if not user_id:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 

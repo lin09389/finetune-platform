@@ -8,9 +8,11 @@ JWT 认证模块 - 用户身份验证和授权
 - 权限角色系统
 - 自动续期
 """
+import asyncio
 import logging
 import os
 import secrets
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -197,6 +199,7 @@ class JWTAuth:
         self.blacklist = TokenBlacklist(self._db_path)
         # 内存缓存，实际数据来源为数据库
         self._users: dict[str, dict] = self._load_users_from_db()
+        self._users_lock = threading.RLock()
 
         logger.info(f"JWT 认证已初始化，算法：{algorithm}")
 
@@ -243,6 +246,49 @@ class JWTAuth:
     def _verify_password(self, password: str, password_hash: str) -> bool:
         return bcrypt.checkpw(password.encode('utf-8'), password_hash.encode('utf-8'))
 
+    def _username_exists(self, username: str) -> bool:
+        return any(user['username'] == username for user in self._users.values())
+
+    def _register_user_with_hash(
+        self,
+        username: str,
+        password_hash: str,
+        role: Role,
+        permissions: list[str] | None,
+    ) -> str | None:
+        """Persist a precomputed hash while keeping cache and DB updates atomic."""
+        import json as _json
+
+        with self._users_lock:
+            # The async wrapper hashes before entering this section. Recheck so
+            # concurrent registrations cannot both pass the first check.
+            if self._username_exists(username):
+                return None
+
+            user_id = uuid.uuid4().hex[:16]
+            now = datetime.now().isoformat()
+            perms = permissions or []
+
+            from core.db_manager import get_db_pool
+
+            pool = get_db_pool(self._db_path)
+            with pool.get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO users (id, username, password_hash, role, permissions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, username, password_hash, role.value, _json.dumps(perms), now, now),
+                )
+
+            self._users[user_id] = {
+                'username': username,
+                'password': password_hash,
+                'role': role,
+                'permissions': perms,
+                'created_at': now,
+            }
+
+        logger.info(f"用户 {username} 已注册，ID: {user_id}")
+        return user_id
+
     def register_user(
         self,
         username: str,
@@ -250,39 +296,59 @@ class JWTAuth:
         role: Role = Role.USER,
         permissions: list[str] | None = None
     ) -> str | None:
-        import json as _json
-        for user in self._users.values():
-            if user['username'] == username:
+        with self._users_lock:
+            if self._username_exists(username):
                 return None
 
-        user_id = uuid.uuid4().hex[:16]
-        now = datetime.now().isoformat()
         password_hash = self._hash_password(password)
-        perms = permissions or []
+        return self._register_user_with_hash(username, password_hash, role, permissions)
 
-        from core.db_manager import get_db_pool
-        pool = get_db_pool(self._db_path)
-        with pool.get_connection() as conn:
-            conn.execute(
-                "INSERT INTO users (id, username, password_hash, role, permissions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (user_id, username, password_hash, role.value, _json.dumps(perms), now, now),
-            )
+    async def register_user_async(
+        self,
+        username: str,
+        password: str,
+        role: Role = Role.USER,
+        permissions: list[str] | None = None,
+    ) -> str | None:
+        """Register without running bcrypt or shared-state work on the event loop."""
+        with self._users_lock:
+            if self._username_exists(username):
+                return None
 
-        self._users[user_id] = {
-            'username': username,
-            'password': password_hash,
-            'role': role,
-            'permissions': perms,
-            'created_at': now,
-        }
-
-        logger.info(f"用户 {username} 已注册，ID: {user_id}")
-        return user_id
+        password_hash = await asyncio.to_thread(self._hash_password, password)
+        return self._register_user_with_hash(username, password_hash, role, permissions)
 
     def authenticate(self, username: str, password: str) -> str | None:
-        for user_id, user in self._users.items():
-            if user['username'] == username and self._verify_password(password, user['password']):
-                return user_id
+        with self._users_lock:
+            user = next(
+                (
+                    (user_id, item['password'])
+                    for user_id, item in self._users.items()
+                    if item['username'] == username
+                ),
+                None,
+            )
+
+        if user and self._verify_password(password, user[1]):
+            return user[0]
+
+        logger.warning(f"用户 {username} 认证失败")
+        return None
+
+    async def authenticate_async(self, username: str, password: str) -> str | None:
+        """Authenticate without running bcrypt or shared-state work on the event loop."""
+        with self._users_lock:
+            user = next(
+                (
+                    (user_id, item['password'])
+                    for user_id, item in self._users.items()
+                    if item['username'] == username
+                ),
+                None,
+            )
+
+        if user and await asyncio.to_thread(self._verify_password, password, user[1]):
+            return user[0]
 
         logger.warning(f"用户 {username} 认证失败")
         return None
