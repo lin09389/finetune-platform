@@ -16,7 +16,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { Context, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { PlatformModelFact, PlatformModelRuntime } from "./platform-model-runtime";
 import {
   createPlatformModelRuntime,
@@ -28,7 +28,9 @@ import {
   type PlatformToolProjection,
 } from "./platform-tool-operations";
 import {
+  computePlatformManifestDigest,
   createPlatformResourceLoader,
+  type PlatformResourceManifest,
 } from "./platform-resource-loader";
 import {
   createPlatformSessionStore,
@@ -60,7 +62,10 @@ interface AdapterFacts {
   readonly model: PlatformModelFact;
   readonly workspace: { readonly workspaceId: string };
   readonly approval: { readonly policyVersion: string };
-  readonly resources: { readonly schemaVersion: "platform.resource-manifest.v1"; readonly resources: readonly [] };
+  readonly resources: PlatformResourceManifest & {
+    readonly workspaceRoot?: string;
+    readonly platformRoot?: string;
+  };
 }
 
 interface TurnRecord {
@@ -282,6 +287,53 @@ function messageText(message: unknown): string {
   return contentText(record?.content);
 }
 
+const VIRTUAL_WORKSPACE_ROOT = "/workspace";
+const VIRTUAL_AGENT_ROOT = "/agent";
+
+function sanitizeNativePromptPaths(value: string): string {
+  // The published native builder includes documentation paths from its own
+  // installed package.  Keep the native prompt text, but project those
+  // implementation paths to a stable virtual label before the Python broker
+  // or the durable model-request journal can observe them.
+  return value.replace(
+    /(?:[A-Za-z]:[\\/]|\/)[^\r\n]*?node_modules[\\/](?:@[^\\/]+[\\/])?pi-coding-agent[\\/][^\s"'`<>]+/gi,
+    "/pi-docs",
+  );
+}
+
+function contextForBroker(context: Context): Context {
+  const systemPrompt = context.systemPrompt;
+  if (!systemPrompt) return context;
+  const safeSystemPrompt = sanitizeNativePromptPaths(systemPrompt);
+  const safeMessages = context.messages.map((message) => {
+    const record = asRecord(message);
+    if (record?.role !== "system") return message;
+    const content = record.content;
+    if (typeof content === "string") return { ...record, content: sanitizeNativePromptPaths(content) } as unknown as Message;
+    if (!Array.isArray(content)) return message;
+    return {
+      ...record,
+      content: content.map((item) => {
+        const itemRecord = asRecord(item);
+        return itemRecord?.type === "text" && typeof itemRecord.text === "string"
+          ? { ...itemRecord, text: sanitizeNativePromptPaths(itemRecord.text) }
+          : item;
+      }),
+    } as unknown as Message;
+  });
+  const first = context.messages[0] as unknown as Record<string, unknown> | undefined;
+  if (first?.role === "system") return { ...context, systemPrompt: safeSystemPrompt, messages: safeMessages };
+  // Pi's public Context keeps the generated system prompt separate from its
+  // Message[] history.  Preserve the frozen runtime envelope by projecting it
+  // into the existing messages field only at the Python model seam; it is not
+  // written into the SDK session store or any renderer DTO.
+  const systemMessage = {
+    role: "system",
+    content: [{ type: "text", text: safeSystemPrompt }],
+  } as unknown as Message;
+  return { ...context, systemPrompt: safeSystemPrompt, messages: [systemMessage, ...safeMessages] };
+}
+
 function parseModelFact(value: unknown): PlatformModelFact {
   const record = asRecord(value);
   if (!record) throw new Error("coding-agent model fact is incomplete");
@@ -318,9 +370,48 @@ function parseFacts(value: unknown): AdapterFacts {
   exactKeys(approval, new Set(["policyVersion"]), "approval fact");
   const resources = asRecord(record.resources);
   if (!resources) throw new Error("coding-agent resource fact is incomplete");
-  exactKeys(resources, new Set(["schemaVersion", "resources"]), "resource fact");
-  if (resources.schemaVersion !== "platform.resource-manifest.v1" || !Array.isArray(resources.resources) || resources.resources.length !== 0) {
+  exactKeys(resources, new Set([
+    "schemaVersion",
+    "resources",
+    "totalByteSize",
+    "manifestDigest",
+    "workspaceRoot",
+    "platformRoot",
+  ]), "resource fact");
+  if (resources.schemaVersion !== "platform.resource-manifest.v1" || !Array.isArray(resources.resources)) {
     throw new Error("coding-agent resource fact is unsupported");
+  }
+  const hasManifestFacts = resources.totalByteSize !== undefined || resources.manifestDigest !== undefined;
+  if (!hasManifestFacts && resources.resources.length !== 0) {
+    throw new Error("coding-agent resource fact is unsupported");
+  }
+  if (hasManifestFacts && (resources.totalByteSize === undefined || resources.manifestDigest === undefined)) {
+    throw new Error("coding-agent resource fact is incomplete");
+  }
+  const manifest: PlatformResourceManifest = hasManifestFacts
+    ? {
+        schemaVersion: "platform.resource-manifest.v1",
+        resources: resources.resources as PlatformResourceManifest["resources"],
+        totalByteSize: resources.totalByteSize as number,
+        manifestDigest: resources.manifestDigest as string,
+      }
+    : {
+        schemaVersion: "platform.resource-manifest.v1",
+        resources: [],
+        totalByteSize: 0,
+        manifestDigest: computePlatformManifestDigest({
+          schemaVersion: "platform.resource-manifest.v1",
+          resources: [],
+          totalByteSize: 0,
+        }),
+      };
+  for (const rootKey of ["workspaceRoot", "platformRoot"] as const) {
+    if (resources[rootKey] !== undefined && typeof resources[rootKey] !== "string") {
+      throw new Error("coding-agent resource root is invalid");
+    }
+  }
+  if (manifest.resources.length > 0 && (typeof resources.workspaceRoot !== "string" || typeof resources.platformRoot !== "string")) {
+    throw new Error("coding-agent resource roots are incomplete");
   }
   return {
     schemaVersion: PI_RUNTIME_ADAPTER_FACTS_SCHEMA,
@@ -328,7 +419,11 @@ function parseFacts(value: unknown): AdapterFacts {
     model: parseModelFact(record.model),
     workspace: { workspaceId: text(workspace.workspaceId, "Workspace fact") },
     approval: { policyVersion: text(approval.policyVersion, "approval fact") },
-    resources: { schemaVersion: "platform.resource-manifest.v1", resources: [] },
+    resources: {
+      ...manifest,
+      ...(typeof resources.workspaceRoot === "string" ? { workspaceRoot: resources.workspaceRoot } : {}),
+      ...(typeof resources.platformRoot === "string" ? { platformRoot: resources.platformRoot } : {}),
+    },
   };
 }
 
@@ -761,7 +856,7 @@ export class CodingAgentHost {
         fact: turn.facts.model,
         streamFn: (model, context, options) => {
           if (!this.runner) throw new Error("coding-agent model runner is unavailable");
-          return this.runner.streamFn(model, context, options);
+          return this.runner.streamFn(model, contextForBroker(context), options);
         },
       });
     }
@@ -792,7 +887,11 @@ export class CodingAgentHost {
   private async initialize(initialMessages: readonly JsonObject[], turn: TurnRecord): Promise<void> {
     if (this.session || this.store) throw new Error("coding-agent session was initialized twice");
     const sdk = await loadPiCodingAgent();
-    const root = process.cwd();
+    const root = turn.facts.resources.workspaceRoot || process.cwd();
+    const platformRoot = turn.facts.resources.platformRoot || root;
+    if (turn.facts.resources.resources.length > 0 && (!turn.facts.resources.workspaceRoot || !turn.facts.resources.platformRoot)) {
+      throw new Error("coding-agent resource roots are incomplete");
+    }
     const journal = (entry: PlatformSessionJournalEntry): void => {
       void entry;
       this.journalEntryCount += 1;
@@ -814,14 +913,19 @@ export class CodingAgentHost {
     this.createTurnAdapters(turn);
     const resourceLoader = await createPlatformResourceLoader({
       workspaceRoot: root,
-      platformRoot: root,
-      resources: [],
+      platformRoot,
+      manifest: {
+        schemaVersion: turn.facts.resources.schemaVersion,
+        resources: turn.facts.resources.resources,
+        totalByteSize: turn.facts.resources.totalByteSize,
+        manifestDigest: turn.facts.resources.manifestDigest,
+      },
     });
     if (!this.sessionToolDefinitions || !this.modelRuntime) throw new Error("coding-agent adapters are unavailable");
     const result = await sdk.createAgentSessionFromServices({
       services: {
-        cwd: root,
-        agentDir: root,
+        cwd: VIRTUAL_WORKSPACE_ROOT,
+        agentDir: VIRTUAL_AGENT_ROOT,
         modelRuntime: this.modelRuntime as unknown as import("@earendil-works/pi-coding-agent").ModelRuntime,
         settingsManager: sdk.SettingsManager.inMemory(),
         resourceLoader,
@@ -834,9 +938,9 @@ export class CodingAgentHost {
       customTools: [...this.sessionToolDefinitions],
     });
     this.session = result.session;
-    // AgentSession.prompt() restores the SDK base prompt before each turn. The
-    // persisted PI_BUILD_PROMPT is intentionally not assigned here; formal
-    // prompt/resource injection is deferred to Task 11's resource boundary.
+    // AgentSession.prompt() restores the SDK-native default prompt and the
+    // manifest ResourceLoader contributions before each turn.  No mutable
+    // internal systemPrompt field is assigned here.
     const active = this.session.getActiveToolNames();
     if (active.length !== turn.tools.length || active.some((name, index) => name !== turn.tools[index].name)) {
       throw new Error("coding-agent tool activation failed closed");

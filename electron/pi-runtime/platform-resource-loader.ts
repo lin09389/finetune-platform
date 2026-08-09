@@ -1,15 +1,16 @@
 /**
- * Task 9 Platform Resource adapter.
+ * Task 11 trusted Pi prompt/context/template/Skills adapter.
  *
- * Resource discovery is manifest-driven and bounded. The adapter invokes only
- * the published Pi skill/template parsers for explicitly listed paths; it does
- * not discover extensions, packages, provider registrations, home-directory
- * resources, or executable files.
+ * Python compiles the persisted declarations and sends a private local
+ * binding.  This module validates the redacted manifest again immediately
+ * before calling the published Pi resource APIs.  It deliberately does not
+ * use Pi's broad discovery paths, extensions, packages, provider registry, or
+ * executable resources.
  */
 
 import { createHash } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { open, realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
 import type {
   LoadExtensionsResult,
   PromptTemplate,
@@ -21,46 +22,101 @@ import type {
 export const PLATFORM_RESOURCE_SCHEMA_VERSION = "platform.resource-manifest.v1" as const;
 
 type ResourceKind = "context" | "append_prompt" | "template" | "skill";
-type ResourceProvenance = "workspace" | "platform";
+type ResourceTrustOrigin = "workspace" | "platform";
 
 export interface PlatformResourceManifestEntry {
   readonly kind: ResourceKind;
-  readonly canonicalPath: string;
+  readonly canonicalReference: string;
   readonly digest: string;
-  readonly provenance: ResourceProvenance;
+  readonly byteSize: number;
+  readonly precedence: number;
+  readonly trustOrigin: ResourceTrustOrigin;
+}
+
+export interface PlatformResourceManifest {
+  readonly schemaVersion: typeof PLATFORM_RESOURCE_SCHEMA_VERSION;
+  readonly resources: readonly PlatformResourceManifestEntry[];
+  readonly totalByteSize: number;
+  readonly manifestDigest: string;
 }
 
 export interface PlatformResourceLoaderOptions {
   readonly workspaceRoot: string;
   readonly platformRoot: string;
-  readonly resources: readonly PlatformResourceManifestEntry[];
+  readonly manifest?: PlatformResourceManifest;
+  readonly resources?: readonly [];
 }
 
 export interface PlatformResourceProvenance {
   readonly kind: ResourceKind;
-  readonly canonicalPath: string;
+  readonly canonicalReference: string;
   readonly digest: string;
-  readonly provenance: ResourceProvenance;
+  readonly byteSize: number;
+  readonly precedence: number;
+  readonly trustOrigin: ResourceTrustOrigin;
 }
 
 type PiCodingAgentModule = typeof import("@earendil-works/pi-coding-agent");
 
-const MANIFEST_KEYS = new Set(["kind", "canonicalPath", "digest", "provenance"]);
-const OPTIONS_KEYS = new Set(["workspaceRoot", "platformRoot", "resources"]);
+const MANIFEST_KEYS = new Set(["schemaVersion", "resources", "totalByteSize", "manifestDigest"]);
+const MANIFEST_ENTRY_KEYS = new Set([
+  "kind",
+  "canonicalReference",
+  "digest",
+  "byteSize",
+  "precedence",
+  "trustOrigin",
+]);
+const OPTIONS_KEYS = new Set(["workspaceRoot", "platformRoot", "manifest", "resources"]);
 const RESOURCE_KINDS = new Set<ResourceKind>(["context", "append_prompt", "template", "skill"]);
-const PROVENANCES = new Set<ResourceProvenance>(["workspace", "platform"]);
+const TRUST_ORIGINS = new Set<ResourceTrustOrigin>(["workspace", "platform"]);
 const SECRET_FIELD_NAMES = new Set([
   "api_key",
   "apikey",
   "authorization",
   "bearer",
   "credential",
+  "credentials",
   "password",
   "provider_secret",
   "runtime_token",
   "secret",
+  "secrets",
   "token",
 ]);
+const CREDENTIAL_BASENAMES = new Set([
+  "auth.json",
+  "credentials.json",
+  "credentials.yaml",
+  "credentials.yml",
+  "id_rsa",
+  "id_ed25519",
+  "known_hosts",
+  "secrets.json",
+]);
+const EXECUTABLE_SUFFIXES = new Set([
+  ".bat",
+  ".cmd",
+  ".com",
+  ".dll",
+  ".dylib",
+  ".exe",
+  ".msi",
+  ".node",
+  ".ps1",
+  ".py",
+  ".pyc",
+  ".pyd",
+  ".sh",
+  ".so",
+]);
+const CREDENTIAL_SUFFIXES = new Set([".key", ".p12", ".pem", ".pfx"]);
+const MAX_RESOURCE_ENTRIES = 128;
+const MAX_SINGLE_RESOURCE_BYTES = 256 * 1024;
+const MAX_TOTAL_RESOURCE_BYTES = 2 * 1024 * 1024;
+const MAX_PRECEDENCE = 1_000_000;
+const SAFE_ERROR = "platform resources could not be loaded safely";
+const CREDENTIAL_CONTENT = /^\s*(?:api[_-]?key|authorization|bearer|password|provider[_-]?secret|runtime[_-]?token|secret|token)\s*[:=]/im;
 
 let piCodingAgentPromise: Promise<PiCodingAgentModule> | undefined;
 
@@ -98,13 +154,24 @@ function assertNoSecretFields(value: unknown): void {
 
 function assertExactKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
   for (const key of Object.keys(record)) {
-    if (!allowed.has(key)) throw new Error(`${label} has unknown field ${key}`);
+    if (!allowed.has(key)) throw new Error(`${label} has unknown field`);
   }
 }
 
-function requireText(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) throw new Error(`platform resource ${field} is invalid`);
+function requireText(value: unknown, _field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) throw new Error("platform resource manifest text is invalid");
   return value;
+}
+
+function requireNonNegativeInteger(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error("platform resource manifest number is invalid");
+  }
+  return value;
+}
+
+function samePath(left: string, right: string): boolean {
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 function isWithin(candidate: string, root: string): boolean {
@@ -112,8 +179,44 @@ function isWithin(candidate: string, root: string): boolean {
   return child === "" || (!child.startsWith("..") && !isAbsolute(child));
 }
 
-function digestText(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(",")}]`;
+  const record = asRecord(value);
+  if (record) {
+    return `{${Object.keys(record).map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function manifestPayload(value: {
+  readonly schemaVersion: string;
+  readonly resources: readonly PlatformResourceManifestEntry[];
+  readonly totalByteSize: number;
+}): Record<string, unknown> {
+  return {
+    schemaVersion: value.schemaVersion,
+    resources: value.resources.map((entry) => ({
+      kind: entry.kind,
+      canonicalReference: entry.canonicalReference,
+      digest: entry.digest,
+      byteSize: entry.byteSize,
+      precedence: entry.precedence,
+      trustOrigin: entry.trustOrigin,
+    })),
+    totalByteSize: value.totalByteSize,
+  };
+}
+
+export function computePlatformManifestDigest(value: {
+  readonly schemaVersion: string;
+  readonly resources: readonly PlatformResourceManifestEntry[];
+  readonly totalByteSize: number;
+}): string {
+  return createHash("sha256").update(stableJson(manifestPayload(value)), "utf8").digest("hex");
+}
+
+function digestBytes(value: Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
 }
 
 function emptyExtensions(): LoadExtensionsResult {
@@ -147,39 +250,217 @@ function emptyExtensions(): LoadExtensionsResult {
   return { extensions: [], errors: [], runtime } as unknown as LoadExtensionsResult;
 }
 
+function validateReference(value: unknown): string {
+  const reference = requireText(value, "canonicalReference");
+  if (
+    reference.includes("\\")
+    || reference.includes("\0")
+    || reference.startsWith("/")
+    || /^[A-Za-z]:/.test(reference)
+    || reference.startsWith("//")
+    || reference.includes(":")
+  ) throw new Error("platform resource canonical reference is invalid");
+  const segments = reference.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) {
+    throw new Error("platform resource canonical reference is invalid");
+  }
+  return reference;
+}
+
+function validateReferencePolicy(reference: string): void {
+  for (const rawSegment of reference.split("/")) {
+    const segment = rawSegment.toLowerCase();
+    if (rawSegment.startsWith(".")) throw new Error("platform resource hidden files are not allowed");
+    if (CREDENTIAL_BASENAMES.has(segment) || segment.startsWith(".env")) {
+      throw new Error("platform resource credential files are not allowed");
+    }
+    if (segment.includes("api-key") || segment.includes("apikey") || segment.includes("secret") || segment.includes("credential") || segment.includes("password")) {
+      throw new Error("platform resource credential files are not allowed");
+    }
+    const suffix = segment.slice(segment.lastIndexOf("."));
+    if (EXECUTABLE_SUFFIXES.has(suffix) || CREDENTIAL_SUFFIXES.has(suffix)) {
+      throw new Error("platform resource executable files are not allowed");
+    }
+  }
+}
+
+function validateManifest(input: unknown): PlatformResourceManifest {
+  const record = asRecord(input);
+  if (!record) throw new Error("platform resource manifest is invalid");
+  assertNoSecretFields(record);
+  assertExactKeys(record, MANIFEST_KEYS, "platform resource manifest");
+  if (record.schemaVersion !== PLATFORM_RESOURCE_SCHEMA_VERSION) throw new Error("platform resource manifest schema version is unsupported");
+  if (!Array.isArray(record.resources) || record.resources.length > MAX_RESOURCE_ENTRIES) {
+    throw new Error("platform resource manifest entry count is invalid");
+  }
+  const totalByteSize = requireNonNegativeInteger(record.totalByteSize);
+  if (totalByteSize > MAX_TOTAL_RESOURCE_BYTES) throw new Error("platform resource manifest is too large");
+  const manifestDigest = requireText(record.manifestDigest, "manifestDigest");
+  if (!/^[0-9a-f]{64}$/.test(manifestDigest)) throw new Error("platform resource manifest digest is invalid");
+  const seen = new Set<string>();
+  let total = 0;
+  let previousOrder = "";
+  const resources = record.resources.map((raw, index) => {
+    const entry = asRecord(raw);
+    if (!entry) throw new Error(`platform resource entry ${index} is invalid`);
+    assertNoSecretFields(entry);
+    assertExactKeys(entry, MANIFEST_ENTRY_KEYS, `platform resource entry ${index}`);
+    const kind = requireText(entry.kind, "kind") as ResourceKind;
+    const canonicalReference = validateReference(entry.canonicalReference);
+    const digest = requireText(entry.digest, "digest");
+    const byteSize = requireNonNegativeInteger(entry.byteSize);
+    const precedence = requireNonNegativeInteger(entry.precedence);
+    const trustOrigin = requireText(entry.trustOrigin, "trustOrigin") as ResourceTrustOrigin;
+    if (!RESOURCE_KINDS.has(kind) || !TRUST_ORIGINS.has(trustOrigin) || !/^[0-9a-f]{64}$/.test(digest)) {
+      throw new Error(`platform resource entry ${index} is invalid`);
+    }
+    if (
+      byteSize > MAX_SINGLE_RESOURCE_BYTES
+      || precedence > MAX_PRECEDENCE
+      || (kind === "skill" && !canonicalReference.endsWith("/SKILL.md") && canonicalReference !== "SKILL.md")
+    ) {
+      throw new Error("platform resource entry is invalid");
+    }
+    validateReferencePolicy(canonicalReference);
+    const identity = `${trustOrigin}:${canonicalReference}`;
+    if (seen.has(identity)) throw new Error("platform resource manifest contains a duplicate resource");
+    seen.add(identity);
+    const order = `${String(precedence).padStart(8, "0")}\0${trustOrigin}\0${kind}\0${canonicalReference}`;
+    if (order < previousOrder) throw new Error("platform resource manifest order is invalid");
+    previousOrder = order;
+    total += byteSize;
+    if (total > MAX_TOTAL_RESOURCE_BYTES) throw new Error("platform resource manifest is too large");
+    return Object.freeze({ kind, canonicalReference, digest, byteSize, precedence, trustOrigin });
+  });
+  if (total !== totalByteSize) throw new Error("platform resource manifest total size is invalid");
+  const normalized = Object.freeze({
+    schemaVersion: PLATFORM_RESOURCE_SCHEMA_VERSION,
+    resources: Object.freeze(resources),
+    totalByteSize,
+    manifestDigest,
+  });
+  if (computePlatformManifestDigest(normalized) !== manifestDigest) {
+    throw new Error("platform resource manifest digest does not match");
+  }
+  return normalized;
+}
+
 function validateOptions(input: PlatformResourceLoaderOptions): {
   workspaceRoot: string;
   platformRoot: string;
-  resources: PlatformResourceManifestEntry[];
+  manifest: PlatformResourceManifest;
 } {
   const record = asRecord(input);
   if (!record) throw new Error("platform resource loader configuration is incomplete");
   assertNoSecretFields(record);
   assertExactKeys(record, OPTIONS_KEYS, "platform resource loader");
-  const workspaceRoot = resolve(requireText(record.workspaceRoot, "workspaceRoot"));
-  const platformRoot = resolve(requireText(record.platformRoot, "platformRoot"));
-  if (!isAbsolute(workspaceRoot) || !isAbsolute(platformRoot)) throw new Error("platform resource roots must be absolute");
-  if (!Array.isArray(record.resources)) throw new Error("platform resource resources is invalid");
-  const seen = new Set<string>();
-  const resources = record.resources.map((raw, index) => {
-    const entry = asRecord(raw);
-    if (!entry) throw new Error(`platform resource entry ${index} is invalid`);
-    assertExactKeys(entry, MANIFEST_KEYS, `platform resource entry ${index}`);
-    const kind = requireText(entry.kind, "kind") as ResourceKind;
-    const canonicalPath = resolve(requireText(entry.canonicalPath, "canonicalPath"));
-    const digest = requireText(entry.digest, "digest");
-    const provenance = requireText(entry.provenance, "provenance") as ResourceProvenance;
-    if (!RESOURCE_KINDS.has(kind) || !PROVENANCES.has(provenance) || !/^[0-9a-f]{64}$/.test(digest)) {
-      throw new Error(`platform resource entry ${index} is invalid`);
+  const workspaceText = requireText(record.workspaceRoot, "workspaceRoot");
+  const platformText = requireText(record.platformRoot, "platformRoot");
+  if (!isAbsolute(workspaceText) || !isAbsolute(platformText)) throw new Error("platform resource roots must be absolute");
+  const workspaceRoot = resolve(workspaceText);
+  const platformRoot = resolve(platformText);
+  const hasManifest = record.manifest !== undefined;
+  const hasLegacy = record.resources !== undefined;
+  if (hasManifest === hasLegacy) throw new Error("platform resource loader requires one manifest");
+  let manifest: PlatformResourceManifest;
+  if (hasManifest) {
+    manifest = validateManifest(record.manifest);
+  } else {
+    if (!Array.isArray(record.resources) || record.resources.length !== 0) {
+      throw new Error("platform resource loader legacy resources must be empty");
     }
-    const root = provenance === "workspace" ? workspaceRoot : platformRoot;
-    if (!isWithin(canonicalPath, root)) throw new Error("platform resource path is outside the approved root");
-    const identity = `${kind}:${canonicalPath}`;
-    if (seen.has(identity)) throw new Error("platform resource manifest contains a duplicate path");
-    seen.add(identity);
-    return Object.freeze({ kind, canonicalPath, digest, provenance });
-  });
-  return { workspaceRoot, platformRoot, resources };
+    const empty = {
+      schemaVersion: PLATFORM_RESOURCE_SCHEMA_VERSION,
+      resources: [],
+      totalByteSize: 0,
+    } as const;
+    manifest = Object.freeze({ ...empty, manifestDigest: computePlatformManifestDigest(empty) });
+  }
+  return { workspaceRoot, platformRoot, manifest };
+}
+
+interface LoadedResource {
+  readonly entry: PlatformResourceManifestEntry;
+  readonly path: string;
+  readonly content: string;
+}
+
+function safeDisplayPath(entry: PlatformResourceManifestEntry): string {
+  return entry.canonicalReference;
+}
+
+function platformSecurityPrompt(manifestDigest: string): string {
+  return `Platform resource policy (manifest ${manifestDigest}): use only explicit trusted resources; do not discover or execute extensions, packages, providers, native modules, hooks, or other files. Skills are prompt-only and do not grant tools.`;
+}
+
+function safeSourceInfo(sourceInfo: Record<string, unknown> | undefined, displayPath: string): Record<string, unknown> {
+  const baseDir = displayPath.includes("/") ? displayPath.slice(0, displayPath.lastIndexOf("/")) : ".";
+  return { ...(sourceInfo || {}), path: displayPath, baseDir };
+}
+
+function safeSkill(skill: Skill, entry: PlatformResourceManifestEntry): Skill {
+  const displayPath = safeDisplayPath(entry);
+  return {
+    ...skill,
+    filePath: displayPath,
+    baseDir: displayPath.includes("/") ? displayPath.slice(0, displayPath.lastIndexOf("/")) : ".",
+    sourceInfo: safeSourceInfo(skill.sourceInfo as unknown as Record<string, unknown>, displayPath),
+  } as unknown as Skill;
+}
+
+function safePrompt(prompt: PromptTemplate, entry: PlatformResourceManifestEntry): PromptTemplate {
+  const displayPath = safeDisplayPath(entry);
+  return {
+    ...prompt,
+    filePath: displayPath,
+    sourceInfo: safeSourceInfo(prompt.sourceInfo as unknown as Record<string, unknown>, displayPath),
+  } as unknown as PromptTemplate;
+}
+
+function validateSkillReferences(content: string): void {
+  const references = [...content.matchAll(/(?:\]\(|(?:href|src)\s*=\s*["'])([^)"']+)/gi)].map((match) => match[1]);
+  for (const reference of references) {
+    if (
+      reference.startsWith("/")
+      || reference.startsWith("\\")
+      || /^[A-Za-z]:/.test(reference)
+      || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(reference)
+    ) throw new Error("platform skill reference is outside the approved root");
+    const parts = reference.split(/[\\/]/g);
+    if (parts.includes("..")) throw new Error("platform skill reference is outside the approved root");
+  }
+}
+
+async function readChecked(
+  candidate: string,
+  root: string,
+  entry: PlatformResourceManifestEntry,
+): Promise<LoadedResource> {
+  const canonicalRoot = await realpath(root);
+  const initialPath = await realpath(candidate);
+  if (!isWithin(initialPath, canonicalRoot)) throw new Error("platform resource path escaped its approved root");
+  const handle = await open(initialPath, "r");
+  try {
+    const before = await handle.stat();
+    if (!before.isFile() || before.size > MAX_SINGLE_RESOURCE_BYTES || before.size !== entry.byteSize) {
+      throw new Error("platform resource size is invalid");
+    }
+    const bytes = await handle.readFile();
+    if (bytes.byteLength !== entry.byteSize || bytes.byteLength > MAX_SINGLE_RESOURCE_BYTES) {
+      throw new Error("platform resource size changed");
+    }
+    const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    if (CREDENTIAL_CONTENT.test(content)) throw new Error("platform resource contains credential content");
+    if (digestBytes(bytes) !== entry.digest) throw new Error("platform resource digest mismatch");
+    const afterPath = await realpath(candidate);
+    const handlePath = await realpath(initialPath);
+    if (!samePath(initialPath, afterPath) || !samePath(initialPath, handlePath) || !isWithin(afterPath, canonicalRoot)) {
+      throw new Error("platform resource path changed");
+    }
+    return { entry, path: initialPath, content };
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -190,7 +471,7 @@ function validateOptions(input: PlatformResourceLoaderOptions): {
 export class PlatformResourceLoader implements ResourceLoader {
   private readonly workspaceRoot: string;
   private readonly platformRoot: string;
-  private readonly resources: readonly PlatformResourceManifestEntry[];
+  private readonly manifest: PlatformResourceManifest;
   private contextFiles: Array<{ path: string; content: string }> = [];
   private appendPrompts: string[] = [];
   private appendSources: Array<{ path: string }> = [];
@@ -205,7 +486,7 @@ export class PlatformResourceLoader implements ResourceLoader {
     const validated = validateOptions(options);
     this.workspaceRoot = validated.workspaceRoot;
     this.platformRoot = validated.platformRoot;
-    this.resources = validated.resources;
+    this.manifest = validated.manifest;
   }
 
   getExtensions(): LoadExtensionsResult {
@@ -248,6 +529,7 @@ export class PlatformResourceLoader implements ResourceLoader {
     return this.provenance.map((entry) => ({ ...entry }));
   }
 
+  /** Retained as an adapter diagnostic; AgentSession uses getSkills(). */
   getSkillsPrompt(): string {
     return this.skillsPrompt;
   }
@@ -259,50 +541,57 @@ export class PlatformResourceLoader implements ResourceLoader {
   async reload(_options?: unknown): Promise<void> {
     try {
       const sdk = await loadPiCodingAgent();
-      const contextFiles: Array<{ path: string; content: string }> = [];
-      const appendPrompts: string[] = [];
-      const appendSources: Array<{ path: string }> = [];
-      const provenance: PlatformResourceProvenance[] = [];
-      const promptPaths: string[] = [];
-      const skillPaths: string[] = [];
-      const skillDigests = new Map<string, string>();
-
-      for (const entry of this.resources) {
-        const canonicalPath = await realpath(entry.canonicalPath);
-        const root = entry.provenance === "workspace" ? await realpath(this.workspaceRoot) : await realpath(this.platformRoot);
-        if (!isWithin(canonicalPath, root)) throw new Error("platform resource path escaped its approved root");
-        const contentPath = entry.kind === "skill" ? join(canonicalPath, "SKILL.md") : canonicalPath;
-        const contentRealPath = await realpath(contentPath);
-        if (!isWithin(contentRealPath, root)) throw new Error("platform resource content escaped its approved root");
-        const content = await readFile(contentRealPath, "utf8");
-        if (digestText(content) !== entry.digest) throw new Error("platform resource digest mismatch");
-        provenance.push({
-          kind: entry.kind,
-          canonicalPath,
-          digest: entry.digest,
-          provenance: entry.provenance,
-        });
-        if (entry.kind === "context") contextFiles.push({ path: canonicalPath, content });
-        if (entry.kind === "append_prompt") {
-          appendPrompts.push(content);
-          appendSources.push({ path: canonicalPath });
-        }
-        if (entry.kind === "template") promptPaths.push(canonicalPath);
-        if (entry.kind === "skill") {
-          skillPaths.push(canonicalPath);
-          skillDigests.set(canonicalPath, entry.digest);
-        }
+      const loaded: LoadedResource[] = [];
+      const rootFor = (entry: PlatformResourceManifestEntry): string => (
+        entry.trustOrigin === "workspace" ? this.workspaceRoot : this.platformRoot
+      );
+      for (const entry of this.manifest.resources) {
+        validateReferencePolicy(entry.canonicalReference);
+        const root = await realpath(rootFor(entry));
+        const candidate = resolve(root, ...entry.canonicalReference.split("/"));
+        if (!isWithin(candidate, root)) throw new Error("platform resource path is outside the approved root");
+        const resource = await readChecked(candidate, root, entry);
+        if (entry.kind === "skill") validateSkillReferences(resource.content);
+        loaded.push(resource);
       }
 
-      const skillResults = skillPaths.map((dir) => sdk.loadSkillsFromDir({
-        dir,
-        source: "platform-manifest",
-      }));
-      const skills = skillResults.flatMap((result) => result.skills);
-      const skillDiagnostics = skillResults.flatMap((result) => result.diagnostics);
-      // Prompt-template parsing is exposed through the published
-      // DefaultResourceLoader. Its discovery is fully disabled; only the
-      // manifest paths are retained as additional prompt paths.
+      const total = loaded.reduce((sum, item) => sum + item.entry.byteSize, 0);
+      if (total !== this.manifest.totalByteSize) throw new Error("platform resource total size changed");
+      const contextFiles = loaded
+        .filter((item) => item.entry.kind === "context")
+        .map((item) => ({ path: safeDisplayPath(item.entry), content: item.content }));
+      const appendPrompts = loaded
+        .filter((item) => item.entry.kind === "append_prompt")
+        .map((item) => item.content);
+      const appendSources = loaded
+        .filter((item) => item.entry.kind === "append_prompt")
+        .map((item) => ({ path: safeDisplayPath(item.entry) }));
+      const promptEntries = loaded.filter((item) => item.entry.kind === "template");
+      const skillEntries = loaded.filter((item) => item.entry.kind === "skill");
+      const promptPaths = promptEntries.map((item) => item.path);
+      const skillPaths = skillEntries.map((item) => item.path);
+
+      const skillResult = sdk.loadSkills({
+        cwd: this.workspaceRoot,
+        agentDir: this.platformRoot,
+        skillPaths,
+        includeDefaults: false,
+      });
+      if (skillResult.diagnostics.length > 0 || skillResult.skills.length !== skillEntries.length) {
+        throw new Error("platform skill loading failed");
+      }
+      const skills = skillResult.skills.map((skill) => {
+        const pathMatch = skillEntries.find((item) => samePath(item.path, skill.filePath));
+        if (!pathMatch) throw new Error("platform skill loading escaped the manifest");
+        return safeSkill(skill, pathMatch.entry);
+      });
+      if (skills.some((skill) => !skillEntries.some((item) => skill.filePath === safeDisplayPath(item.entry)))) {
+        throw new Error("platform skill projection is invalid");
+      }
+      // Invoke the published formatter on the projected skills, preserving
+      // model-visible skill behavior without exposing host absolute paths.
+      const skillsPrompt = sdk.formatSkillsForPrompt(skills);
+
       const promptLoader = new sdk.DefaultResourceLoader({
         cwd: this.workspaceRoot,
         agentDir: this.platformRoot,
@@ -317,18 +606,51 @@ export class PlatformResourceLoader implements ResourceLoader {
       });
       await promptLoader.reload();
       const promptResult = promptLoader.getPrompts();
+      if (promptResult.diagnostics.length > 0 || promptResult.prompts.length !== promptEntries.length) {
+        throw new Error("platform prompt template loading failed");
+      }
+      const prompts = promptResult.prompts.map((prompt) => {
+        const pathMatch = promptEntries.find((item) => samePath(item.path, prompt.filePath));
+        if (!pathMatch) throw new Error("platform prompt loading escaped the manifest");
+        return safePrompt(prompt, pathMatch.entry);
+      });
+
+      // Pi's native prompt builder intentionally shows skills only when the
+      // literal built-in `read` tool is selected.  This host has no local
+      // built-ins (Gateway-only custom tools), so keep the native builder and
+      // append the public formatter output as a prompt-only contribution.
+      const promptAppend = [
+        ...appendPrompts,
+        ...(this.manifest.resources.length > 0
+          ? [platformSecurityPrompt(this.manifest.manifestDigest)]
+          : []),
+        ...(skillsPrompt ? [skillsPrompt] : []),
+      ];
+
+      // The SDK parsers read explicit files themselves.  Re-read the same
+      // descriptors after each parser so a replacement between validation and
+      // parser consumption cannot silently change the session resources.
+      for (const item of loaded) await readChecked(resolve(rootFor(item.entry), ...item.entry.canonicalReference.split("/")), rootFor(item.entry), item.entry);
       this.contextFiles = contextFiles;
-      this.appendPrompts = appendPrompts;
-      this.appendSources = appendSources;
-      this.prompts = promptResult.prompts;
-      this.promptDiagnostics = promptResult.diagnostics;
+      this.appendPrompts = promptAppend;
+      this.appendSources = [
+        ...appendSources,
+        ...(this.manifest.resources.length > 0 ? [{ path: "<manifest:policy>" }] : []),
+        ...(skillsPrompt ? [{ path: "<manifest:skills>" }] : []),
+      ];
+      this.prompts = prompts;
+      this.promptDiagnostics = [];
       this.skills = skills;
-      this.skillDiagnostics = skillDiagnostics;
-      this.skillsPrompt = sdk.formatSkillsForPrompt(skills);
-      this.provenance = provenance;
-      // Keep the digest map alive through the validation above; an explicit
-      // read of every listed skill directory is the only allowed skill path.
-      void skillDigests;
+      this.skillDiagnostics = [];
+      this.skillsPrompt = skillsPrompt;
+      this.provenance = loaded.map((item) => ({
+        kind: item.entry.kind,
+        canonicalReference: item.entry.canonicalReference,
+        digest: item.entry.digest,
+        byteSize: item.entry.byteSize,
+        precedence: item.entry.precedence,
+        trustOrigin: item.entry.trustOrigin,
+      }));
     } catch (_error) {
       this.contextFiles = [];
       this.appendPrompts = [];
@@ -339,7 +661,7 @@ export class PlatformResourceLoader implements ResourceLoader {
       this.skillDiagnostics = [];
       this.skillsPrompt = "";
       this.provenance = [];
-      throw new Error("platform resources could not be loaded safely");
+      throw new Error(SAFE_ERROR);
     }
   }
 }

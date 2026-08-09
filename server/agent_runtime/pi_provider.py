@@ -48,6 +48,11 @@ from .repository import (
     RuntimeIdentityConflict,
     sanitize_public_payload,
 )
+from .resource_manifest import (
+    ResourceManifestError,
+    TrustedResourceManifest,
+    build_trusted_resource_manifest,
+)
 from .tool_bridge import PI_MUTATING_TOOL_NAMES, PiToolApprovalRequired, PiToolBridge
 from .worker_registry import WorkerNotReadyError, WorkerRegistry
 
@@ -150,7 +155,12 @@ def _exact_fact(record: Mapping[str, Any], keys: frozenset[str], message: str) -
     return {str(key): value for key, value in record.items()}
 
 
-def _coding_agent_facts(session: Mapping[str, Any]) -> dict[str, Any]:
+def _coding_agent_facts(
+    session: Mapping[str, Any],
+    *,
+    resource_binding: TrustedResourceManifest | None = None,
+    include_private_paths: bool = True,
+) -> dict[str, Any]:
     metadata = session.get("metadata")
     metadata = metadata if isinstance(metadata, Mapping) else {}
     raw = metadata.get("pi_adapter_facts")
@@ -211,22 +221,51 @@ def _coding_agent_facts(session: Mapping[str, Any]) -> dict[str, Any]:
         frozenset({"schemaVersion", "resources"}),
         "Pi resource fact is incomplete",
     )
-    if resources["schemaVersion"] != _PI_RESOURCE_FACTS_SCHEMA or resources["resources"] != []:
+    if resources["schemaVersion"] != _PI_RESOURCE_FACTS_SCHEMA or not isinstance(resources["resources"], list | tuple):
         raise PiRuntimeSelectionError("Pi resource fact is unsupported")
+    try:
+        resource_binding = resource_binding or build_trusted_resource_manifest(session)
+        resource_wire = resource_binding.to_wire(include_private=include_private_paths)
+    except ResourceManifestError as exc:
+        raise PiRuntimeSelectionError("Pi resource fact is unsupported") from exc
     return {
         "schemaVersion": _PI_RUNTIME_ADAPTER_FACTS_SCHEMA,
         "host": "coding-agent",
         "model": model,
         "workspace": workspace,
         "approval": approval,
-        "resources": resources,
+        "resources": resource_wire,
     }
 
 
-def _adapter_marker(session: Mapping[str, Any], host: str) -> dict[str, Any]:
+def _adapter_markers(session: Mapping[str, Any], host: str) -> tuple[dict[str, Any], dict[str, Any]]:
     if host == "core":
-        return {_PI_RUNTIME_ADAPTER_FACTS_KEY: {"schemaVersion": _PI_RUNTIME_ADAPTER_FACTS_SCHEMA, "host": "core"}}
-    return {_PI_RUNTIME_ADAPTER_FACTS_KEY: _coding_agent_facts(session)}
+        marker = {_PI_RUNTIME_ADAPTER_FACTS_KEY: {"schemaVersion": _PI_RUNTIME_ADAPTER_FACTS_SCHEMA, "host": "core"}}
+        return marker, marker
+    metadata = session.get("metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    facts = metadata.get("pi_adapter_facts")
+    facts = facts if isinstance(facts, Mapping) else {}
+    if not isinstance(facts.get("resources"), Mapping):
+        raise PiRuntimeSelectionError("Pi adapter facts are incomplete")
+    try:
+        binding = build_trusted_resource_manifest(session)
+    except ResourceManifestError as exc:
+        raise PiRuntimeSelectionError("Pi resource fact is unsupported") from exc
+    return (
+        {_PI_RUNTIME_ADAPTER_FACTS_KEY: _coding_agent_facts(session, resource_binding=binding)},
+        {
+            _PI_RUNTIME_ADAPTER_FACTS_KEY: _coding_agent_facts(
+                session,
+                resource_binding=binding,
+                include_private_paths=False,
+            )
+        },
+    )
+
+
+def _adapter_marker(session: Mapping[str, Any], host: str) -> dict[str, Any]:
+    return _adapter_markers(session, host)[0]
 
 
 def _host_from_tools(tools: object) -> str | None:
@@ -354,7 +393,7 @@ class PiRuntimeProvider:
 
         session = self._session(session_id)
         session_host = _session_host()
-        adapter_marker = _adapter_marker(session, session_host)
+        adapter_marker, durable_adapter_marker = _adapter_markers(session, session_host)
         worker = self._worker(session)
         bridge = self._bridge(session)
         now = datetime.now(UTC)
@@ -376,6 +415,15 @@ class PiRuntimeProvider:
             # utility worker's turn image.
             system_prompt=PI_BUILD_PROMPT,
             tools=tuple([*bridge.schemas, adapter_marker] if session_host == "coding-agent" else bridge.schemas),
+        )
+        durable_turn = turn.model_copy(
+            update={
+                "tools": tuple(
+                    [*bridge.schemas, durable_adapter_marker]
+                    if session_host == "coding-agent"
+                    else bridge.schemas
+                )
+            }
         )
         start = StartTurnFrame(
             frame_id=frame_id,
@@ -425,7 +473,7 @@ class PiRuntimeProvider:
                 operation_id=operation_id,
                 idempotency_key=idempotency_key,
                 operation_type=FrameType.RUNTIME_START_TURN.value,
-                payload={"turn": turn},
+                payload={"turn": durable_turn},
                 session_status="running",
                 public_event=public_event,
             )

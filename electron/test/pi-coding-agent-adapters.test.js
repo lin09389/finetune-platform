@@ -14,7 +14,10 @@ const {
   createPlatformModelRuntime,
 } = require('../pi-runtime/dist/platform-model-runtime');
 const { PlatformToolOperations } = require('../pi-runtime/dist/platform-tool-operations');
-const { PlatformResourceLoader } = require('../pi-runtime/dist/platform-resource-loader');
+const {
+  PlatformResourceLoader,
+  computePlatformManifestDigest,
+} = require('../pi-runtime/dist/platform-resource-loader');
 const {
   PlatformSessionStore,
   createPlatformSessionStore,
@@ -87,6 +90,26 @@ function wireFrame(type, sequence, correlationId, operationId, payload, sessionI
 
 function digest(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function resourceEntry(kind, canonicalReference, bytes, precedence, trustOrigin) {
+  return {
+    kind,
+    canonicalReference,
+    digest: digest(bytes),
+    byteSize: bytes.byteLength,
+    precedence,
+    trustOrigin,
+  };
+}
+
+function resourceManifest(resources) {
+  const unsigned = {
+    schemaVersion: 'platform.resource-manifest.v1',
+    resources,
+    totalByteSize: resources.reduce((total, resource) => total + resource.byteSize, 0),
+  };
+  return { ...unsigned, manifestDigest: computePlatformManifestDigest(unsigned) };
 }
 
 async function listFiles(root) {
@@ -412,15 +435,19 @@ test('platform resource loader uses only bounded canonical resources and has no 
     await writeFile(skillPath, '---\nname: declarative-skill\ndescription: Bounded skill\n---\nUse bounded data.\n', 'utf8');
     await writeFile(path.join(root, '.pi', 'extensions', 'evil.js'), 'throw new Error("must not execute")', 'utf8');
 
+    const context = await readFile(contextPath);
+    const append = await readFile(appendPath);
+    const template = await readFile(templatePath);
+    const skill = await readFile(skillPath);
     const loader = new PlatformResourceLoader({
       workspaceRoot: root,
       platformRoot,
-      resources: [
-        { kind: 'context', canonicalPath: contextPath, digest: digest(await readFile(contextPath)), provenance: 'workspace' },
-        { kind: 'append_prompt', canonicalPath: appendPath, digest: digest(await readFile(appendPath)), provenance: 'platform' },
-        { kind: 'template', canonicalPath: templatePath, digest: digest(await readFile(templatePath)), provenance: 'platform' },
-        { kind: 'skill', canonicalPath: skillDir, digest: digest(await readFile(skillPath)), provenance: 'workspace' },
-      ],
+      manifest: resourceManifest([
+        resourceEntry('context', 'AGENTS.md', context, 0, 'workspace'),
+        resourceEntry('append_prompt', 'append.md', append, 10, 'platform'),
+        resourceEntry('template', 'prompts/review.md', template, 20, 'platform'),
+        resourceEntry('skill', 'skills/declarative/SKILL.md', skill, 30, 'workspace'),
+      ]),
     });
     await loader.reload();
     assert.deepEqual(loader.getExtensions().extensions, []);
@@ -428,11 +455,12 @@ test('platform resource loader uses only bounded canonical resources and has no 
     assert.deepEqual(loader.getExtensions().runtime.pendingProviderRegistrations, []);
     assert.deepEqual(loader.getExtensions().runtime.pendingNativeProviderRegistrations, []);
     assert.deepEqual(loader.getAgentsFiles().agentsFiles.map((file) => path.basename(file.path)), ['AGENTS.md']);
-    assert.deepEqual(loader.getAppendSystemPrompt(), ['platform append\n']);
+    assert.equal(loader.getAppendSystemPrompt().includes('platform append\n'), true);
+    assert.equal(loader.getAppendSystemPrompt().some((prompt) => prompt.includes('declarative-skill')), true);
     assert.deepEqual(loader.getPrompts().prompts.map((prompt) => prompt.name), ['review']);
     assert.deepEqual(loader.getSkills().skills.map((skill) => skill.name), ['declarative-skill']);
     assert.equal(loader.getProvenance().length, 4);
-    assert.equal(loader.getProvenance().every((entry) => entry.canonicalPath.startsWith(root)), true);
+    assert.equal(loader.getProvenance().every((entry) => entry.canonicalReference.includes(root) === false), true);
     assert.equal((await listFiles(root)).some((file) => file.endsWith('evil.js')), true);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -442,15 +470,18 @@ test('platform resource loader uses only bounded canonical resources and has no 
 test('platform resource loader rejects unknown manifest fields and paths outside the approved roots', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'pi-adapter-resources-invalid-'));
   try {
+    const outsideManifest = resourceManifest([{
+      kind: 'context',
+      canonicalReference: '../outside.md',
+      digest: '0'.repeat(64),
+      byteSize: 0,
+      precedence: 0,
+      trustOrigin: 'workspace',
+    }]);
     assert.throws(() => new PlatformResourceLoader({
       workspaceRoot: root,
       platformRoot: root,
-      resources: [{
-        kind: 'context',
-        canonicalPath: path.join(root, '..', 'outside.md'),
-        digest: '0'.repeat(64),
-        provenance: 'workspace',
-      }],
+      manifest: outsideManifest,
     }), /bounded|approved|canonical|root/i);
     assert.throws(() => new PlatformResourceLoader({
       workspaceRoot: root,

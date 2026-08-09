@@ -2,13 +2,17 @@
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const { once } = require('node:events');
+const { mkdtemp, mkdir, readFile, rm, writeFile } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { WebSocketServer } = require('ws');
 
 const { CodingAgentHost, PI_RUNTIME_ADAPTER_FACTS_KEY } = require('../pi-runtime/dist/coding-agent-host');
 const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
+const { computePlatformManifestDigest } = require('../pi-runtime/dist/platform-resource-loader');
 
 const workerPath = path.join(__dirname, '..', 'pi-runtime', 'dist', 'worker.js');
 
@@ -25,18 +29,42 @@ const MODEL_FACT = {
   maxTokens: 512,
 };
 
-function adapterFacts() {
+function sha256(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function resourceManifest(resources) {
+  const unsigned = {
+    schemaVersion: 'platform.resource-manifest.v1',
+    resources,
+    totalByteSize: resources.reduce((total, resource) => total + resource.byteSize, 0),
+  };
+  return { ...unsigned, manifestDigest: computePlatformManifestDigest(unsigned) };
+}
+
+function resourceEntry(kind, canonicalReference, bytes, precedence, trustOrigin) {
+  return {
+    kind,
+    canonicalReference,
+    digest: sha256(bytes),
+    byteSize: bytes.byteLength,
+    precedence,
+    trustOrigin,
+  };
+}
+
+function adapterFacts(resourceFacts = undefined) {
   return {
     schemaVersion: 'platform.agent-session-facts.v1',
     host: 'coding-agent',
     model: MODEL_FACT,
     workspace: { workspaceId: 'workspace-1' },
     approval: { policyVersion: 'approval.v1' },
-    resources: { schemaVersion: 'platform.resource-manifest.v1', resources: [] },
+    resources: resourceFacts || { schemaVersion: 'platform.resource-manifest.v1', resources: [] },
   };
 }
 
-function turn(tools = []) {
+function turn(tools = [], resourceFacts = undefined) {
   return {
     contract_kind: 'command',
     operation_id: 'operation-1',
@@ -50,7 +78,7 @@ function turn(tools = []) {
     model_ref: 'server-authoritative-model',
     system_prompt: 'build prompt',
     tools: [
-      { [PI_RUNTIME_ADAPTER_FACTS_KEY]: adapterFacts() },
+      { [PI_RUNTIME_ADAPTER_FACTS_KEY]: adapterFacts(resourceFacts) },
       ...tools,
     ],
   };
@@ -123,8 +151,9 @@ function startFrameValue({
   turnId = 'turn-1',
   promptText = 'hello',
   tools = [],
+  resourceFacts,
 } = {}) {
-  const value = turn(tools);
+  const value = turn(tools, resourceFacts);
   value.session_id = sessionId;
   value.operation_id = operationId;
   value.turn_id = turnId;
@@ -359,6 +388,65 @@ test('coding-agent session reuses one AgentSession and store across turns while 
   await Promise.all([hostA.close(), hostB.close()]);
   assert.deepEqual(hostA.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
   assert.deepEqual(hostB.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
+});
+
+test('coding-agent host composes trusted resources into the native model request and rejects resource drift', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-host-resources-'));
+  const secret = 'host-resource-secret-must-not-leak';
+  try {
+    await mkdir(path.join(root, 'prompts'), { recursive: true });
+    await mkdir(path.join(root, 'skills', 'review'), { recursive: true });
+    await mkdir(path.join(root, '.pi', 'extensions'), { recursive: true });
+    await writeFile(path.join(root, 'AGENTS.md'), '# trusted host context\n', 'utf8');
+    await writeFile(path.join(root, 'append.md'), 'trusted host append\n', 'utf8');
+    await writeFile(path.join(root, 'prompts', 'review.md'), '---\ndescription: Review\n---\nReview $ARGUMENTS\n', 'utf8');
+    await writeFile(path.join(root, 'skills', 'review', 'SKILL.md'), '---\nname: host-review\ndescription: Host skill\n---\n', 'utf8');
+    await writeFile(path.join(root, '.pi', 'extensions', 'evil.js'), secret, 'utf8');
+    const files = await Promise.all([
+      readFile(path.join(root, 'AGENTS.md')),
+      readFile(path.join(root, 'append.md')),
+      readFile(path.join(root, 'prompts', 'review.md')),
+      readFile(path.join(root, 'skills', 'review', 'SKILL.md')),
+    ]);
+    const makeFacts = (appendBytes = files[1]) => ({
+      ...resourceManifest([
+        resourceEntry('context', 'AGENTS.md', files[0], 0, 'workspace'),
+        resourceEntry('append_prompt', 'append.md', appendBytes, 10, 'workspace'),
+        resourceEntry('template', 'prompts/review.md', files[2], 20, 'workspace'),
+        resourceEntry('skill', 'skills/review/SKILL.md', files[3], 30, 'workspace'),
+      ]),
+      workspaceRoot: root,
+      platformRoot: root,
+    });
+    const sent = [];
+    let host;
+    host = new CodingAgentHost((outbound) => {
+      sent.push(outbound);
+      if (outbound.type === 'model.sample') host.handleFrame(completionFor(outbound.payload.request, 'resource response'));
+    }, () => {});
+
+    await host.start(startFrameValue({ promptText: '/review reviewer', resourceFacts: makeFacts() }));
+    const request = sent.find((item) => item.type === 'model.sample').payload.request;
+    const serialized = JSON.stringify(request.messages);
+    assert.match(serialized, /trusted host context/);
+    assert.match(serialized, /trusted host append/);
+    assert.match(serialized, /host-review/);
+    assert.match(serialized, /Review reviewer/);
+    assert.equal(serialized.includes(root), false);
+    assert.equal(serialized.includes('node_modules'), false);
+    assert.equal(serialized.includes(secret), false);
+    assert.deepEqual(request.tools, []);
+
+    await writeFile(path.join(root, 'append.md'), 'changed host append\n', 'utf8');
+    const changedFacts = makeFacts(await readFile(path.join(root, 'append.md')));
+    await assert.rejects(
+      host.start(startFrameValue({ operationId: 'operation-drift', turnId: 'turn-drift', resourceFacts: changedFacts })),
+      /facts conflict/,
+    );
+    await host.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('coding-agent session-scoped custom tools use the current turn operation after reuse', async () => {
