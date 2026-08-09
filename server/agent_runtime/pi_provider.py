@@ -238,7 +238,12 @@ def _coding_agent_facts(
     }
 
 
-def _adapter_markers(session: Mapping[str, Any], host: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _adapter_markers(
+    session: Mapping[str, Any],
+    host: str,
+    *,
+    trusted_platform_root: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     if host == "core":
         marker = {_PI_RUNTIME_ADAPTER_FACTS_KEY: {"schemaVersion": _PI_RUNTIME_ADAPTER_FACTS_SCHEMA, "host": "core"}}
         return marker, marker
@@ -249,7 +254,7 @@ def _adapter_markers(session: Mapping[str, Any], host: str) -> tuple[dict[str, A
     if not isinstance(facts.get("resources"), Mapping):
         raise PiRuntimeSelectionError("Pi adapter facts are incomplete")
     try:
-        binding = build_trusted_resource_manifest(session)
+        binding = build_trusted_resource_manifest(session, platform_root=trusted_platform_root)
     except ResourceManifestError as exc:
         raise PiRuntimeSelectionError("Pi resource fact is unsupported") from exc
     return (
@@ -264,8 +269,13 @@ def _adapter_markers(session: Mapping[str, Any], host: str) -> tuple[dict[str, A
     )
 
 
-def _adapter_marker(session: Mapping[str, Any], host: str) -> dict[str, Any]:
-    return _adapter_markers(session, host)[0]
+def _adapter_marker(
+    session: Mapping[str, Any],
+    host: str,
+    *,
+    trusted_platform_root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    return _adapter_markers(session, host, trusted_platform_root=trusted_platform_root)[0]
 
 
 def _host_from_tools(tools: object) -> str | None:
@@ -295,10 +305,16 @@ def _tools_without_marker(tools: object) -> tuple[dict[str, Any], ...]:
     )
 
 
-def _restore_state_for_host(session: Mapping[str, Any], restore_state: Any, host: str) -> Any:
+def _restore_state_for_host(
+    session: Mapping[str, Any],
+    restore_state: Any,
+    host: str,
+    *,
+    trusted_platform_root: str | os.PathLike[str] | None = None,
+) -> Any:
     if host == "core":
         return restore_state
-    marker = _adapter_marker(session, host)
+    marker = _adapter_marker(session, host, trusted_platform_root=trusted_platform_root)
     tools = list(_tools_without_marker(getattr(restore_state, "tools", ())))
     tools.append(marker)
     return restore_state.model_copy(update={"tools": tuple(tools)})
@@ -317,6 +333,7 @@ class PiRuntimeProvider:
         event_broadcast: Callable[[str], Any] | None = None,
         model_broker: Any | None = None,
         max_pending_queue_entries: int = 64,
+        trusted_platform_root: str | os.PathLike[str] | None = None,
     ) -> None:
         self.registry = registry
         self.repository = repository
@@ -324,6 +341,9 @@ class PiRuntimeProvider:
         self._tool_bridge_factory = tool_bridge_factory
         self._event_broadcast = event_broadcast
         self._model_broker = model_broker
+        # This is process construction authority only.  It is intentionally
+        # never read from persisted session metadata or caller payloads.
+        self._trusted_platform_root = trusted_platform_root
         self._interventions = PiInterventionService(
             repository,
             max_pending=max_pending_queue_entries,
@@ -393,7 +413,11 @@ class PiRuntimeProvider:
 
         session = self._session(session_id)
         session_host = _session_host()
-        adapter_marker, durable_adapter_marker = _adapter_markers(session, session_host)
+        adapter_marker, durable_adapter_marker = _adapter_markers(
+            session,
+            session_host,
+            trusted_platform_root=self._trusted_platform_root,
+        )
         worker = self._worker(session)
         bridge = self._bridge(session)
         now = datetime.now(UTC)
@@ -961,7 +985,11 @@ class PiRuntimeProvider:
         if persisted_host is not None and persisted_host != session_host:
             raise RuntimeIdentityConflict("Pi session host correlation conflict")
         if session_host == "coding-agent":
-            _adapter_marker(session, session_host)
+            _adapter_marker(
+                session,
+                session_host,
+                trusted_platform_root=self._trusted_platform_root,
+            )
         recovered_turn_id = str(command_turn.get("turn_id") or "").strip()
         recovered_session_id = str(command_turn.get("session_id") or "").strip()
         if (
@@ -1266,7 +1294,12 @@ class PiRuntimeProvider:
         approved = resolved.resolution.decision == "approve"
         session = self._session(invocation.session_id)
         session_host = _session_host()
-        restore_state = _restore_state_for_host(session, resolved.restore_state, session_host)
+        restore_state = _restore_state_for_host(
+            session,
+            resolved.restore_state,
+            session_host,
+            trusted_platform_root=self._trusted_platform_root,
+        )
         worker = self._worker(session)
         handle = self._turns.get(invocation.session_id)
         if handle is not None and handle.session_host != session_host:

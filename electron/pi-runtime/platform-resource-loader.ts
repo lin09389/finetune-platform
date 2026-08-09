@@ -42,7 +42,7 @@ export interface PlatformResourceManifest {
 
 export interface PlatformResourceLoaderOptions {
   readonly workspaceRoot: string;
-  readonly platformRoot: string;
+  readonly platformRoot?: string;
   readonly manifest?: PlatformResourceManifest;
   readonly resources?: readonly [];
 }
@@ -111,9 +111,10 @@ const EXECUTABLE_SUFFIXES = new Set([
   ".so",
 ]);
 const CREDENTIAL_SUFFIXES = new Set([".key", ".p12", ".pem", ".pfx"]);
-const MAX_RESOURCE_ENTRIES = 128;
-const MAX_SINGLE_RESOURCE_BYTES = 256 * 1024;
-const MAX_TOTAL_RESOURCE_BYTES = 2 * 1024 * 1024;
+export const MAX_RESOURCE_ENTRIES = 128;
+export const MAX_SINGLE_RESOURCE_BYTES = 8 * 1024;
+export const MAX_TOTAL_RESOURCE_BYTES = 32 * 1024;
+export const MAX_CANONICAL_REFERENCE_BYTES = 256;
 const MAX_PRECEDENCE = 1_000_000;
 const SAFE_ERROR = "platform resources could not be loaded safely";
 const CREDENTIAL_CONTENT = /^\s*(?:api[_-]?key|authorization|bearer|password|provider[_-]?secret|runtime[_-]?token|secret|token)\s*[:=]/im;
@@ -252,6 +253,16 @@ function emptyExtensions(): LoadExtensionsResult {
 
 function validateReference(value: unknown): string {
   const reference = requireText(value, "canonicalReference");
+  let utf8RoundTrip = false;
+  try {
+    const bytes = Buffer.from(reference, "utf8");
+    utf8RoundTrip = new TextDecoder("utf-8", { fatal: true }).decode(bytes) === reference;
+  } catch (_error) {
+    utf8RoundTrip = false;
+  }
+  if (!utf8RoundTrip || Buffer.byteLength(reference, "utf8") > MAX_CANONICAL_REFERENCE_BYTES) {
+    throw new Error("platform resource canonical reference is invalid");
+  }
   if (
     reference.includes("\\")
     || reference.includes("\0")
@@ -265,6 +276,22 @@ function validateReference(value: unknown): string {
     throw new Error("platform resource canonical reference is invalid");
   }
   return reference;
+}
+
+function compareUtf8(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
+}
+
+function compareResourceOrder(
+  left: Pick<PlatformResourceManifestEntry, "precedence" | "trustOrigin" | "kind" | "canonicalReference">,
+  right: Pick<PlatformResourceManifestEntry, "precedence" | "trustOrigin" | "kind" | "canonicalReference">,
+): number {
+  if (left.precedence !== right.precedence) return left.precedence - right.precedence;
+  const trustOrder = compareUtf8(left.trustOrigin, right.trustOrigin);
+  if (trustOrder !== 0) return trustOrder;
+  const kindOrder = compareUtf8(left.kind, right.kind);
+  if (kindOrder !== 0) return kindOrder;
+  return compareUtf8(left.canonicalReference, right.canonicalReference);
 }
 
 function validateReferencePolicy(reference: string): void {
@@ -299,7 +326,7 @@ function validateManifest(input: unknown): PlatformResourceManifest {
   if (!/^[0-9a-f]{64}$/.test(manifestDigest)) throw new Error("platform resource manifest digest is invalid");
   const seen = new Set<string>();
   let total = 0;
-  let previousOrder = "";
+  let previousOrder: Pick<PlatformResourceManifestEntry, "precedence" | "trustOrigin" | "kind" | "canonicalReference"> | undefined;
   const resources = record.resources.map((raw, index) => {
     const entry = asRecord(raw);
     if (!entry) throw new Error(`platform resource entry ${index} is invalid`);
@@ -325,8 +352,10 @@ function validateManifest(input: unknown): PlatformResourceManifest {
     const identity = `${trustOrigin}:${canonicalReference}`;
     if (seen.has(identity)) throw new Error("platform resource manifest contains a duplicate resource");
     seen.add(identity);
-    const order = `${String(precedence).padStart(8, "0")}\0${trustOrigin}\0${kind}\0${canonicalReference}`;
-    if (order < previousOrder) throw new Error("platform resource manifest order is invalid");
+    const order = { precedence, trustOrigin, kind, canonicalReference };
+    if (previousOrder !== undefined && compareResourceOrder(order, previousOrder) < 0) {
+      throw new Error("platform resource manifest order is invalid");
+    }
     previousOrder = order;
     total += byteSize;
     if (total > MAX_TOTAL_RESOURCE_BYTES) throw new Error("platform resource manifest is too large");
@@ -347,7 +376,7 @@ function validateManifest(input: unknown): PlatformResourceManifest {
 
 function validateOptions(input: PlatformResourceLoaderOptions): {
   workspaceRoot: string;
-  platformRoot: string;
+  platformRoot: string | undefined;
   manifest: PlatformResourceManifest;
 } {
   const record = asRecord(input);
@@ -355,10 +384,12 @@ function validateOptions(input: PlatformResourceLoaderOptions): {
   assertNoSecretFields(record);
   assertExactKeys(record, OPTIONS_KEYS, "platform resource loader");
   const workspaceText = requireText(record.workspaceRoot, "workspaceRoot");
-  const platformText = requireText(record.platformRoot, "platformRoot");
-  if (!isAbsolute(workspaceText) || !isAbsolute(platformText)) throw new Error("platform resource roots must be absolute");
+  const platformText = record.platformRoot === undefined ? undefined : requireText(record.platformRoot, "platformRoot");
+  if (!isAbsolute(workspaceText) || (platformText !== undefined && !isAbsolute(platformText))) {
+    throw new Error("platform resource roots must be absolute");
+  }
   const workspaceRoot = resolve(workspaceText);
-  const platformRoot = resolve(platformText);
+  const platformRoot = platformText === undefined ? undefined : resolve(platformText);
   const hasManifest = record.manifest !== undefined;
   const hasLegacy = record.resources !== undefined;
   if (hasManifest === hasLegacy) throw new Error("platform resource loader requires one manifest");
@@ -375,6 +406,9 @@ function validateOptions(input: PlatformResourceLoaderOptions): {
       totalByteSize: 0,
     } as const;
     manifest = Object.freeze({ ...empty, manifestDigest: computePlatformManifestDigest(empty) });
+  }
+  if (manifest.resources.some((entry) => entry.trustOrigin === "platform") && platformRoot === undefined) {
+    throw new Error("platform resource root is required");
   }
   return { workspaceRoot, platformRoot, manifest };
 }
@@ -470,7 +504,7 @@ async function readChecked(
  */
 export class PlatformResourceLoader implements ResourceLoader {
   private readonly workspaceRoot: string;
-  private readonly platformRoot: string;
+  private readonly platformRoot: string | undefined;
   private readonly manifest: PlatformResourceManifest;
   private contextFiles: Array<{ path: string; content: string }> = [];
   private appendPrompts: string[] = [];
@@ -542,9 +576,11 @@ export class PlatformResourceLoader implements ResourceLoader {
     try {
       const sdk = await loadPiCodingAgent();
       const loaded: LoadedResource[] = [];
-      const rootFor = (entry: PlatformResourceManifestEntry): string => (
-        entry.trustOrigin === "workspace" ? this.workspaceRoot : this.platformRoot
-      );
+      const rootFor = (entry: PlatformResourceManifestEntry): string => {
+        if (entry.trustOrigin === "workspace") return this.workspaceRoot;
+        if (this.platformRoot === undefined) throw new Error("platform resource root is required");
+        return this.platformRoot;
+      };
       for (const entry of this.manifest.resources) {
         validateReferencePolicy(entry.canonicalReference);
         const root = await realpath(rootFor(entry));
@@ -573,7 +609,7 @@ export class PlatformResourceLoader implements ResourceLoader {
 
       const skillResult = sdk.loadSkills({
         cwd: this.workspaceRoot,
-        agentDir: this.platformRoot,
+        agentDir: this.platformRoot ?? "/agent",
         skillPaths,
         includeDefaults: false,
       });
@@ -594,7 +630,7 @@ export class PlatformResourceLoader implements ResourceLoader {
 
       const promptLoader = new sdk.DefaultResourceLoader({
         cwd: this.workspaceRoot,
-        agentDir: this.platformRoot,
+        agentDir: this.platformRoot ?? "/agent",
         additionalPromptTemplatePaths: promptPaths,
         noExtensions: true,
         noSkills: true,

@@ -24,8 +24,9 @@ RESOURCE_MANIFEST_SCHEMA_VERSION = "platform.resource-manifest.v1"
 RESOURCE_KINDS = frozenset({"context", "append_prompt", "template", "skill"})
 RESOURCE_TRUST_ORIGINS = frozenset({"workspace", "platform"})
 MAX_RESOURCE_ENTRIES = 128
-MAX_SINGLE_RESOURCE_BYTES = 256 * 1024
-MAX_TOTAL_RESOURCE_BYTES = 2 * 1024 * 1024
+MAX_SINGLE_RESOURCE_BYTES = 8 * 1024
+MAX_TOTAL_RESOURCE_BYTES = 32 * 1024
+MAX_CANONICAL_REFERENCE_BYTES = 256
 MAX_PRECEDENCE = 1_000_000
 
 _RESOURCE_DECLARATION_KEYS = frozenset(
@@ -115,7 +116,7 @@ class ResourceManifestEntry(_StrictModel):
         try:
             reference = _canonical_reference(self.canonical_reference)
             _check_reference_policy(reference)
-        except ResourceManifestError as exc:
+        except (ResourceManifestError, UnicodeError) as exc:
             raise ValueError("resource reference is invalid") from exc
         if self.kind == "skill" and PurePosixPath(reference).name != "SKILL.md":
             raise ValueError("skill resource reference is invalid")
@@ -173,15 +174,21 @@ class TrustedResourceManifest:
 
     manifest: ResourceManifest
     workspace_root: Path
-    platform_root: Path
+    platform_root: Path | None
 
     def to_wire(self, *, include_private: bool) -> dict[str, Any]:
         value = self.manifest.model_dump(mode="json", by_alias=True)
         if include_private:
             # These fields are transported only in the authenticated local
             # Python -> Worker frame.  The provider persists a safe copy.
-            value["workspaceRoot"] = str(self.workspace_root)
-            value["platformRoot"] = str(self.platform_root)
+            if self.manifest.resources:
+                value["workspaceRoot"] = str(self.workspace_root)
+            if (
+                self.manifest.resources
+                and self.platform_root is not None
+                and any(item.trust_origin == "platform" for item in self.manifest.resources)
+            ):
+                value["platformRoot"] = str(self.platform_root)
         return value
 
 
@@ -259,9 +266,9 @@ def _workspace_root(session: Mapping[str, Any]) -> Path:
         raise _safe_error() from exc
 
 
-def _root(value: str | os.PathLike[str] | None, fallback: Path) -> Path:
+def _root(value: str | os.PathLike[str]) -> Path:
     try:
-        root = Path(value if value is not None else fallback).resolve(strict=True)
+        root = Path(value).resolve(strict=True)
         if not root.is_dir() or not root.is_absolute():
             raise OSError
         return root
@@ -272,6 +279,11 @@ def _root(value: str | os.PathLike[str] | None, fallback: Path) -> Path:
 def _canonical_reference(value: object) -> str:
     if not isinstance(value, str) or not value or "\x00" in value:
         raise _safe_error()
+    try:
+        if len(value.encode("utf-8")) > MAX_CANONICAL_REFERENCE_BYTES:
+            raise _safe_error()
+    except UnicodeError as exc:
+        raise _safe_error() from exc
     if "\\" in value or value.startswith("/") or _WINDOWS_ABSOLUTE.match(value):
         raise _safe_error()
     if value.startswith("//") or ":" in value:
@@ -389,8 +401,8 @@ def build_trusted_resource_manifest(
     try:
         _assert_no_secret_fields(session)
         workspace_root = _workspace_root(session)
-        platform_root_path = _root(platform_root, workspace_root)
         raw_resources = _declared_resources(session, declarations)
+        platform_root_path = _root(platform_root) if platform_root is not None else None
         seen: set[tuple[str, str]] = set()
         entries: list[ResourceManifestEntry] = []
         total_size = 0
@@ -406,7 +418,11 @@ def build_trusted_resource_manifest(
             precedence = raw["precedence"]
             if not isinstance(precedence, int) or isinstance(precedence, bool) or not 0 <= precedence <= MAX_PRECEDENCE:
                 raise _safe_error()
+            if origin == "platform" and platform_root_path is None:
+                raise _safe_error()
             root = workspace_root if origin == "workspace" else platform_root_path
+            if root is None:
+                raise _safe_error()
             candidate = root.joinpath(*reference.split("/"))
             if not _inside(candidate, root):
                 raise _safe_error()
@@ -437,7 +453,7 @@ def build_trusted_resource_manifest(
                 item.precedence,
                 item.trust_origin,
                 item.kind,
-                item.canonical_reference,
+                item.canonical_reference.encode("utf-8"),
             )
         )
         # Build the model once with a deterministic digest.  The model's
@@ -466,6 +482,7 @@ __all__ = [
     "MAX_RESOURCE_ENTRIES",
     "MAX_SINGLE_RESOURCE_BYTES",
     "MAX_TOTAL_RESOURCE_BYTES",
+    "MAX_CANONICAL_REFERENCE_BYTES",
     "RESOURCE_KINDS",
     "RESOURCE_MANIFEST_SCHEMA_VERSION",
     "RESOURCE_TRUST_ORIGINS",

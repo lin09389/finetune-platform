@@ -11,6 +11,9 @@ const { createPiSessionRunner } = require('../pi-runtime/dist/session-runner');
 const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
 const { createPlatformModelRuntime } = require('../pi-runtime/dist/platform-model-runtime');
 const {
+  MAX_CANONICAL_REFERENCE_BYTES,
+  MAX_SINGLE_RESOURCE_BYTES,
+  MAX_TOTAL_RESOURCE_BYTES,
   PlatformResourceLoader,
   createPlatformResourceLoader,
   computePlatformManifestDigest,
@@ -79,6 +82,64 @@ test('empty legacy manifest keeps Task 10 resource behavior', async () => {
     assert.deepEqual(loader.getPrompts().prompts, []);
     assert.deepEqual(loader.getSkills().skills, []);
     assert.deepEqual(loader.getAgentsFiles().agentsFiles, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('resource budgets and canonical ordering are frozen across the Node wire boundary', async () => {
+  assert.equal(MAX_SINGLE_RESOURCE_BYTES, 8 * 1024);
+  assert.equal(MAX_TOTAL_RESOURCE_BYTES, 32 * 1024);
+  assert.equal(MAX_CANONICAL_REFERENCE_BYTES, 256);
+  assert.ok(MAX_SINGLE_RESOURCE_BYTES < 65_536);
+  assert.ok(MAX_TOTAL_RESOURCE_BYTES < 65_536);
+
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-resource-order-'));
+  try {
+    const privateUse = '\uE000.md';
+    const supplementary = '😀.md';
+    await writeFile(path.join(root, privateUse), 'private-use\n', 'utf8');
+    await writeFile(path.join(root, supplementary), 'supplementary\n', 'utf8');
+    const loader = await createPlatformResourceLoader({
+      workspaceRoot: root,
+      platformRoot: root,
+      manifest: manifest([
+        entry('context', privateUse, Buffer.from('private-use\n'), 0, 'workspace'),
+        entry('context', supplementary, Buffer.from('supplementary\n'), 0, 'workspace'),
+      ]),
+    });
+    assert.deepEqual(loader.getProvenance().map((item) => item.canonicalReference), [privateUse, supplementary]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('canonical reference limits count UTF-8 bytes and never imply a platform root', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-resource-reference-boundary-'));
+  try {
+    const acceptedReference = `${'😀'.repeat(60)}.md`;
+    const acceptedBytes = Buffer.from('accepted\n', 'utf8');
+    await writeFile(path.join(root, acceptedReference), acceptedBytes);
+    const acceptedLoader = await createPlatformResourceLoader({
+      workspaceRoot: root,
+      manifest: manifest([entry('context', acceptedReference, acceptedBytes, 0, 'workspace')]),
+    });
+    assert.equal(acceptedLoader.getProvenance()[0].canonicalReference, acceptedReference);
+    assert.ok(Buffer.byteLength(acceptedReference, 'utf8') <= MAX_CANONICAL_REFERENCE_BYTES);
+
+    const rejectedReference = `${'😀'.repeat(70)}.md`;
+    const rejectedBytes = Buffer.from('rejected\n', 'utf8');
+    assert.ok(Buffer.byteLength(rejectedReference, 'utf8') > MAX_CANONICAL_REFERENCE_BYTES);
+    assert.throws(() => new PlatformResourceLoader({
+      workspaceRoot: root,
+      manifest: manifest([entry('context', rejectedReference, rejectedBytes, 0, 'workspace')]),
+    }), /canonical reference|safely/i);
+
+    const platformResource = entry('append_prompt', 'append.md', Buffer.from('platform\n'), 0, 'platform');
+    assert.throws(() => new PlatformResourceLoader({
+      workspaceRoot: root,
+      manifest: manifest([platformResource]),
+    }), /platform resource root|safely/i);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

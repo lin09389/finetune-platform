@@ -449,6 +449,49 @@ test('coding-agent host composes trusted resources into the native model request
   }
 });
 
+test('coding-agent host rejects a multi-resource UTF-8 message over the frozen wire budget without leaking content or paths', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-host-budget-'));
+  const secret = 'budget-resource-secret-must-not-leak';
+  try {
+    await mkdir(path.join(root, 'skills', 'budget'), { recursive: true });
+    const context = Buffer.alloc(8 * 1024, 'c');
+    const append = Buffer.alloc(8 * 1024, 'a');
+    const skillHeader = Buffer.from('---\nname: budget-skill\ndescription: bounded\n---\n', 'utf8');
+    const skill = Buffer.concat([skillHeader, Buffer.alloc(8 * 1024 - skillHeader.byteLength, 's')]);
+    await writeFile(path.join(root, 'context.md'), context);
+    await writeFile(path.join(root, 'append.md'), append);
+    await writeFile(path.join(root, 'skills', 'budget', 'SKILL.md'), skill);
+    await writeFile(path.join(root, 'secret.txt'), secret, 'utf8');
+    const resources = resourceManifest([
+      resourceEntry('context', 'context.md', context, 0, 'workspace'),
+      resourceEntry('append_prompt', 'append.md', append, 1, 'workspace'),
+      resourceEntry('skill', 'skills/budget/SKILL.md', skill, 2, 'workspace'),
+    ]);
+    const sent = [];
+    let host;
+    host = new CodingAgentHost((outbound) => {
+      sent.push(outbound);
+      if (outbound.type === 'model.sample') {
+        host.handleFrame(completionFor(outbound.payload.request, 'unexpected response'));
+      }
+    }, () => {});
+    const oversizedPrompt = `用户 ${'界'.repeat(16_000)}`;
+
+    await assert.rejects(
+      host.start(startFrameValue({ promptText: oversizedPrompt, resourceFacts: { ...resources, workspaceRoot: root } })),
+      /coding-agent host failed/,
+    );
+    assert.equal(sent.some((item) => item.type === 'model.sample'), false);
+    const serialized = JSON.stringify(sent);
+    assert.equal(serialized.includes(secret), false);
+    assert.equal(serialized.includes(root), false);
+    assert.equal(serialized.includes('界'), false);
+    await host.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('coding-agent session-scoped custom tools use the current turn operation after reuse', async () => {
   const tool = {
     name: 'workspace.read_file',

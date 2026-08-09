@@ -57,6 +57,7 @@ def _runtime(
     *,
     adapter_facts: bool,
     resource_declarations: list[dict[str, object]] | None = None,
+    trusted_platform_root: Path | None = None,
 ) -> tuple[AgentRuntimeRepository, WorkerRegistry, PiRuntimeProvider]:
     db_path = str(tmp_path / "pi-coding-agent-host.db")
     sessions = AgentSessionRepository(db_path)
@@ -91,7 +92,11 @@ def _runtime(
     repository = AgentRuntimeRepository(db_path)
     registry = WorkerRegistry(repository=repository)
     _register(registry)
-    return repository, registry, PiRuntimeProvider(registry=registry, repository=repository)
+    return repository, registry, PiRuntimeProvider(
+        registry=registry,
+        repository=repository,
+        trusted_platform_root=trusted_platform_root,
+    )
 
 
 @pytest.mark.asyncio
@@ -154,7 +159,7 @@ async def test_coding_agent_host_compiles_nonempty_resources_and_redacts_private
     assert resources["resources"][0]["byteSize"] == len((tmp_path / "AGENTS.md").read_bytes())
     assert len(resources["manifestDigest"]) == 64
     assert resources["workspaceRoot"] == str(tmp_path.resolve())
-    assert resources["platformRoot"] == str(tmp_path.resolve())
+    assert "platformRoot" not in resources
 
     journal = repository.list_journal("session-1")
     journal_text = repr(journal)
@@ -167,6 +172,83 @@ async def test_coding_agent_host_compiles_nonempty_resources_and_redacts_private
     assert "workspaceRoot" not in durable_marker["resources"]
     assert "platformRoot" not in durable_marker["resources"]
     assert durable_marker["resources"]["manifestDigest"] == resources["manifestDigest"]
+    assert handle.operation_id == outbound.operation_id
+
+
+@pytest.mark.asyncio
+async def test_coding_agent_default_provider_rejects_platform_origin_without_trusted_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
+    workspace = tmp_path / "workspace"
+    platform = tmp_path / "platform"
+    workspace.mkdir()
+    platform.mkdir()
+    (platform / "append.md").write_text("platform-only\n", encoding="utf-8")
+    declarations = [
+        {
+            "kind": "append_prompt",
+            "canonicalReference": "append.md",
+            "precedence": 0,
+            "trustOrigin": "platform",
+        }
+    ]
+    repository, registry, provider = _runtime(
+        workspace,
+        adapter_facts=True,
+        resource_declarations=declarations,
+    )
+
+    with pytest.raises(PiRuntimeSelectionError, match="resource fact"):
+        await provider.start_turn("session-1", "read the file")
+    assert not repository.list_journal("session-1")
+    with pytest.raises(TimeoutError):
+        registry.require("runtime-1").connection.pop_outbound(0.01)
+
+
+@pytest.mark.asyncio
+async def test_coding_agent_explicit_python_trusted_platform_root_allows_platform_origin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
+    workspace = tmp_path / "workspace"
+    platform = tmp_path / "platform"
+    workspace.mkdir()
+    platform.mkdir()
+    (platform / "append.md").write_text("platform-only\n", encoding="utf-8")
+    declarations = [
+        {
+            "kind": "append_prompt",
+            "canonicalReference": "append.md",
+            "precedence": 0,
+            "trustOrigin": "platform",
+        }
+    ]
+    repository, registry, provider = _runtime(
+        workspace,
+        adapter_facts=True,
+        resource_declarations=declarations,
+        trusted_platform_root=platform,
+    )
+
+    handle = await provider.start_turn("session-1", "read the file")
+    outbound = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    marker = next(
+        tool["__pi_runtime_adapter_facts__"]
+        for tool in outbound.payload.turn.tools
+        if "__pi_runtime_adapter_facts__" in tool
+    )
+    assert marker["resources"]["workspaceRoot"] == str(workspace.resolve())
+    assert marker["resources"]["platformRoot"] == str(platform.resolve())
+    journal = repository.list_journal("session-1")
+    durable_marker = next(
+        tool["__pi_runtime_adapter_facts__"]
+        for tool in journal[0]["payload"]["payload"]["turn"]["tools"]
+        if "__pi_runtime_adapter_facts__" in tool
+    )
+    assert "platformRoot" not in durable_marker["resources"]
     assert handle.operation_id == outbound.operation_id
 
 

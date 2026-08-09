@@ -41,6 +41,7 @@ import {
   decodeFrame,
   encodeFrame,
   JsonObject,
+  MAX_INLINE_TEXT_BYTES,
   RuntimeFrame,
 } from "./protocol";
 import {
@@ -301,9 +302,46 @@ function sanitizeNativePromptPaths(value: string): string {
   );
 }
 
+function brokerJsonValue(value: unknown): unknown {
+  if (value == null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((item) => brokerJsonValue(item));
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(record)) {
+    if (/^(api[_-]?key|authorization|bearer|credential|password|provider_secret|runtime_token|secret|token)$/i.test(key.replace(/-/g, "_"))) continue;
+    const safe = brokerJsonValue(nested);
+    if (safe !== undefined) result[key] = safe;
+  }
+  return result;
+}
+
+function protocolMessageForBudget(message: Message): Record<string, unknown> {
+  const value = asRecord(message) || {};
+  const result: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (key === "timestamp" || key === "api" || key === "provider" || key === "model") continue;
+    const safe = brokerJsonValue(nested);
+    if (safe !== undefined) result[key] = safe;
+  }
+  return result;
+}
+
+function assertBrokerMessageBudget(messages: readonly Message[]): void {
+  const serialized = JSON.stringify(messages.map((message) => protocolMessageForBudget(message)));
+  if (Buffer.byteLength(serialized, "utf8") > MAX_INLINE_TEXT_BYTES) {
+    throw new Error("coding-agent model messages exceed inline byte budget");
+  }
+}
+
 function contextForBroker(context: Context): Context {
   const systemPrompt = context.systemPrompt;
-  if (!systemPrompt) return context;
+  if (!systemPrompt) {
+    assertBrokerMessageBudget(context.messages);
+    return context;
+  }
   const safeSystemPrompt = sanitizeNativePromptPaths(systemPrompt);
   const safeMessages = context.messages.map((message) => {
     const record = asRecord(message);
@@ -322,7 +360,11 @@ function contextForBroker(context: Context): Context {
     } as unknown as Message;
   });
   const first = context.messages[0] as unknown as Record<string, unknown> | undefined;
-  if (first?.role === "system") return { ...context, systemPrompt: safeSystemPrompt, messages: safeMessages };
+  if (first?.role === "system") {
+    const result = { ...context, systemPrompt: safeSystemPrompt, messages: safeMessages };
+    assertBrokerMessageBudget(result.messages);
+    return result;
+  }
   // Pi's public Context keeps the generated system prompt separate from its
   // Message[] history.  Preserve the frozen runtime envelope by projecting it
   // into the existing messages field only at the Python model seam; it is not
@@ -331,7 +373,9 @@ function contextForBroker(context: Context): Context {
     role: "system",
     content: [{ type: "text", text: safeSystemPrompt }],
   } as unknown as Message;
-  return { ...context, systemPrompt: safeSystemPrompt, messages: [systemMessage, ...safeMessages] };
+  const result = { ...context, systemPrompt: safeSystemPrompt, messages: [systemMessage, ...safeMessages] };
+  assertBrokerMessageBudget(result.messages);
+  return result;
 }
 
 function parseModelFact(value: unknown): PlatformModelFact {
@@ -410,9 +454,13 @@ function parseFacts(value: unknown): AdapterFacts {
       throw new Error("coding-agent resource root is invalid");
     }
   }
-  if (manifest.resources.length > 0 && (typeof resources.workspaceRoot !== "string" || typeof resources.platformRoot !== "string")) {
+  if (manifest.resources.length > 0 && typeof resources.workspaceRoot !== "string") {
     throw new Error("coding-agent resource roots are incomplete");
   }
+  if (
+    manifest.resources.some((entry) => asRecord(entry)?.trustOrigin === "platform")
+    && typeof resources.platformRoot !== "string"
+  ) throw new Error("coding-agent platform resource root is incomplete");
   return {
     schemaVersion: PI_RUNTIME_ADAPTER_FACTS_SCHEMA,
     host: "coding-agent",
@@ -535,6 +583,7 @@ export class CodingAgentHost {
   private initializeRun: Promise<void> | null = null;
   private outbound = Promise.resolve();
   private outboundError: unknown = null;
+  private modelBoundaryError: Error | null = null;
   private sequence = 0;
   private messageSequence = 0;
   private disposed = false;
@@ -592,6 +641,7 @@ export class CodingAgentHost {
       await this.flushOutbound();
       await this.session!.prompt(turn.promptText);
       await this.session!.waitForIdle();
+      if (this.modelBoundaryError) throw this.modelBoundaryError;
       await this.flushOutbound();
       if (this.cancelled) {
         this.emitTerminal("cancelled");
@@ -676,6 +726,7 @@ export class CodingAgentHost {
       await this.session.prompt(intervention.text, {
         streamingBehavior: intervention.kind === "steering" ? "steer" : "followUp",
       });
+      if (this.modelBoundaryError) throw this.modelBoundaryError;
       intervention.accepted = true;
       this.emitLifecycle("queue.accepted", {
         turn_id: turn.turnId,
@@ -804,6 +855,7 @@ export class CodingAgentHost {
     this.approvalId = null;
     this.restoreRun = null;
     this.outboundError = null;
+    this.modelBoundaryError = null;
     this.cancelled = false;
     this.finished = false;
     this.terminal = null;
@@ -855,8 +907,13 @@ export class CodingAgentHost {
       this.modelRuntime = createPlatformModelRuntime({
         fact: turn.facts.model,
         streamFn: (model, context, options) => {
-          if (!this.runner) throw new Error("coding-agent model runner is unavailable");
-          return this.runner.streamFn(model, contextForBroker(context), options);
+          try {
+            if (!this.runner) throw new Error("coding-agent model runner is unavailable");
+            return this.runner.streamFn(model, contextForBroker(context), options);
+          } catch (error) {
+            this.modelBoundaryError = new Error("coding-agent model request was rejected");
+            throw error;
+          }
         },
       });
     }
@@ -888,10 +945,14 @@ export class CodingAgentHost {
     if (this.session || this.store) throw new Error("coding-agent session was initialized twice");
     const sdk = await loadPiCodingAgent();
     const root = turn.facts.resources.workspaceRoot || process.cwd();
-    const platformRoot = turn.facts.resources.platformRoot || root;
-    if (turn.facts.resources.resources.length > 0 && (!turn.facts.resources.workspaceRoot || !turn.facts.resources.platformRoot)) {
+    const platformRoot = turn.facts.resources.platformRoot;
+    if (turn.facts.resources.resources.length > 0 && !turn.facts.resources.workspaceRoot) {
       throw new Error("coding-agent resource roots are incomplete");
     }
+    if (
+      turn.facts.resources.resources.some((entry) => entry.trustOrigin === "platform")
+      && !platformRoot
+    ) throw new Error("coding-agent platform resource root is incomplete");
     const journal = (entry: PlatformSessionJournalEntry): void => {
       void entry;
       this.journalEntryCount += 1;
@@ -1063,6 +1124,7 @@ export class CodingAgentHost {
       session.agent.state.messages = [...session.agent.state.messages, toolResult];
       await session.agent.continue();
       await session.waitForIdle();
+      if (this.modelBoundaryError) throw this.modelBoundaryError;
       await this.flushOutbound();
       if (this.cancelled) this.emitTerminal("cancelled");
       else this.emitTerminal(toolResult.isError ? "tool_result_error" : "completed", true);

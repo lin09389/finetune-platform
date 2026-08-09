@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from server.agent_runtime.contracts import MAX_INLINE_TEXT_BYTES
 from server.agent_runtime.resource_manifest import (
+    MAX_CANONICAL_REFERENCE_BYTES,
     MAX_RESOURCE_ENTRIES,
     MAX_SINGLE_RESOURCE_BYTES,
     MAX_TOTAL_RESOURCE_BYTES,
@@ -113,6 +115,34 @@ def test_builds_strict_manifest_with_stable_order_and_digest(tmp_path: Path) -> 
     assert all(len(item.digest) == 64 for item in binding.manifest.resources)
 
 
+def test_resource_order_is_utf8_byte_lexicographic_for_non_bmp_references(tmp_path: Path) -> None:
+    private_use = "\ue000.md"
+    supplementary = "😀.md"
+    _write(tmp_path / private_use, "private-use\n")
+    _write(tmp_path / supplementary, "supplementary\n")
+
+    binding = _build(
+        tmp_path,
+        [
+            _declaration("context", supplementary, precedence=0),
+            _declaration("context", private_use, precedence=0),
+        ],
+    )
+
+    assert [item.canonical_reference for item in binding.manifest.resources] == [
+        private_use,
+        supplementary,
+    ]
+
+
+def test_resource_budgets_are_conservative_and_frozen_to_inline_wire() -> None:
+    assert MAX_SINGLE_RESOURCE_BYTES == 8 * 1024
+    assert MAX_TOTAL_RESOURCE_BYTES == 32 * 1024
+    assert MAX_SINGLE_RESOURCE_BYTES < MAX_INLINE_TEXT_BYTES
+    assert MAX_TOTAL_RESOURCE_BYTES < MAX_INLINE_TEXT_BYTES
+    assert MAX_CANONICAL_REFERENCE_BYTES == 256
+
+
 def test_empty_manifest_is_valid_and_has_deterministic_digest(tmp_path: Path) -> None:
     first = _build(tmp_path, [])
     second = _build(tmp_path, [])
@@ -122,7 +152,17 @@ def test_empty_manifest_is_valid_and_has_deterministic_digest(tmp_path: Path) ->
     assert first.manifest.total_byte_size == 0
     assert first.manifest.manifest_digest == second.manifest.manifest_digest
     assert "workspaceRoot" not in first.to_wire(include_private=False)
-    assert "workspaceRoot" in first.to_wire(include_private=True)
+    assert "workspaceRoot" not in first.to_wire(include_private=True)
+
+
+def test_persisted_metadata_cannot_supply_a_platform_root(tmp_path: Path) -> None:
+    _write(tmp_path / "append.md", "platform declaration\n")
+    session = _session(tmp_path, [_declaration("append_prompt", "append.md", trust_origin="platform")])
+    resource_facts = session["metadata"]["pi_adapter_facts"]["resources"]  # type: ignore[index]
+    resource_facts["platformRoot"] = str(tmp_path)  # type: ignore[index]
+
+    with pytest.raises(ResourceManifestError):
+        build_trusted_resource_manifest(session)
 
 
 def test_manifest_models_forbid_extra_fields() -> None:
@@ -253,6 +293,19 @@ def test_rejects_total_size_limit(tmp_path: Path) -> None:
         declarations.append(_declaration("context", reference, precedence=index))
 
     _assert_rejected(tmp_path, declarations)
+
+
+def test_canonical_reference_uses_utf8_byte_length_limit(tmp_path: Path) -> None:
+    accepted = f"{'😀' * 60}.md"
+    _write(tmp_path / accepted, "accepted\n")
+    binding = _build(tmp_path, [_declaration("context", accepted)])
+    assert binding.manifest.resources[0].canonical_reference == accepted
+    assert len(accepted.encode("utf-8")) <= MAX_CANONICAL_REFERENCE_BYTES
+
+    rejected = f"{'😀' * 70}.md"
+    _write(tmp_path / rejected, "rejected\n")
+    assert len(rejected.encode("utf-8")) > MAX_CANONICAL_REFERENCE_BYTES
+    _assert_rejected(tmp_path, [_declaration("context", rejected)])
 
 
 def test_rejects_entry_count_limit(tmp_path: Path) -> None:
