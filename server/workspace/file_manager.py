@@ -5,6 +5,7 @@
 import hashlib
 import json
 import logging
+import re
 import shutil
 import threading
 from datetime import datetime
@@ -23,6 +24,49 @@ from workspace.models import (
 from workspace.project_manager import get_project_manager
 
 logger = logging.getLogger(__name__)
+
+_WINDOWS_RESERVED_NAMES = {
+    "AUX",
+    "CON",
+    "NUL",
+    "PRN",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
+
+
+def _normalize_workspace_file_path(file_path: str) -> str:
+    """Return a portable relative path or reject traversal/absolute aliases."""
+    value = str(file_path or "").replace("\\", "/").strip()
+    if not value or "\x00" in value or value.startswith("/"):
+        raise ValueError("invalid workspace file path")
+    if re.match(r"^[A-Za-z]:", value):
+        raise ValueError("invalid workspace file path")
+
+    parts = value.split("/")
+    for part in parts:
+        stem = part.split(".", 1)[0].upper()
+        if (
+            not part
+            or part in {".", ".."}
+            or ":" in part
+            or part.endswith((" ", "."))
+            or stem in _WINDOWS_RESERVED_NAMES
+        ):
+            raise ValueError("invalid workspace file path")
+    return "/".join(parts)
+
+
+def _normalize_workspace_project_id(project_id: str) -> str:
+    value = str(project_id or "").strip()
+    if (
+        not value
+        or "\x00" in value
+        or value in {".", ".."}
+        or any(separator in value for separator in ("/", "\\", ":"))
+    ):
+        raise ValueError("invalid workspace file path: project id")
+    return value
 
 
 class FileManager:
@@ -179,7 +223,13 @@ class FileManager:
 
     def _get_file_path(self, project_id: str, file_path: str) -> Path:
         """获取文件物理路径"""
-        return self._storage_dir / project_id / "files" / file_path
+        safe_project_id = _normalize_workspace_project_id(project_id)
+        safe_file_path = _normalize_workspace_file_path(file_path)
+        project_root = (self._storage_dir / safe_project_id / "files").resolve()
+        candidate = (project_root / Path(*safe_file_path.split("/"))).resolve()
+        if candidate != project_root and project_root not in candidate.parents:
+            raise ValueError("invalid workspace file path: outside project root")
+        return candidate
 
     def upload_file(
         self,
@@ -201,6 +251,10 @@ class FileManager:
         Returns:
             上传结果
         """
+        project_id = _normalize_workspace_project_id(project_id)
+        file_path = _normalize_workspace_file_path(file_path)
+        physical_path = self._get_file_path(project_id, file_path)
+
         project_manager = get_project_manager()
         project = project_manager.get_project(project_id)
         if not project:
@@ -236,7 +290,6 @@ class FileManager:
 
                 self._save_file(existing_file)
 
-                physical_path = self._get_file_path(project_id, file_path)
                 physical_path.parent.mkdir(parents=True, exist_ok=True)
                 physical_path.write_bytes(content)
 
@@ -273,7 +326,6 @@ class FileManager:
             self._files[file_info.id] = file_info
             self._save_file(file_info)
 
-            physical_path = self._get_file_path(project_id, file_path)
             physical_path.parent.mkdir(parents=True, exist_ok=True)
             physical_path.write_bytes(content)
 
@@ -402,6 +454,7 @@ class FileManager:
 
     def move_file(self, file_id: str, new_path: str) -> FileInfo | None:
         """移动文件"""
+        new_path = _normalize_workspace_file_path(new_path)
         with self._files_lock:
             file_info = self._files.get(file_id)
             if not file_info:

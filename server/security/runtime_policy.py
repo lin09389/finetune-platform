@@ -14,6 +14,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 DEFAULT_INFERENCE_INTERNAL_API_KEY = "finetune-local-inference-dev-key"
+MIN_PRODUCTION_SECRET_BYTES = 32
 
 # Agent middleware + synthetic desktop user only when explicitly opted in.
 ALLOW_LOCAL_AGENT_AUTH_ENV = "ALLOW_LOCAL_AGENT_AUTH"
@@ -72,17 +73,25 @@ def require_configured_jwt_secret(
     Never auto-generates a random secret. Missing secret raises RuntimeError so
     multi-worker deployments cannot silently mint incompatible keys.
     """
+    cfg = _settings_obj(settings)
     value = (secret or os.environ.get("JWT_SECRET_KEY") or "").strip()
-    if value:
-        return value
-
-    env = getattr(_settings_obj(settings), "environment", "development")
-    enable_auth = bool(getattr(_settings_obj(settings), "enable_auth", True))
-    raise RuntimeError(
-        f"{source}: JWT secret is required (set JWT_SECRET_KEY). "
-        f"environment={env!r} enable_auth={enable_auth}. "
-        "Copy server/.env.example and set a stable local secret for development/tests."
-    )
+    if not value:
+        env = getattr(cfg, "environment", "development")
+        enable_auth = bool(getattr(cfg, "enable_auth", True))
+        raise RuntimeError(
+            f"{source}: JWT secret is required (set JWT_SECRET_KEY). "
+            f"environment={env!r} enable_auth={enable_auth}. "
+            "Copy server/.env.example and set a stable local secret for development/tests."
+        )
+    if (
+        is_production_environment(cfg)
+        and len(value.encode("utf-8")) < MIN_PRODUCTION_SECRET_BYTES
+    ):
+        raise RuntimeError(
+            f"{source}: JWT secret must be at least "
+            f"{MIN_PRODUCTION_SECRET_BYTES} bytes in production/staging"
+        )
+    return value
 
 
 def assert_credential_plaintext_fallback_allowed(
@@ -108,12 +117,18 @@ def assert_credential_plaintext_fallback_allowed(
 def assert_inference_internal_key_safe(settings: Any | None = None) -> None:
     """Reject the hard-coded dev inference key outside development."""
     cfg = _settings_obj(settings)
-    key = str(getattr(cfg, "inference_internal_api_key", "") or "")
-    if is_production_environment(cfg) and key == DEFAULT_INFERENCE_INTERNAL_API_KEY:
-        raise RuntimeError(
-            "Production/staging requires a non-default INFERENCE_INTERNAL_API_KEY "
-            f"(refusing {DEFAULT_INFERENCE_INTERNAL_API_KEY!r})"
-        )
+    key = str(getattr(cfg, "inference_internal_api_key", "") or "").strip()
+    if is_production_environment(cfg):
+        if key == DEFAULT_INFERENCE_INTERNAL_API_KEY:
+            raise RuntimeError(
+                "Production/staging requires a non-default "
+                "INFERENCE_INTERNAL_API_KEY"
+            )
+        if len(key.encode("utf-8")) < MIN_PRODUCTION_SECRET_BYTES:
+            raise RuntimeError(
+                "INFERENCE_INTERNAL_API_KEY must be at least "
+                f"{MIN_PRODUCTION_SECRET_BYTES} bytes in production/staging"
+            )
     if (
         not is_production_environment(cfg)
         and key == DEFAULT_INFERENCE_INTERNAL_API_KEY

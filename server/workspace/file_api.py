@@ -35,16 +35,38 @@ router = APIRouter()
 CHUNK_SIZE = 1024 * 1024  # 1MB
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
 MAX_CHUNK_SIZE = 10 * 1024 * 1024  # 10MB
+MAX_CHUNK_COUNT = 1024
+
+
+class _UploadTooLarge(Exception):
+    """Internal marker for an upload that exceeded a byte contract."""
+
+
+async def _read_upload_bounded(file: UploadFile, max_size: int) -> bytes:
+    """Read at most max_size bytes without an unbounded UploadFile.read call."""
+    if file.size is not None and file.size > max_size:
+        raise _UploadTooLarge
+
+    content = bytearray()
+    while True:
+        read_size = min(CHUNK_SIZE, max_size - len(content) + 1)
+        chunk = await file.read(read_size)
+        if not chunk:
+            break
+        content.extend(chunk)
+        if len(content) > max_size:
+            raise _UploadTooLarge
+    return bytes(content)
 
 
 class ChunkUploadInit(BaseModel):
     """分块上传初始化请求"""
     project_id: str = Field(..., description="项目ID")
     file_path: str = Field(..., description="文件路径")
-    file_size: int = Field(..., description="文件总大小")
+    file_size: int = Field(..., ge=1, le=MAX_FILE_SIZE, description="文件总大小")
     file_hash: str | None = Field(default=None, description="文件哈希（用于秒传）")
-    chunk_count: int = Field(..., description="分块数量")
-    chunk_size: int = Field(default=CHUNK_SIZE, description="分块大小")
+    chunk_count: int = Field(..., ge=1, le=MAX_CHUNK_COUNT, description="分块数量")
+    chunk_size: int = Field(default=CHUNK_SIZE, ge=1, le=MAX_CHUNK_SIZE, description="分块大小")
 
 
 class ChunkUploadInitResponse(BaseModel):
@@ -115,13 +137,13 @@ async def upload_file(
 
     适用于小文件的快速上传
     """
-    content = await file.read()
-
-    if len(content) > MAX_FILE_SIZE:
+    try:
+        content = await _read_upload_bounded(file, MAX_FILE_SIZE)
+    except _UploadTooLarge as exc:
         raise HTTPException(
             status_code=413,
             detail=f"文件过大，最大支持 {MAX_FILE_SIZE // (1024*1024)}MB"
-        )
+        ) from exc
 
     file_manager = get_file_manager()
 
@@ -143,9 +165,12 @@ async def upload_file(
             "is_new": result.is_new,
             "message": result.message,
         }
-    except Exception as e:
-        logger.error(f"上传文件失败：{e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except ValueError as exc:
+        logger.warning("上传文件被拒绝：%s", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="项目或文件路径无效") from exc
+    except Exception as exc:
+        logger.exception("上传文件失败：%s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="上传文件失败") from exc
 
 
 @router.post("/upload/chunk/init", response_model=ChunkUploadInitResponse)
@@ -155,16 +180,14 @@ async def init_chunk_upload(data: ChunkUploadInit):
 
     用于大文件的分块上传，支持断点续传
     """
-    if data.file_size > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail=f"文件过大，最大支持 {MAX_FILE_SIZE // (1024*1024)}MB"
-        )
-
-    if data.chunk_size > MAX_CHUNK_SIZE:
+    expected_chunk_count = (data.file_size + data.chunk_size - 1) // data.chunk_size
+    if data.chunk_count != expected_chunk_count:
         raise HTTPException(
             status_code=400,
-            detail=f"分块过大，最大支持 {MAX_CHUNK_SIZE // (1024*1024)}MB"
+            detail=(
+                "分块计划与文件大小不一致，"
+                f"期望 {expected_chunk_count} 块，实际 {data.chunk_count} 块"
+            ),
         )
 
     project_manager = get_project_manager()
@@ -227,10 +250,21 @@ async def upload_chunk(
     if chunk_index in session["uploaded_chunks"]:
         return {"success": True, "message": "分块已存在", "chunk_index": chunk_index}
 
-    chunk_data = await chunk.read()
-
-    if len(chunk_data) > session["chunk_size"]:
-        raise HTTPException(status_code=400, detail="分块大小超过限制")
+    is_final_chunk = chunk_index == session["chunk_count"] - 1
+    expected_size = (
+        session["file_size"] - session["chunk_size"] * chunk_index
+        if is_final_chunk
+        else session["chunk_size"]
+    )
+    try:
+        chunk_data = await _read_upload_bounded(chunk, expected_size)
+    except _UploadTooLarge as exc:
+        raise HTTPException(status_code=400, detail="分块大小超过限制") from exc
+    if len(chunk_data) != expected_size:
+        raise HTTPException(
+            status_code=400,
+            detail=f"分块大小无效，期望 {expected_size} 字节，实际 {len(chunk_data)} 字节",
+        )
 
     session["chunks"][chunk_index] = chunk_data
     session["uploaded_chunks"].append(chunk_index)

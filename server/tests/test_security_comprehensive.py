@@ -24,8 +24,12 @@ from security.prompt_security import (
     ThreatLevel,
 )
 from security.sandbox import (
+    Capability,
     CredentialManager,
+    FilesystemIsolation,
     IsolatedExecutor,
+    Permission,
+    ProcessIsolation,
     SandboxManager,
 )
 
@@ -106,6 +110,19 @@ class TestSandboxManagerExecution:
         result = await executor.execute("echo", ["Hello"])
 
         assert result is not None
+
+    def test_process_environment_does_not_inherit_service_secrets(self, monkeypatch):
+        monkeypatch.setenv("JWT_SECRET_KEY", "do-not-leak-jwt")
+        monkeypatch.setenv("INFERENCE_INTERNAL_API_KEY", "do-not-leak-inference")
+        monkeypatch.setenv("OPENAI_API_KEY", "do-not-leak-provider")
+        monkeypatch.setenv("PATH", "sandbox-test-path")
+
+        env = ProcessIsolation()._build_safe_env()
+
+        assert env["PATH"] == "sandbox-test-path"
+        assert "JWT_SECRET_KEY" not in env
+        assert "INFERENCE_INTERNAL_API_KEY" not in env
+        assert "OPENAI_API_KEY" not in env
 
 
 class TestCredentialManager:
@@ -419,6 +436,39 @@ class TestSecurityBoundary:
 
         assert result is not None
         assert result.is_injection is False
+
+    def test_allowed_path_does_not_allow_sibling_prefix(self, tmp_path):
+        workspace = tmp_path / "workspace"
+        capability = Capability(
+            name="path-boundary",
+            permissions={Permission.FILE_READ},
+            allowed_paths=[str(workspace)],
+        )
+        executor = IsolatedExecutor(capability)
+
+        assert executor.check_path_access(str(workspace / "file.txt")) is True
+        assert executor.check_path_access(str(tmp_path / "workspace-evil" / "file.txt")) is False
+
+    def test_sandbox_root_does_not_include_sibling_prefix(self, tmp_path):
+        sandbox_root = tmp_path / "sandbox"
+        filesystem = FilesystemIsolation(sandbox_root=sandbox_root)
+
+        assert filesystem.is_isolated_path(str(sandbox_root / "file.txt")) is True
+        assert filesystem.is_isolated_path(str(tmp_path / "sandbox-evil" / "file.txt")) is False
+
+    def test_unmapped_absolute_path_is_translated_inside_sandbox(self, tmp_path):
+        sandbox_root = tmp_path / "sandbox"
+        filesystem = FilesystemIsolation(sandbox_root=sandbox_root)
+
+        translated = filesystem.translate_path(str(tmp_path / "host" / "file.txt"))
+
+        assert filesystem.is_isolated_path(translated) is True
+
+    def test_isolated_directory_rejects_parent_escape(self, tmp_path):
+        filesystem = FilesystemIsolation(sandbox_root=tmp_path / "sandbox")
+
+        with pytest.raises(ValueError, match="sandbox root"):
+            filesystem.create_isolated_directory("../escape")
 
     def test_very_long_prompt(self):
         """边界测试: 超长提示词"""

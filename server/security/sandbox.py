@@ -19,6 +19,7 @@ import re
 import shutil
 import tempfile
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
@@ -38,6 +39,104 @@ except ImportError:
     resource = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+# Child processes that handle user-controlled commands/code inherit only the
+# operating-system plumbing needed to start executables. Provider credentials,
+# service keys, database URLs, and unrelated application configuration stay in
+# the parent process.
+SUBPROCESS_HOST_ENV_ALLOWLIST = frozenset(
+    {
+        "COMSPEC",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "TZ",
+        "WINDIR",
+    }
+)
+SUBPROCESS_BLOCKED_ENV_NAMES = frozenset(
+    {
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PERL5LIB",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+    }
+)
+SUBPROCESS_SECRET_NAME_MARKERS = (
+    "API_KEY",
+    "AUTHORIZATION",
+    "COOKIE",
+    "CREDENTIAL",
+    "PASSWORD",
+    "PASSWD",
+    "PRIVATE_KEY",
+    "SECRET",
+    "TOKEN",
+)
+
+
+def build_safe_subprocess_env(
+    custom_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build an allowlisted environment for sandboxed child processes."""
+    safe_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in SUBPROCESS_HOST_ENV_ALLOWLIST
+    }
+
+    for key, value in (custom_env or {}).items():
+        normalized = key.upper()
+        if not key or "=" in key or "\x00" in key:
+            continue
+        if normalized in SUBPROCESS_BLOCKED_ENV_NAMES:
+            continue
+        if any(marker in normalized for marker in SUBPROCESS_SECRET_NAME_MARKERS):
+            continue
+        safe_env[key] = str(value)
+
+    return safe_env
+
+
+def _canonical_path(path: str | os.PathLike[str]) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(path))))
+
+
+def _path_is_within(
+    path: str | os.PathLike[str],
+    root: str | os.PathLike[str],
+) -> bool:
+    """Return whether path is root or a real descendant, including on Windows."""
+    candidate = _canonical_path(path)
+    boundary = _canonical_path(root)
+    try:
+        return os.path.commonpath((candidate, boundary)) == boundary
+    except ValueError:
+        # Different Windows drives (or otherwise incomparable paths) cannot be
+        # descendants of one another.
+        return False
+
+
+def _sandbox_relative_path(path: str | os.PathLike[str]) -> Path:
+    """Encode an absolute host path as a relative path below a sandbox root."""
+    canonical = Path(_canonical_path(path))
+    anchor = canonical.anchor
+    if anchor:
+        with suppress(ValueError):
+            canonical = canonical.relative_to(anchor)
+    return canonical
 
 # 凭证加密降级明文事件的稳定日志标识（用于日志关联/告警检索）
 CREDENTIAL_ENCRYPTION_FALLBACK_EVENT = "credential_encryption_fallback_plaintext"
@@ -508,16 +607,14 @@ class IsolatedExecutor:
 
     def check_path_access(self, path: str, write: bool = False) -> bool:
         """检查路径访问权限"""
-        path = os.path.abspath(path)
-
         for denied in self.capability.denied_paths:
-            if path.startswith(denied):
+            if _path_is_within(path, denied):
                 return False
 
         if not self.capability.allowed_paths:
             return True
 
-        return any(path.startswith(allowed) for allowed in self.capability.allowed_paths)
+        return any(_path_is_within(path, allowed) for allowed in self.capability.allowed_paths)
 
     def check_command(self, command: str) -> bool:
         """检查命令是否允许"""
@@ -562,7 +659,7 @@ class IsolatedExecutor:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
-                env=env or os.environ.copy(),
+                env=build_safe_subprocess_env(env),
             )
 
             try:
@@ -840,44 +937,58 @@ class FilesystemIsolation:
 
     def add_mapping(self, host_path: str, sandbox_path: str, read_only: bool = False) -> None:
         """添加路径映射"""
-        self._path_mappings[host_path] = sandbox_path
+        mapped_root = self.sandbox_root / sandbox_path.lstrip("/\\")
+        if not _path_is_within(mapped_root, self.sandbox_root):
+            raise ValueError("sandbox mapping must remain inside sandbox root")
+        host_root = _canonical_path(host_path)
+        mapped_root = Path(_canonical_path(mapped_root))
+        self._path_mappings[host_root] = str(mapped_root)
         if read_only:
-            self._read_only_paths.add(sandbox_path)
+            self._read_only_paths.add(str(mapped_root))
 
     def add_virtual_path(self, virtual_path: str, content: str) -> None:
         """添加虚拟路径"""
-        self._virtual_paths[virtual_path] = content
+        self._virtual_paths[_canonical_path(virtual_path)] = content
 
     def translate_path(self, path: str) -> str:
         """转换路径"""
-        path = os.path.abspath(path)
+        path = _canonical_path(path)
 
         for virtual_path, content in self._virtual_paths.items():
             if path == virtual_path:
-                temp_file = self.sandbox_root / "virtual" / path.lstrip("/")
+                temp_file = self.sandbox_root / "virtual" / _sandbox_relative_path(path)
+                if not _path_is_within(temp_file, self.sandbox_root):
+                    raise ValueError("virtual path escaped sandbox root")
                 temp_file.parent.mkdir(parents=True, exist_ok=True)
                 temp_file.write_text(content)
                 return str(temp_file)
 
-        for host_path, sandbox_path in self._path_mappings.items():
-            if path.startswith(host_path):
-                relative = path[len(host_path):]
-                return str(self.sandbox_root / sandbox_path.lstrip("/") / relative.lstrip("/"))
+        for host_path, mapped_root in self._path_mappings.items():
+            if _path_is_within(path, host_path):
+                relative = os.path.relpath(path, host_path)
+                translated = Path(mapped_root) / relative
+                if not _path_is_within(translated, mapped_root):
+                    raise ValueError("mapped path escaped sandbox root")
+                return str(translated)
 
-        return str(self.sandbox_root / "workspace" / path.lstrip("/"))
+        translated = self.sandbox_root / "workspace" / _sandbox_relative_path(path)
+        if not _path_is_within(translated, self.sandbox_root):
+            raise ValueError("translated path escaped sandbox root")
+        return str(translated)
 
     def is_read_only(self, path: str) -> bool:
         """检查路径是否只读"""
-        return any(path.startswith(read_only_path) for read_only_path in self._read_only_paths)
+        return any(_path_is_within(path, read_only_path) for read_only_path in self._read_only_paths)
 
     def is_isolated_path(self, path: str) -> bool:
         """检查路径是否在隔离区内"""
-        abs_path = os.path.abspath(path)
-        return abs_path.startswith(str(self.sandbox_root))
+        return _path_is_within(path, self.sandbox_root)
 
     def create_isolated_directory(self, name: str) -> Path:
         """创建隔离目录"""
-        isolated_dir = self.sandbox_root / name
+        isolated_dir = Path(_canonical_path(self.sandbox_root / name))
+        if not _path_is_within(isolated_dir, self.sandbox_root):
+            raise ValueError("isolated directory must remain inside sandbox root")
         isolated_dir.mkdir(parents=True, exist_ok=True)
         return isolated_dir
 
@@ -970,27 +1081,7 @@ class ProcessIsolation:
 
     def _build_safe_env(self, custom_env: dict[str, str] | None = None) -> dict[str, str]:
         """构建安全的环境变量"""
-        dangerous_vars = {
-            "LD_PRELOAD",
-            "LD_LIBRARY_PATH",
-            "DYLD_INSERT_LIBRARIES",
-            "DYLD_LIBRARY_PATH",
-            "PYTHONPATH",
-            "PERL5LIB",
-            "NODE_PATH",
-        }
-
-        safe_env = {}
-        for key, value in os.environ.items():
-            if key not in dangerous_vars:
-                safe_env[key] = value
-
-        if custom_env:
-            for key, value in custom_env.items():
-                if key not in dangerous_vars:
-                    safe_env[key] = value
-
-        return safe_env
+        return build_safe_subprocess_env(custom_env)
 
     async def kill_process(self, process_id: str) -> bool:
         """终止进程"""

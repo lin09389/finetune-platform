@@ -8,12 +8,12 @@ from pathlib import Path
 # Ensure tests run with predictable local defaults before app imports settings.
 os.environ.setdefault("ENABLE_AUTH", "false")
 os.environ.setdefault("ENVIRONMENT", "development")
-os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key")
+os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-at-least-32-bytes")
 os.environ.setdefault("ALLOWED_ORIGINS", "*")
 # Explicit local agent auth opt-in for optional-auth desktop tests (not production).
 os.environ.setdefault("ALLOW_LOCAL_AGENT_AUTH", "true")
 # Stable non-default key for service-mode inference tests.
-os.environ.setdefault("INFERENCE_INTERNAL_API_KEY", "test-internal-inference-key")
+os.environ.setdefault("INFERENCE_INTERNAL_API_KEY", "test-internal-inference-key-at-least-32-bytes")
 # Development tests expect experimental routes (CUA/MCP/…) registered.
 os.environ.setdefault("ENABLE_EXPERIMENTAL_CAPABILITIES", "true")
 # Agent execute sandbox: default to local (no WSL) in tests for portability.

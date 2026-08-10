@@ -122,7 +122,7 @@ def test_production_forces_experimental_off_unless_explicit(monkeypatch):
         environment="production",
         enable_auth=True,
         jwt_secret_key="prod-secret-key-at-least-32-chars!!",
-        inference_internal_api_key="prod-inference-key",
+        inference_internal_api_key="prod-inference-key-at-least-32-bytes",
         allowed_origins=["https://app.example.com"],
         enable_experimental_capabilities=True,  # ignored without explicit env
     )
@@ -134,7 +134,7 @@ def test_production_forces_experimental_off_unless_explicit(monkeypatch):
         environment="production",
         enable_auth=True,
         jwt_secret_key="prod-secret-key-at-least-32-chars!!",
-        inference_internal_api_key="prod-inference-key",
+        inference_internal_api_key="prod-inference-key-at-least-32-bytes",
         allowed_origins=["https://app.example.com"],
         enable_experimental_capabilities=True,
     )

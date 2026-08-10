@@ -319,16 +319,23 @@ class Settings(BaseSettings):
         if v in ("production", "staging"):
             if not self.enable_auth:
                 raise ValueError(f"{v} 环境必须启用认证 (ENABLE_AUTH=true)")
-            if not self.jwt_secret_key:
-                raise ValueError(f"{v} 环境必须设置 JWT_SECRET_KEY")
+            from security.runtime_policy import (
+                assert_inference_internal_key_safe,
+                require_configured_jwt_secret,
+            )
+
+            try:
+                require_configured_jwt_secret(
+                    self.jwt_secret_key,
+                    settings=self,
+                    source="Settings",
+                )
+                assert_inference_internal_key_safe(self)
+            except RuntimeError as exc:
+                raise ValueError(str(exc)) from exc
             origins = self.allowed_origins
             if isinstance(origins, list) and "*" in origins:
                 raise ValueError(f"{v} 环境不允许 CORS 通配符 (ALLOWED_ORIGINS=*)")
-            if self.inference_internal_api_key == "finetune-local-inference-dev-key":
-                raise ValueError(
-                    f"{v} 环境禁止使用默认 INFERENCE_INTERNAL_API_KEY "
-                    "(finetune-local-inference-dev-key)"
-                )
             # Production-safe default: experimental off unless explicitly opted in.
             # NOTE: We intentionally read the raw env var here rather than
             # ``self.enable_experimental_capabilities``. The field defaults to True

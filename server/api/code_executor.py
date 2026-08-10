@@ -16,13 +16,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from core.logging import get_logger
-from security.auth_middleware import get_current_user
+from security.auth_middleware import get_current_user_optional
 from security.jwt_auth import Role, TokenPayload
 from security.sandbox import (
     Capability,
     Permission,
     PermissionLevel,
     ResourceLimits,
+    build_safe_subprocess_env,
     get_sandbox_manager,
 )
 
@@ -100,14 +101,39 @@ SUPPORTED_LANGUAGES: dict[str, SupportedLanguage] = {
 }
 
 
+def _python_subprocess_env() -> dict[str, str]:
+    return build_safe_subprocess_env(
+        {
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONSAFEPATH": "1",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
+        }
+    )
+
+
+def _node_subprocess_env(memory_limit_mb: int | None = None) -> dict[str, str]:
+    custom_env = {}
+    if memory_limit_mb is not None:
+        custom_env["NODE_OPTIONS"] = f"--max-old-space-size={memory_limit_mb}"
+    env = build_safe_subprocess_env()
+    # NODE_OPTIONS is intentionally supplied by this trusted module after the
+    # shared builder rejects parent/custom injection of that variable.
+    env.update(custom_env)
+    return env
+
+
 def get_permission_level(level: str, current_user: TokenPayload | None = None) -> PermissionLevel:
     level_lower = level.lower()
-    if level_lower in ADMIN_PERMISSION_LEVELS:
-        if current_user is None or not _is_admin_user(current_user):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Permission level '{level}' requires admin role"
-            )
+    if level_lower in ADMIN_PERMISSION_LEVELS and (
+        current_user is None or not _is_admin_user(current_user)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Permission level '{level}' requires admin role"
+        )
     if level_lower not in ALLOWED_USER_PERMISSION_LEVELS and level_lower not in ADMIN_PERMISSION_LEVELS:
         level_lower = "limited"
     level_map = {
@@ -123,6 +149,47 @@ def get_permission_level(level: str, current_user: TokenPayload | None = None) -
 
 def _is_admin_user(user: TokenPayload) -> bool:
     return user.role in (Role.ADMIN, Role.SUPER_ADMIN)
+
+
+async def require_code_execution_admin(
+    current_user: TokenPayload | None = Depends(get_current_user_optional),
+) -> TokenPayload | None:
+    """Allow host code execution only to admins when authentication is enabled."""
+    from core.config import get_settings
+    from security.runtime_policy import is_production_environment
+
+    settings = get_settings()
+    if is_production_environment(settings):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "host_code_execution_disabled",
+                "message": (
+                    "Host code execution is disabled in production/staging; "
+                    "use an isolated worker or container runtime"
+                ),
+            },
+        )
+    if not settings.enable_auth:
+        return current_user
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "missing_authorization",
+                "message": "Code execution requires authentication",
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not _is_admin_user(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "insufficient_role",
+                "message": "Code execution requires administrator role",
+            },
+        )
+    return current_user
 
 
 def create_code_capability(
@@ -170,7 +237,8 @@ async def check_language_available(language: Language) -> tuple[bool, str]:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "--version",
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                env=_python_subprocess_env(),
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
             version = stdout.decode().strip() or "Python 3.x"
@@ -183,7 +251,8 @@ async def check_language_available(language: Language) -> tuple[bool, str]:
             proc = await asyncio.create_subprocess_exec(
                 "node", "--version",
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                env=_node_subprocess_env(),
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
             version = f"Node.js {stdout.decode().strip()}"
@@ -196,7 +265,8 @@ async def check_language_available(language: Language) -> tuple[bool, str]:
             proc = await asyncio.create_subprocess_exec(
                 "tsc", "--version",
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                env=_node_subprocess_env(),
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
             version = stdout.decode().strip()
@@ -226,16 +296,12 @@ async def execute_python_code(
         temp_file = f.name
 
     try:
-        env = os.environ.copy()
-        env['PYTHONDONTWRITEBYTECODE'] = '1'
-        env['PYTHONUNBUFFERED'] = '1'
-
         proc = await asyncio.create_subprocess_exec(
             sys.executable, temp_file,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.PIPE if stdin else None,
-            env=env,
+            env=_python_subprocess_env(),
         )
 
         try:
@@ -300,15 +366,12 @@ async def execute_javascript_code(
         temp_file = f.name
 
     try:
-        env = os.environ.copy()
-        env['NODE_OPTIONS'] = f'--max-old-space-size={memory_limit_mb}'
-
         proc = await asyncio.create_subprocess_exec(
             'node', temp_file,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.PIPE if stdin else None,
-            env=env,
+            env=_node_subprocess_env(memory_limit_mb),
         )
 
         try:
@@ -382,7 +445,8 @@ async def execute_typescript_code(
             compile_proc = await asyncio.create_subprocess_exec(
                 'tsc', ts_file, '--outDir', temp_dir,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                env=_node_subprocess_env(memory_limit_mb),
             )
 
             try:
@@ -408,15 +472,12 @@ async def execute_typescript_code(
                     language="typescript"
                 )
 
-            env = os.environ.copy()
-            env['NODE_OPTIONS'] = f'--max-old-space-size={memory_limit_mb}'
-
             proc = await asyncio.create_subprocess_exec(
                 'node', js_file,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 stdin=asyncio.subprocess.PIPE if stdin else None,
-                env=env,
+                env=_node_subprocess_env(memory_limit_mb),
             )
 
             try:
@@ -483,11 +544,14 @@ async def execute_typescript_code(
 @router.post("/execute", response_model=ExecuteResponse)
 async def execute_code(
     request: ExecuteRequest,
-    current_user: TokenPayload = Depends(get_current_user),
+    current_user: TokenPayload | None = Depends(require_code_execution_admin),
 ):
-    logger.info(f"执行代码请求: language={request.language}, timeout={request.timeout}s, user={current_user.username}")
+    username = current_user.username if current_user is not None else "local-unauthenticated"
+    logger.info(f"执行代码请求: language={request.language}, timeout={request.timeout}s, user={username}")
 
-    if request.permission_level.lower() in ADMIN_PERMISSION_LEVELS and not _is_admin_user(current_user):
+    if request.permission_level.lower() in ADMIN_PERMISSION_LEVELS and (
+        current_user is None or not _is_admin_user(current_user)
+    ):
         raise HTTPException(
             status_code=403,
             detail=f"Permission level '{request.permission_level}' requires admin role"
@@ -578,7 +642,7 @@ async def create_sandbox(
     permission_level: str = "limited",
     memory_limit_mb: int = 256,
     timeout: int = 60,
-    current_user: TokenPayload = Depends(get_current_user),
+    current_user: TokenPayload | None = Depends(require_code_execution_admin),
 ):
     try:
         level = get_permission_level(permission_level, current_user)
@@ -603,7 +667,10 @@ async def create_sandbox(
 
 
 @router.get("/sandbox/{sandbox_id}")
-async def get_sandbox_info(sandbox_id: str):
+async def get_sandbox_info(
+    sandbox_id: str,
+    _current_user: TokenPayload | None = Depends(require_code_execution_admin),
+):
     """获取沙箱信息"""
     manager = get_sandbox_manager()
     info = manager.get_sandbox_info(sandbox_id)
@@ -615,7 +682,10 @@ async def get_sandbox_info(sandbox_id: str):
 
 
 @router.delete("/sandbox/{sandbox_id}")
-async def destroy_sandbox(sandbox_id: str):
+async def destroy_sandbox(
+    sandbox_id: str,
+    _current_user: TokenPayload | None = Depends(require_code_execution_admin),
+):
     """销毁沙箱"""
     manager = get_sandbox_manager()
     success = manager.destroy_sandbox(sandbox_id)
@@ -627,7 +697,9 @@ async def destroy_sandbox(sandbox_id: str):
 
 
 @router.get("/sandboxes")
-async def list_sandboxes():
+async def list_sandboxes(
+    _current_user: TokenPayload | None = Depends(require_code_execution_admin),
+):
     """列出所有沙箱"""
     manager = get_sandbox_manager()
     return {"sandboxes": manager.list_sandboxes()}

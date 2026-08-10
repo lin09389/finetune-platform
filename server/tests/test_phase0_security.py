@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from security.jwt_auth import Role, TokenPayload, reset_jwt_auth
 from security.runtime_policy import (
@@ -45,6 +46,14 @@ def test_require_configured_jwt_secret_accepts_configured():
     assert require_configured_jwt_secret("stable-secret") == "stable-secret"
 
 
+def test_require_configured_jwt_secret_rejects_short_production_secret():
+    with pytest.raises(RuntimeError, match="at least 32 bytes"):
+        require_configured_jwt_secret(
+            "short-production-secret",
+            settings=SimpleNamespace(environment="production", enable_auth=True),
+        )
+
+
 def test_jwt_auth_init_fail_closed_without_secret(monkeypatch):
     monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
     reset_jwt_auth()
@@ -55,12 +64,13 @@ def test_jwt_auth_init_fail_closed_without_secret(monkeypatch):
 
 
 def test_jwt_auth_init_succeeds_with_secret(monkeypatch, tmp_path):
-    monkeypatch.setenv("JWT_SECRET_KEY", "unit-test-secret-key")
+    secret = "unit-test-secret-key-at-least-32-bytes"
+    monkeypatch.setenv("JWT_SECRET_KEY", secret)
     reset_jwt_auth()
     from security.jwt_auth import JWTAuth
 
-    auth = JWTAuth(secret_key="unit-test-secret-key", db_path=str(tmp_path / "jwt.db"))
-    assert auth.secret_key == "unit-test-secret-key"
+    auth = JWTAuth(secret_key=secret, db_path=str(tmp_path / "jwt.db"))
+    assert auth.secret_key == secret
     uid = auth.register_user("admin", "password123", role=Role.ADMIN)
     assert uid
     pair = auth.create_token_pair(user_id=uid, role=Role.ADMIN)
@@ -87,16 +97,39 @@ def test_settings_production_requires_jwt_and_rejects_default_inference_key(monk
 def test_settings_production_accepts_strong_secrets(monkeypatch):
     from core.config import Settings
 
+    jwt_secret = "prod-jwt-secret-at-least-32-bytes-long"
+    inference_key = "prod-inference-key-at-least-32-bytes"
     s = Settings(
         _env_file=None,
         environment="production",
         enable_auth=True,
-        jwt_secret_key="prod-secret-not-default",
-        inference_internal_api_key="prod-inference-key-xyz",
+        jwt_secret_key=jwt_secret,
+        inference_internal_api_key=inference_key,
         allowed_origins=["https://app.example.com"],
     )
-    assert s.jwt_secret_key == "prod-secret-not-default"
-    assert s.inference_internal_api_key == "prod-inference-key-xyz"
+    assert s.jwt_secret_key == jwt_secret
+    assert s.inference_internal_api_key == inference_key
+
+
+@pytest.mark.parametrize(
+    ("jwt_secret", "inference_key"),
+    [
+        ("short-jwt-secret", "prod-inference-key-at-least-32-bytes"),
+        ("prod-jwt-secret-at-least-32-bytes-long", "short-inference-key"),
+    ],
+)
+def test_settings_production_rejects_short_service_secrets(jwt_secret, inference_key):
+    from core.config import Settings
+
+    with pytest.raises(ValidationError, match="at least 32 bytes"):
+        Settings(
+            _env_file=None,
+            environment="production",
+            enable_auth=True,
+            jwt_secret_key=jwt_secret,
+            inference_internal_api_key=inference_key,
+            allowed_origins=["https://app.example.com"],
+        )
 
 
 def test_settings_reads_log_format_from_env_file(tmp_path):
@@ -206,12 +239,13 @@ def test_factory_local_agent_fallback_respects_policy(monkeypatch):
 
 
 def _jwt_for(role: Role, tmp_path: Path, monkeypatch) -> str:
-    monkeypatch.setenv("JWT_SECRET_KEY", "phase0-cua-secret")
+    secret = "phase0-cua-secret-at-least-32-bytes"
+    monkeypatch.setenv("JWT_SECRET_KEY", secret)
     reset_jwt_auth()
     from security import jwt_auth as jwt_mod
     from security.jwt_auth import JWTAuth
 
-    auth = JWTAuth(secret_key="phase0-cua-secret", db_path=str(tmp_path / f"cua_jwt_{role.value}.db"))
+    auth = JWTAuth(secret_key=secret, db_path=str(tmp_path / f"cua_jwt_{role.value}.db"))
     uid = auth.register_user(f"user-{role.value}", "password123", role=role)
     assert uid
     pair = auth.create_token_pair(user_id=uid, role=role)
@@ -290,9 +324,19 @@ def test_assert_inference_key_allows_custom_in_production():
     assert_inference_internal_key_safe(
         SimpleNamespace(
             environment="production",
-            inference_internal_api_key="custom-prod-key",
+            inference_internal_api_key="custom-production-key-at-least-32-bytes",
         )
     )
+
+
+def test_assert_inference_key_rejects_short_custom_key_in_production():
+    with pytest.raises(RuntimeError, match="at least 32 bytes"):
+        assert_inference_internal_key_safe(
+            SimpleNamespace(
+                environment="production",
+                inference_internal_api_key="custom-but-short",
+            )
+        )
 
 
 def test_assert_inference_key_dev_default_warns(caplog):
