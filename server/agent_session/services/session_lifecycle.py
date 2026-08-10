@@ -380,7 +380,13 @@ class SessionLifecycleService:
         interface = str(config.get("interface_format") or "").strip().lower() if isinstance(config, dict) else ""
         return _PI_MODEL_API_ANTHROPIC if interface == "anthropic-messages" else _PI_MODEL_API_OPENAI
 
-    def create_session(self, request: AgentSessionCreate, user_id: str | None = None) -> AgentSessionResponse:
+    def create_session(
+        self,
+        request: AgentSessionCreate,
+        user_id: str | None = None,
+        *,
+        client_command_id: str | None = None,
+    ) -> AgentSessionResponse:
         project_path, workspace_id = resolve_agent_workspace(
             request.workspace_id,
             request.project_path,
@@ -413,6 +419,11 @@ class SessionLifecycleService:
             )
         if user_id:
             metadata["user_id"] = user_id
+        if client_command_id is not None:
+            normalized_command_id = client_command_id.strip()
+            if not normalized_command_id or len(normalized_command_id) > 200:
+                raise ValueError("client_command_id must be a non-empty bounded identifier")
+            metadata["agent_client_command_id"] = normalized_command_id
         metadata = self.refresh_pi_adapter_facts(
             {
                 "agent_id": agent.id,

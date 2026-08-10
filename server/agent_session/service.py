@@ -196,8 +196,18 @@ class AgentSessionService:
     async def shutdown_async_subtasks(self) -> None:
         await self.recovery_service.shutdown_async_subtasks()
 
-    def create_session(self, request: AgentSessionCreate, user_id: str | None = None) -> AgentSessionResponse:
-        return self.lifecycle.create_session(request, user_id)
+    def create_session(
+        self,
+        request: AgentSessionCreate,
+        user_id: str | None = None,
+        *,
+        client_command_id: str | None = None,
+    ) -> AgentSessionResponse:
+        return self.lifecycle.create_session(
+            request,
+            user_id,
+            client_command_id=client_command_id,
+        )
 
     def get_session(self, session_id: str) -> AgentSessionResponse:
         return self.lifecycle.get_session(session_id)

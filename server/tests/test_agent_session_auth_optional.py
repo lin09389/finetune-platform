@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import quote
 
@@ -48,7 +49,7 @@ def _override_agent_user(user_id: str, role: Role = Role.USER) -> None:
 
 
 def test_agent_sessions_allow_desktop_optional_auth_without_token(tmp_path: Path):
-    client, _ = _client_with_service(tmp_path)
+    client, service = _client_with_service(tmp_path)
     workspace = _workspace_root()
     try:
         response = client.post(
@@ -65,11 +66,20 @@ def test_agent_sessions_allow_desktop_optional_auth_without_token(tmp_path: Path
             f"/agent-sessions/{body['id']}/prompt",
             json={"content": "只读检查一下项目。"},
         )
-        assert prompt.status_code == 200
+        # Optional local authentication has succeeded (the request is not
+        # rejected with 401/403). A source-only checkout without a configured
+        # provider:model must still fail closed at the independent model gate.
+        assert prompt.status_code == 400
+        prompt_error = prompt.json()["error"]
+        assert prompt_error["code"] == "http_error"
+        assert "configure_model" in prompt_error["message"]
 
         events = client.get(f"/agent-sessions/{body['id']}/events")
         assert events.status_code == 200
 
+        # Keep the streaming authorization probe bounded even though the
+        # deliberately unconfigured prompt did not start a terminal run.
+        service.repository.update_session(body["id"], status="failed")
         with client.stream("GET", f"/agent-sessions/{body['id']}/events/stream") as stream:
             assert stream.status_code == 200
     finally:
@@ -443,10 +453,8 @@ def test_workspace_file_api_resolves_agent_virtual_and_relative_paths(tmp_path: 
             assert escape.status_code == 403
         finally:
             outside.unlink(missing_ok=True)
-            try:
+            with suppress(OSError):
                 outside.parent.rmdir()
-            except OSError:
-                pass
     finally:
         app.dependency_overrides.clear()
 

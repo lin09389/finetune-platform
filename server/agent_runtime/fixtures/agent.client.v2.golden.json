@@ -1,0 +1,227 @@
+{
+  "schema_version": "agent.client.v2",
+  "valid": [
+    {
+      "name": "client_hello",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "client.hello",
+        "frame_id": "frame-hello-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:03.123456Z",
+        "payload": {"client_id": "renderer-1", "last_sequence": 4, "projection_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+      }
+    },
+    {
+      "name": "heartbeat",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "client.heartbeat",
+        "frame_id": "frame-heartbeat-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:04Z",
+        "payload": {"heartbeat_id": "heartbeat-1"}
+      }
+    },
+    {
+      "name": "ack",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "client.ack",
+        "frame_id": "frame-ack-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:05Z",
+        "payload": {"through_sequence": 6, "projection_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+      }
+    },
+    {
+      "name": "resync",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "client.resync",
+        "frame_id": "frame-resync-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:06Z",
+        "payload": {"reason": "digest_mismatch", "cursor": 6, "projection_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+      }
+    },
+    {
+      "name": "prompt_command",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "client.command",
+        "frame_id": "frame-command-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-1", "idempotency_key": "idem-1", "kind": "prompt", "data": {"content": "检查代码"}}
+      }
+    },
+    {
+      "name": "session_create_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-create", "generation": "generation-1",
+        "session_id": null, "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-create", "idempotency_key": "idem-create", "kind": "session.create", "data": {"title": "Build"}}
+      }
+    },
+    {
+      "name": "session_bind_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-bind", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-bind", "idempotency_key": "idem-bind", "kind": "session.bind", "data": {}}
+      }
+    },
+    {
+      "name": "approval_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-approval", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-approval", "idempotency_key": "idem-approval", "kind": "approval", "data": {"part_id": "part-1", "approved": true}}
+      }
+    },
+    {
+      "name": "steering_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-steering", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-steering", "idempotency_key": "idem-steering", "kind": "steering", "data": {"text": "先检查测试"}}
+      }
+    },
+    {
+      "name": "follow_up_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-followup", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-followup", "idempotency_key": "idem-followup", "kind": "follow_up", "data": {"text": "然后总结"}}
+      }
+    },
+    {
+      "name": "cancel_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-cancel", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-cancel", "idempotency_key": "idem-cancel", "kind": "cancel", "data": {"reason": "user"}}
+      }
+    },
+    {
+      "name": "branch_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-branch", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-branch", "idempotency_key": "idem-branch", "kind": "branch", "data": {"target_id": "entry-1", "summarize": true}}
+      }
+    },
+    {
+      "name": "compaction_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-compaction", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-compaction", "idempotency_key": "idem-compaction", "kind": "compaction", "data": {"custom_instructions": "保留决策"}}
+      }
+    },
+    {
+      "name": "diagnostics_command",
+      "frame": {
+        "schema_version": "agent.client.v2", "type": "client.command",
+        "frame_id": "frame-command-diagnostics", "generation": "generation-1",
+        "session_id": "session-1", "workspace_id": "workspace-1", "sent_at": "2026-08-10T01:02:07Z",
+        "payload": {"command_id": "command-diagnostics", "idempotency_key": "idem-diagnostics", "kind": "diagnostics", "data": {"reports": [{"sessionId": "session-1", "parseFailures": 0}]}}
+      }
+    },
+    {
+      "name": "snapshot",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "server.snapshot",
+        "frame_id": "frame-snapshot-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:08Z",
+        "payload": {"sequence": 6, "projection_schema_version": "agent.pi.workbench.projection.v1", "state": {"status": "running"}, "state_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+      }
+    },
+    {
+      "name": "event_batch",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "server.events",
+        "frame_id": "frame-events-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:09Z",
+        "payload": {"from_sequence": 7, "to_sequence": 7, "projection_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "events": [{"sequence": 7, "event_type": "turn.started", "message": "Started", "payload": {"turn_id": "turn-1"}, "payload_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "projection_sequence": 7}]}
+      }
+    },
+    {
+      "name": "receipt",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "server.receipt",
+        "frame_id": "frame-receipt-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:10Z",
+        "payload": {"command_id": "command-1", "idempotency_key": "idem-1", "kind": "prompt", "state": "completed", "duplicate": false, "result": {"status": "running"}}
+      }
+    },
+    {
+      "name": "backpressure",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "server.backpressure",
+        "frame_id": "frame-backpressure-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:11Z",
+        "payload": {"code": "slow_consumer", "acknowledged_sequence": 3, "max_unacknowledged": 64, "retryable": true}
+      }
+    },
+    {
+      "name": "terminal",
+      "frame": {
+        "schema_version": "agent.client.v2",
+        "type": "server.terminal",
+        "frame_id": "frame-terminal-1",
+        "generation": "generation-1",
+        "session_id": "session-1",
+        "workspace_id": "workspace-1",
+        "sent_at": "2026-08-10T01:02:12Z",
+        "payload": {"status": "completed", "reason_code": "turn_completed", "retryable": false, "final_sequence": 7}
+      }
+    }
+  ],
+  "commands": ["session.create", "session.bind", "prompt", "approval", "steering", "follow_up", "cancel", "branch", "compaction", "diagnostics"],
+  "invalid": [
+    {"name": "unknown_version", "mutate": {"schema_version": "agent.client.v3"}},
+    {"name": "unknown_frame", "mutate": {"type": "client.future"}},
+    {"name": "unknown_field", "mutate": {"unexpected": true}},
+    {"name": "unsafe_integer", "mutate_payload": {"last_sequence": 9007199254740992}},
+    {"name": "hello_cursor_without_digest", "raw": "{\"schema_version\":\"agent.client.v2\",\"type\":\"client.hello\",\"frame_id\":\"f\",\"generation\":\"g\",\"session_id\":\"s\",\"workspace_id\":\"w\",\"sent_at\":\"2026-08-10T01:02:03Z\",\"payload\":{\"client_id\":\"c\",\"last_sequence\":1}}"},
+    {"name": "hello_digest_without_cursor", "raw": "{\"schema_version\":\"agent.client.v2\",\"type\":\"client.hello\",\"frame_id\":\"f\",\"generation\":\"g\",\"session_id\":\"s\",\"workspace_id\":\"w\",\"sent_at\":\"2026-08-10T01:02:03Z\",\"payload\":{\"client_id\":\"c\",\"projection_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}"},
+    {"name": "nan", "raw": "{\"schema_version\":\"agent.client.v2\",\"type\":\"client.hello\",\"frame_id\":\"f\",\"generation\":\"g\",\"session_id\":\"s\",\"workspace_id\":\"w\",\"sent_at\":\"2026-08-10T01:02:03Z\",\"payload\":{\"client_id\":\"c\",\"last_sequence\":NaN}}"},
+    {"name": "infinity", "raw": "{\"schema_version\":\"agent.client.v2\",\"type\":\"client.hello\",\"frame_id\":\"f\",\"generation\":\"g\",\"session_id\":\"s\",\"workspace_id\":\"w\",\"sent_at\":\"2026-08-10T01:02:03Z\",\"payload\":{\"client_id\":\"c\",\"last_sequence\":Infinity}}"}
+  ]
+}

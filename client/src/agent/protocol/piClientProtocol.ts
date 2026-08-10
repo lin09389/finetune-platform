@@ -1,0 +1,344 @@
+export const PI_CLIENT_PROTOCOL_VERSION = 'agent.client.v2' as const;
+export const MAX_PI_CLIENT_FRAME_BYTES = 1_048_576;
+export const PI_CLIENT_COMMAND_KINDS = [
+  'session.create',
+  'session.bind',
+  'prompt',
+  'approval',
+  'steering',
+  'follow_up',
+  'cancel',
+  'branch',
+  'compaction',
+  'diagnostics',
+] as const;
+
+export type PiClientCommandKind = (typeof PI_CLIENT_COMMAND_KINDS)[number];
+export type PiClientFrameType =
+  | 'client.hello'
+  | 'client.heartbeat'
+  | 'client.ack'
+  | 'client.resync'
+  | 'client.command'
+  | 'server.snapshot'
+  | 'server.events'
+  | 'server.receipt'
+  | 'server.backpressure'
+  | 'server.terminal';
+
+export interface PiClientFrame<TPayload extends Record<string, unknown> = Record<string, unknown>> {
+  schema_version: typeof PI_CLIENT_PROTOCOL_VERSION;
+  type: PiClientFrameType;
+  frame_id: string;
+  generation: string;
+  session_id: string | null;
+  workspace_id: string;
+  sent_at: string;
+  payload: TPayload;
+}
+
+export interface PiClientCommandPayload extends Record<string, unknown> {
+  command_id: string;
+  idempotency_key: string;
+  kind: PiClientCommandKind;
+  data: Record<string, unknown>;
+}
+
+export interface PiClientSnapshotPayload extends Record<string, unknown> {
+  sequence: number;
+  projection_schema_version: 'agent.pi.workbench.projection.v1';
+  state: Record<string, unknown>;
+  state_digest: string;
+}
+
+export interface PiClientEvent {
+  sequence: number;
+  event_type: string;
+  message: string;
+  payload: Record<string, unknown>;
+  payload_digest: string;
+  projection_sequence: number;
+}
+
+export interface PiClientEventsPayload extends Record<string, unknown> {
+  from_sequence: number;
+  to_sequence: number;
+  projection_digest: string;
+  events: PiClientEvent[];
+}
+
+export interface PiClientReceiptPayload extends Record<string, unknown> {
+  command_id: string;
+  idempotency_key: string;
+  kind: PiClientCommandKind;
+  state: 'completed' | 'failed';
+  duplicate: boolean;
+  result: Record<string, unknown>;
+  error_code?: string | null;
+}
+
+export class PiClientProtocolError extends Error {
+  constructor(message = 'agent.client.v2 frame violates its strict contract') {
+    super(message);
+    this.name = 'PiClientProtocolError';
+  }
+}
+
+const FRAME_TYPES = new Set<PiClientFrameType>([
+  'client.hello',
+  'client.heartbeat',
+  'client.ack',
+  'client.resync',
+  'client.command',
+  'server.snapshot',
+  'server.events',
+  'server.receipt',
+  'server.backpressure',
+  'server.terminal',
+]);
+const COMMAND_KINDS = new Set<string>(PI_CLIENT_COMMAND_KINDS);
+const ID = /^[A-Za-z0-9._:-]{1,200}$/;
+const DIGEST = /^[0-9a-f]{64}$/;
+const UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/;
+const SECRET_KEYS = new Set([
+  'api_key', 'apikey', 'authorization', 'bearer', 'credential', 'password',
+  'provider_secret', 'runtime_token', 'secret', 'token', 'ticket', 'ticket_digest',
+]);
+
+function fail(): never {
+  throw new PiClientProtocolError();
+}
+
+function object(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
+  return value as Record<string, unknown>;
+}
+
+function exact(value: Record<string, unknown>, required: string[], optional: string[] = []): void {
+  const allowed = new Set([...required, ...optional]);
+  if (required.some((key) => !(key in value)) || Object.keys(value).some((key) => !allowed.has(key))) fail();
+}
+
+function id(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !ID.test(value)) fail();
+}
+
+function digest(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !DIGEST.test(value)) fail();
+}
+
+function sequence(value: unknown): asserts value is number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) fail();
+}
+
+function boundedText(value: unknown, maxBytes = 65_536): asserts value is string {
+  if (typeof value !== 'string' || !value || new TextEncoder().encode(value).byteLength > maxBytes) fail();
+}
+
+function utcTimestamp(value: unknown): asserts value is string {
+  if (typeof value !== 'string') fail();
+  const match = UTC.exec(value);
+  if (!match) fail();
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (second > 59) fail();
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day || date.getUTCHours() !== hour ||
+    date.getUTCMinutes() !== minute || date.getUTCSeconds() !== second
+  ) fail();
+}
+
+function safeJson(value: unknown): void {
+  if (value === null || typeof value === 'boolean') return;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) fail();
+    return;
+  }
+  if (typeof value === 'string') return;
+  if (Array.isArray(value)) {
+    value.forEach(safeJson);
+    return;
+  }
+  const record = object(value);
+  for (const [key, nested] of Object.entries(record)) {
+    if (SECRET_KEYS.has(key.toLowerCase().replace(/-/g, '_'))) fail();
+    safeJson(nested);
+  }
+}
+
+function commandData(kind: PiClientCommandKind, value: unknown): void {
+  const data = object(value);
+  if (kind === 'session.create') {
+    exact(data, [], ['title', 'agent_id', 'task_mode', 'provider', 'model', 'autonomy_mode', 'enabled_skill_sources']);
+    if ((data.agent_id ?? 'build') !== 'build' || (data.task_mode ?? 'build') !== 'build') fail();
+  } else if (kind === 'session.bind') {
+    exact(data, []);
+  } else if (kind === 'prompt') {
+    exact(data, ['content'], ['active_context', 'explicit_context', 'scope_paths', 'scope_notes', 'clear_scope']);
+    boundedText(data.content);
+  } else if (kind === 'approval') {
+    exact(data, ['part_id', 'approved']);
+    boundedText(data.part_id, 200);
+    if (typeof data.approved !== 'boolean') fail();
+  } else if (kind === 'steering' || kind === 'follow_up') {
+    exact(data, ['text']);
+    boundedText(data.text);
+  } else if (kind === 'cancel') {
+    exact(data, [], ['reason']);
+    if ('reason' in data && data.reason !== 'user') fail();
+  } else if (kind === 'branch') {
+    exact(data, ['target_id'], ['summarize', 'custom_instructions']);
+    boundedText(data.target_id, 200);
+    if ('summarize' in data && typeof data.summarize !== 'boolean') fail();
+    if ('custom_instructions' in data) boundedText(data.custom_instructions);
+  } else if (kind === 'compaction') {
+    exact(data, [], ['custom_instructions']);
+    if ('custom_instructions' in data) boundedText(data.custom_instructions);
+  } else if (kind === 'diagnostics') {
+    exact(data, ['reports']);
+    if (!Array.isArray(data.reports) || data.reports.length < 1 || data.reports.length > 32) fail();
+    data.reports.forEach((raw) => {
+      const report = object(raw);
+      exact(report, ['sessionId'], [
+        'version', 'protocolVersion', 'unknownEvents', 'parseFailures', 'reconnects',
+        'recoveryRequested', 'recoverySucceeded', 'recoveryFailed', 'attentionByKind', 'updatedAt',
+      ]);
+      boundedText(report.sessionId, 200);
+      if ('protocolVersion' in report && report.protocolVersion !== PI_CLIENT_PROTOCOL_VERSION) fail();
+      for (const key of [
+        'version', 'unknownEvents', 'parseFailures', 'reconnects', 'recoveryRequested',
+        'recoverySucceeded', 'recoveryFailed',
+      ]) {
+        if (key in report) sequence(report[key]);
+      }
+      if ('attentionByKind' in report) {
+        const attention = object(report.attentionByKind);
+        Object.values(attention).forEach(sequence);
+      }
+      if ('updatedAt' in report) utcTimestamp(report.updatedAt);
+    });
+  } else fail();
+  safeJson(data);
+}
+
+function validatePayload(type: PiClientFrameType, raw: unknown, sessionId: string | null): void {
+  const payload = object(raw);
+  if (type === 'client.hello') {
+    exact(payload, ['client_id'], ['last_sequence', 'projection_digest']);
+    id(payload.client_id);
+    if ('last_sequence' in payload) sequence(payload.last_sequence);
+    if ('projection_digest' in payload) digest(payload.projection_digest);
+    if (('last_sequence' in payload) !== ('projection_digest' in payload)) fail();
+  } else if (type === 'client.heartbeat') {
+    exact(payload, ['heartbeat_id']); id(payload.heartbeat_id);
+  } else if (type === 'client.ack') {
+    exact(payload, ['through_sequence', 'projection_digest']);
+    sequence(payload.through_sequence); digest(payload.projection_digest);
+  } else if (type === 'client.resync') {
+    exact(payload, ['reason'], ['cursor', 'projection_digest']);
+    if (!['initial', 'gap', 'invalid_cursor', 'queue_overflow', 'digest_mismatch'].includes(String(payload.reason))) fail();
+    if ('cursor' in payload) sequence(payload.cursor);
+    if ('projection_digest' in payload) digest(payload.projection_digest);
+  } else if (type === 'client.command') {
+    exact(payload, ['command_id', 'idempotency_key', 'kind', 'data']);
+    id(payload.command_id); id(payload.idempotency_key);
+    if (typeof payload.kind !== 'string' || !COMMAND_KINDS.has(payload.kind)) fail();
+    if (payload.kind === 'session.create' ? sessionId !== null : sessionId === null) fail();
+    commandData(payload.kind as PiClientCommandKind, payload.data);
+  } else if (type === 'server.snapshot') {
+    exact(payload, ['sequence', 'projection_schema_version', 'state', 'state_digest']);
+    if (payload.sequence !== -1) sequence(payload.sequence);
+    digest(payload.state_digest); object(payload.state);
+    if (payload.projection_schema_version !== 'agent.pi.workbench.projection.v1') fail();
+  } else if (type === 'server.events') {
+    exact(payload, ['from_sequence', 'to_sequence', 'projection_digest', 'events']);
+    sequence(payload.from_sequence); sequence(payload.to_sequence); digest(payload.projection_digest);
+    if (!Array.isArray(payload.events) || payload.events.length < 1 || payload.events.length > 128) fail();
+    payload.events.forEach((rawEvent, index) => {
+      const event = object(rawEvent);
+      exact(event, ['sequence', 'event_type', 'message', 'payload', 'payload_digest', 'projection_sequence']);
+      sequence(event.sequence); sequence(event.projection_sequence); digest(event.payload_digest);
+      boundedText(event.event_type, 200);
+      if (typeof event.message !== 'string' || new TextEncoder().encode(event.message).byteLength > 10_000) fail();
+      object(event.payload);
+      if (event.sequence !== (payload.from_sequence as number) + index) fail();
+    });
+    if ((payload.events[payload.events.length - 1] as Record<string, unknown>).sequence !== payload.to_sequence) fail();
+  } else if (type === 'server.receipt') {
+    exact(payload, ['command_id', 'idempotency_key', 'kind', 'state', 'duplicate', 'result'], ['error_code']);
+    id(payload.command_id); id(payload.idempotency_key);
+    if (typeof payload.kind !== 'string' || !COMMAND_KINDS.has(payload.kind)) fail();
+    if (!['completed', 'failed'].includes(String(payload.state)) || typeof payload.duplicate !== 'boolean') fail();
+    object(payload.result);
+    if (payload.error_code !== undefined && payload.error_code !== null) boundedText(payload.error_code, 100);
+  } else if (type === 'server.backpressure') {
+    exact(payload, ['code', 'acknowledged_sequence', 'max_unacknowledged', 'retryable']);
+    if (!['slow_consumer', 'queue_overflow'].includes(String(payload.code))) fail();
+    sequence(payload.acknowledged_sequence); sequence(payload.max_unacknowledged);
+    if ((payload.max_unacknowledged as number) < 1 || (payload.max_unacknowledged as number) > 1024 || typeof payload.retryable !== 'boolean') fail();
+  } else if (type === 'server.terminal') {
+    exact(payload, ['status', 'reason_code', 'retryable', 'final_sequence']);
+    if (!['completed', 'failed', 'cancelled', 'closed'].includes(String(payload.status))) fail();
+    boundedText(payload.reason_code, 100); sequence(payload.final_sequence);
+    if (typeof payload.retryable !== 'boolean') fail();
+  }
+}
+
+function validateFrame(value: unknown): PiClientFrame {
+  const frame = object(value);
+  exact(frame, ['schema_version', 'type', 'frame_id', 'generation', 'session_id', 'workspace_id', 'sent_at', 'payload']);
+  if (frame.schema_version !== PI_CLIENT_PROTOCOL_VERSION || typeof frame.type !== 'string' || !FRAME_TYPES.has(frame.type as PiClientFrameType)) fail();
+  id(frame.frame_id); id(frame.generation); id(frame.workspace_id); utcTimestamp(frame.sent_at);
+  if (frame.session_id !== null) id(frame.session_id);
+  safeJson(frame);
+  validatePayload(frame.type as PiClientFrameType, frame.payload, frame.session_id as string | null);
+  return frame as unknown as PiClientFrame;
+}
+
+function bytes(input: string | ArrayBuffer | Uint8Array): Uint8Array {
+  if (typeof input === 'string') return new TextEncoder().encode(input);
+  if (input instanceof Uint8Array) return input;
+  return new Uint8Array(input);
+}
+
+export function decodePiClientFrame(input: string | ArrayBuffer | Uint8Array): PiClientFrame {
+  const raw = bytes(input);
+  if (raw.byteLength > MAX_PI_CLIENT_FRAME_BYTES) fail();
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  } catch {
+    fail();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    fail();
+  }
+  return validateFrame(parsed);
+}
+
+export function encodePiClientFrame(frame: PiClientFrame): string {
+  const validated = validateFrame(frame);
+  const sortJson = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sortJson);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([key, nested]) => [key, sortJson(nested)]),
+      );
+    }
+    return value;
+  };
+  const text = JSON.stringify(sortJson(validated));
+  if (new TextEncoder().encode(text).byteLength > MAX_PI_CLIENT_FRAME_BYTES) fail();
+  return text;
+}

@@ -69,6 +69,7 @@ AGENT_ROUTERS = (
     RouterSpec("api.chat_agent"),
     RouterSpec("api.agent_sessions"),
     RouterSpec("api.agent_sessions", attribute="permission_router"),
+    RouterSpec("api.agent_client"),
     RouterSpec("api.agent_terminals"),
 )
 

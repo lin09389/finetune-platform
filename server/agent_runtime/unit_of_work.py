@@ -1102,6 +1102,18 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         event_digest = payload_digest(
             {"event_type": event_type, "message": safe_message, "payload": payload}
         )
+        projection = conn.execute(
+            """
+            SELECT state_digest FROM agent_runtime_workbench_projection
+            WHERE session_id = ? AND sequence = ?
+            """,
+            (session_id, sequence),
+        ).fetchone()
+        if projection is None:
+            raise AgentRuntimeRepositoryError(
+                "public outbox requires a same-sequence Workbench projection"
+            )
+        projection_digest = str(projection["state_digest"])
         existing = conn.execute(
             "SELECT * FROM agent_runtime_public_outbox WHERE session_id = ? AND sequence = ?",
             (session_id, sequence),
@@ -1116,9 +1128,9 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             """
             INSERT INTO agent_runtime_public_outbox
                 (id, session_id, sequence, event_type, message, payload_json,
-                 payload_digest, projection_sequence, status, attempts,
+                 payload_digest, projection_sequence, projection_digest, status, attempts,
                  created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
             """,
             (
                 outbox_id,
@@ -1129,6 +1141,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
                 canonical_json(payload),
                 event_digest,
                 sequence,
+                projection_digest,
                 now,
                 now,
             ),
