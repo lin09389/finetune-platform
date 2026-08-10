@@ -50,6 +50,8 @@ const PYTHON_TO_PI_TYPES = new Set([
   "runtime.cancel",
   "runtime.enqueue_steering",
   "runtime.enqueue_followup",
+  "runtime.navigate_tree",
+  "runtime.compact",
   "runtime.resolve_approval",
   "runtime.restore",
   "runtime.close_session",
@@ -520,6 +522,11 @@ class PiTransportWorker {
       });
       return;
     }
+    if (frame.type === "runtime.navigate_tree" || frame.type === "runtime.compact") {
+      // Session-tree maintenance is native to the coding-agent host only.
+      status({ type: "rejected", code: "PI_RUNTIME_SESSION_HOST_UNSUPPORTED", retryable: false });
+      return;
+    }
     if (
       frame.type === "model.delta"
       || frame.type === "model.completion"
@@ -626,6 +633,23 @@ class PiTransportWorker {
       const ready = this.activeRestoreReady || Promise.resolve();
       void ready.then(async () => { await host.enqueue(frame); }).catch(() => {
         status({ type: "rejected", code: "PI_RUNTIME_INTERVENTION_REJECTED", retryable: false });
+      });
+      return;
+    }
+    if (frame.type === "runtime.navigate_tree" || frame.type === "runtime.compact") {
+      // Session-scoped maintenance: the host must be live and no turn may be
+      // in flight (the Python provider gates this first; stay fail-closed here).
+      if (this.activeCodingSessionId === frame.session_id) {
+        status({ type: "rejected", code: "PI_RUNTIME_TURN_BUSY", retryable: false });
+        return;
+      }
+      const host = this.codingHosts.get(frame.session_id);
+      if (!host) {
+        status({ type: "rejected", code: "PI_RUNTIME_SESSION_NOT_ACTIVE", retryable: false });
+        return;
+      }
+      void host.applySessionMaintenance(frame).catch(() => {
+        status({ type: "rejected", code: "PI_RUNTIME_SESSION_MAINTENANCE_REJECTED", retryable: false });
       });
       return;
     }

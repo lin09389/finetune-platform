@@ -710,6 +710,48 @@ are defined in the protocol, but the Python Pi Provider does not yet expose
 the native operations; they currently return `service_unavailable` and must be
 wired before Task 15 surfaces those controls.
 
+**Task 14.5 acceptance record (2026-08-10):** The Python Pi Provider now
+exposes `branch_session` and `compact_session` behind the public
+`agent.client.v2` boundary; the gateway no longer returns
+`branch_service_unavailable` / `compaction_service_unavailable`. Two new
+`agent.pi.runtime.v1` frame types (`runtime.navigate_tree`,
+`runtime.compact`) and their `NavigateTreeCommand` / `CompactionCommand`
+contracts are versioned in the protocol, golden fixture (27 → 29 frames), and
+TypeScript decoder with exact-key validation. The Electron worker routes
+maintenance frames to the coding-agent host's `applySessionMaintenance` only
+when the session is live and settled, and rejects them on the Core-only path.
+
+Both operations are durably idempotent: the operation id, frame id, and
+command id are derived from a stable digest of `(session_id, frame type,
+idempotency key)`, and the digested payload excludes the volatile
+`requested_at` timestamp (mirroring the steering queue's identity pattern) so
+a replay or a restarted-provider retry matches the original digest instead of
+raising `RuntimeIdentityConflict`. The committed fact is authoritative; the
+frame may be resent on replay so a crash between commit and send never loses
+the command. A fail-closed `_settled_session` gate rejects missing sessions,
+sessions with no committed turn, in-flight turns, and interrupted sessions
+before any durable write, and an unschedulable worker fails closed without a
+dangling accepted command.
+
+Verification passed:
+
+- `test_pi_provider_branch_compaction.py`: 7 passed (branch/compact accept,
+  idempotent replay, fail-closed gates, invalid input, worker-unavailable,
+  gateway no longer `service_unavailable`).
+- `test_pi_runtime_protocol.py`: 62 passed (golden parity 27 → 29 frames).
+- Regression: `test_pi_steering_queue.py`, `test_agent_client_protocol.py`,
+  `test_agent_client_websocket.py`, `test_pi_cancellation.py`: 53 passed.
+- Node golden parity `electron/test/pi-runtime-protocol.test.js`: 1 passed.
+- Exact changed-file Ruff, `py_compile`, and `git diff --check` passed.
+- `npm run build:pi-runtime` reports only pre-existing errors from missing
+  `@earendil-works/pi-ai` / `pi-agent-core` packages and `sdk-probe.ts`
+  implicit-any; the changed `protocol.ts`, `worker.ts`, and
+  `coding-agent-host.ts` compile cleanly.
+
+No dependency or lockfile changed; the untracked `pi/` checkout and
+`docs/performance-review-2026-08-08.md` were not staged. Task 15 may now
+surface branch/compaction controls in the Workbench.
+
 ### Task 15: Rebuild the Workbench around Pi session semantics
 
 **Files:**

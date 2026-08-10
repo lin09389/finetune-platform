@@ -47,6 +47,8 @@ RUNTIME_COMMAND_TYPES: Final[frozenset[FrameType]] = frozenset(
         FrameType.RUNTIME_CANCEL,
         FrameType.RUNTIME_ENQUEUE_STEERING,
         FrameType.RUNTIME_ENQUEUE_FOLLOWUP,
+        FrameType.RUNTIME_NAVIGATE_TREE,
+        FrameType.RUNTIME_COMPACT,
         FrameType.RUNTIME_RESOLVE_APPROVAL,
         FrameType.RUNTIME_RESTORE,
         FrameType.RUNTIME_CLOSE_SESSION,

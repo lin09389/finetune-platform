@@ -30,6 +30,8 @@ export const FRAME_TYPES = [
   "runtime.cancel",
   "runtime.enqueue_steering",
   "runtime.enqueue_followup",
+  "runtime.navigate_tree",
+  "runtime.compact",
   "runtime.resolve_approval",
   "runtime.restore",
   "runtime.close_session",
@@ -529,6 +531,89 @@ function requireQueuedCommand(value: unknown, path: string): JsonObject {
     queued_at: requireUtcTimestamp(value.queued_at, `${path}.queued_at`),
     queue_entry_id: requireOptionalString(value.queue_entry_id, `${path}.queue_entry_id`),
     turn_id: requireOptionalString(value.turn_id, `${path}.turn_id`),
+  });
+}
+
+function requireNavigateTree(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "command_id",
+      "operation_id",
+      "session_id",
+      "target_id",
+      "summarize",
+      "custom_instructions",
+      "idempotency_key",
+      "requested_at",
+    ]),
+    path,
+    new Set([
+      "contract_kind",
+      "command_id",
+      "operation_id",
+      "session_id",
+      "target_id",
+      "idempotency_key",
+      "requested_at",
+    ]),
+  );
+  if (value.contract_kind !== "command") {
+    throw new ProtocolError(`${path}.contract_kind must be command`);
+  }
+  return asJsonObject({
+    contract_kind: "command",
+    command_id: requireString(value.command_id, `${path}.command_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    target_id: requireString(value.target_id, `${path}.target_id`),
+    summarize: value.summarize === undefined ? false : requireBoolean(value.summarize, `${path}.summarize`),
+    custom_instructions: requireOptionalInlineText(value.custom_instructions, `${path}.custom_instructions`),
+    idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
+    requested_at: requireUtcTimestamp(value.requested_at, `${path}.requested_at`),
+  });
+}
+
+function requireCompact(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(
+    value,
+    new Set([
+      "contract_kind",
+      "command_id",
+      "operation_id",
+      "session_id",
+      "custom_instructions",
+      "idempotency_key",
+      "requested_at",
+    ]),
+    path,
+    new Set([
+      "contract_kind",
+      "command_id",
+      "operation_id",
+      "session_id",
+      "idempotency_key",
+      "requested_at",
+    ]),
+  );
+  if (value.contract_kind !== "command") {
+    throw new ProtocolError(`${path}.contract_kind must be command`);
+  }
+  return asJsonObject({
+    contract_kind: "command",
+    command_id: requireString(value.command_id, `${path}.command_id`),
+    operation_id: requireString(value.operation_id, `${path}.operation_id`),
+    session_id: requireString(value.session_id, `${path}.session_id`),
+    custom_instructions: requireOptionalInlineText(value.custom_instructions, `${path}.custom_instructions`),
+    idempotency_key: requireString(value.idempotency_key, `${path}.idempotency_key`),
+    requested_at: requireUtcTimestamp(value.requested_at, `${path}.requested_at`),
   });
 }
 
@@ -1171,6 +1256,12 @@ function validatePayload(type: FrameType, payload: unknown): JsonObject {
     case "runtime.enqueue_followup":
       assertExactKeys(payload, new Set(["followup"]), "payload");
       return asJsonObject({ followup: requireQueuedCommand(payload.followup, "payload.followup") });
+    case "runtime.navigate_tree":
+      assertExactKeys(payload, new Set(["navigate"]), "payload");
+      return asJsonObject({ navigate: requireNavigateTree(payload.navigate, "payload.navigate") });
+    case "runtime.compact":
+      assertExactKeys(payload, new Set(["compact"]), "payload");
+      return asJsonObject({ compact: requireCompact(payload.compact, "payload.compact") });
     case "runtime.resolve_approval":
       assertExactKeys(payload, new Set(["resolution"]), "payload");
       return asJsonObject({ resolution: requireResolution(payload.resolution, "payload.resolution") });

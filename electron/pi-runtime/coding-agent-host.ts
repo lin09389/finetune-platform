@@ -727,6 +727,42 @@ export class CodingAgentHost {
     await this.flushOutbound();
   }
 
+  /**
+   * Execute one durable session-tree maintenance command (branch/compaction).
+   * The command was committed to the Python journal before transport, so the
+   * host re-validates the exact envelope correlation and then drives the
+   * already-hosted native SDK operation.  Authoritative state flows back
+   * through the store's native session-state notifications.
+   */
+  async applySessionMaintenance(frame: RuntimeFrame): Promise<void> {
+    if (frame.type !== "runtime.navigate_tree" && frame.type !== "runtime.compact") {
+      throw new Error("coding-agent session maintenance type is invalid");
+    }
+    const store = this.store;
+    if (!store || this.disposed || this.cancelled) throw new Error("coding-agent session maintenance is unavailable");
+    if (this.turn) throw new Error("coding-agent session maintenance requires a settled turn");
+    const payload = asRecord(frame.payload);
+    const command = asRecord(payload?.[frame.type === "runtime.navigate_tree" ? "navigate" : "compact"]);
+    if (!command) throw new Error("coding-agent session maintenance is invalid");
+    const sessionId = store.getState().session_id;
+    if (
+      frame.session_id !== sessionId
+      || command.session_id !== sessionId
+      || command.operation_id !== frame.operation_id
+      || frame.correlation_id !== text(command.command_id, "command_id")
+    ) throw new Error("coding-agent session maintenance correlation conflict");
+    text(command.idempotency_key, "idempotency_key");
+    const customInstructions = typeof command.custom_instructions === "string" ? command.custom_instructions : undefined;
+    if (frame.type === "runtime.navigate_tree") {
+      await this.navigateTree(text(command.target_id, "target_id"), {
+        summarize: command.summarize === true,
+        customInstructions,
+      });
+      return;
+    }
+    await this.compact(customInstructions);
+  }
+
   async start(frame: RuntimeFrame): Promise<void> {
     if (this.turn || this.disposed) throw new Error("coding-agent host is already active");
     const turn = parseStartTurn(frame);

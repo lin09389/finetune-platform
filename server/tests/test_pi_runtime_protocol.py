@@ -20,6 +20,7 @@ from agent_runtime.contracts import (
     CancelReason,
     CanonicalToolInvocation,
     CanonicalToolResult,
+    CompactionCommand,
     FollowUpCommand,
     Heartbeat,
     ModelCompletion,
@@ -27,6 +28,7 @@ from agent_runtime.contracts import (
     ModelError,
     ModelRequest,
     ModelStreamDelta,
+    NavigateTreeCommand,
     ResultArtifactKind,
     ResultRef,
     RuntimeAcknowledgement,
@@ -166,6 +168,24 @@ def _all_frames() -> list[object]:
         sequence=2,
         queued_at=UTC_NOW,
     )
+    navigate = NavigateTreeCommand(
+        command_id="branch-1",
+        operation_id="op-1",
+        session_id="sess-1",
+        target_id="entry-1",
+        summarize=True,
+        custom_instructions=None,
+        idempotency_key="idem-nav-1",
+        requested_at=UTC_NOW,
+    )
+    compact = CompactionCommand(
+        command_id="compact-1",
+        operation_id="op-1",
+        session_id="sess-1",
+        custom_instructions="keep decisions",
+        idempotency_key="idem-compact-1",
+        requested_at=UTC_NOW,
+    )
     resolution = ApprovalResolutionRef(
         approval_id="apr-1",
         invocation_id="inv-1",
@@ -271,6 +291,8 @@ def _all_frames() -> list[object]:
         CancelPayload,
         CloseSessionFrame,
         CloseSessionPayload,
+        CompactFrame,
+        CompactPayload,
         EnqueueFollowupFrame,
         EnqueueFollowupPayload,
         EnqueueSteeringFrame,
@@ -288,6 +310,8 @@ def _all_frames() -> list[object]:
         ModelErrorPayload,
         ModelSampleFrame,
         ModelSamplePayload,
+        NavigateTreeFrame,
+        NavigateTreePayload,
         QueueAcceptedFrame,
         QueueConsumedFrame,
         ResolveApprovalFrame,
@@ -326,6 +350,8 @@ def _all_frames() -> list[object]:
         CancelFrame(**common, payload=CancelPayload(cancel=cancel)),
         EnqueueSteeringFrame(**common, payload=EnqueueSteeringPayload(steering=steering)),
         EnqueueFollowupFrame(**common, payload=EnqueueFollowupPayload(followup=followup)),
+        NavigateTreeFrame(**common, payload=NavigateTreePayload(navigate=navigate)),
+        CompactFrame(**common, payload=CompactPayload(compact=compact)),
         ResolveApprovalFrame(**common, payload=ResolveApprovalPayload(resolution=resolution)),
         RestoreFrame(**common, payload=RestorePayload(restore_sequence=0, snapshot_ref=_result_ref())),
         CloseSessionFrame(**common, payload=CloseSessionPayload(reason="closed")),
@@ -700,7 +726,7 @@ def test_golden_fixture_covers_all_frame_types() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     accepted_types = {frame["type"] for frame in fixture["accepted_frames"]}
     assert accepted_types == FRAME_TYPES
-    assert len(fixture["accepted_frames"]) == 27
+    assert len(fixture["accepted_frames"]) == 29
 
 
 def test_nan_text_in_prompt_is_accepted() -> None:

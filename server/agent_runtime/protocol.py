@@ -20,6 +20,7 @@ from .contracts import (
     CancellationRequest,
     CanonicalToolInvocation,
     CanonicalToolResult,
+    CompactionCommand,
     FollowUpCommand,
     FrozenJsonObject,
     Heartbeat,
@@ -27,6 +28,7 @@ from .contracts import (
     ModelError,
     ModelRequest,
     ModelStreamDelta,
+    NavigateTreeCommand,
     NonEmptyId,
     NonNegativeSequence,
     PiSessionStateEvent,
@@ -51,6 +53,8 @@ _WIRE_DTO_KEYS_REQUIRING_CONTRACT_KIND: Final[frozenset[str]] = frozenset(
         "cancel",
         "steering",
         "followup",
+        "navigate",
+        "compact",
         "resolution",
         "delta",
         "completion",
@@ -89,6 +93,8 @@ class FrameType(StrEnum):
     RUNTIME_CANCEL = "runtime.cancel"
     RUNTIME_ENQUEUE_STEERING = "runtime.enqueue_steering"
     RUNTIME_ENQUEUE_FOLLOWUP = "runtime.enqueue_followup"
+    RUNTIME_NAVIGATE_TREE = "runtime.navigate_tree"
+    RUNTIME_COMPACT = "runtime.compact"
     RUNTIME_RESOLVE_APPROVAL = "runtime.resolve_approval"
     RUNTIME_RESTORE = "runtime.restore"
     RUNTIME_CLOSE_SESSION = "runtime.close_session"
@@ -141,6 +147,14 @@ class EnqueueSteeringPayload(RuntimeDomainModel):
 
 class EnqueueFollowupPayload(RuntimeDomainModel):
     followup: FollowUpCommand
+
+
+class NavigateTreePayload(RuntimeDomainModel):
+    navigate: NavigateTreeCommand
+
+
+class CompactPayload(RuntimeDomainModel):
+    compact: CompactionCommand
 
 
 class ResolveApprovalPayload(RuntimeDomainModel):
@@ -267,6 +281,16 @@ class EnqueueSteeringFrame(_FrameBase):
 class EnqueueFollowupFrame(_FrameBase):
     type: Literal[FrameType.RUNTIME_ENQUEUE_FOLLOWUP] = FrameType.RUNTIME_ENQUEUE_FOLLOWUP
     payload: EnqueueFollowupPayload
+
+
+class NavigateTreeFrame(_FrameBase):
+    type: Literal[FrameType.RUNTIME_NAVIGATE_TREE] = FrameType.RUNTIME_NAVIGATE_TREE
+    payload: NavigateTreePayload
+
+
+class CompactFrame(_FrameBase):
+    type: Literal[FrameType.RUNTIME_COMPACT] = FrameType.RUNTIME_COMPACT
+    payload: CompactPayload
 
 
 class ResolveApprovalFrame(_FrameBase):
@@ -410,6 +434,8 @@ RuntimeFrame = Annotated[
     | CancelFrame
     | EnqueueSteeringFrame
     | EnqueueFollowupFrame
+    | NavigateTreeFrame
+    | CompactFrame
     | ResolveApprovalFrame
     | RestoreFrame
     | CloseSessionFrame

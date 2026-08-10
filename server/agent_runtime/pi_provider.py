@@ -31,6 +31,8 @@ from .contracts import (
     CancellationRequest,
     CancelReason,
     CanonicalToolResult,
+    CompactionCommand,
+    NavigateTreeCommand,
     PlatformSessionState,
     TurnRequest,
     thaw_json,
@@ -39,8 +41,12 @@ from .contracts import (
 from .intervention import PiInterventionService
 from .protocol import (
     CancelFrame,
+    CompactFrame,
+    CompactPayload,
     FrameType,
     LifecyclePayload,
+    NavigateTreeFrame,
+    NavigateTreePayload,
     ResolveApprovalFrame,
     RestoreFrame,
     RuntimeFrame,
@@ -987,6 +993,229 @@ class PiRuntimeProvider:
             "status": "interrupted",
             "detail": "cancelled",
         }
+
+    def _settled_session(self, session_id: str) -> dict[str, Any]:
+        """Fail-closed gate for session-tree maintenance commands.
+
+        Branch and compaction mutate the live worker-side SDK session, so the
+        session must exist, must have durable runtime engagement (at least one
+        committed turn), and must not have a turn in flight.  The native Pi
+        tree navigation rejects streaming sessions and platform cancellation
+        teardown leaves no live session to mutate.
+        """
+
+        session = self._session(session_id)
+        status = str(session.get("status") or "idle")
+        if status in {"running", "waiting_approval"}:
+            raise PiRuntimeSelectionError("Pi session has an active turn")
+        if status == "interrupted":
+            raise PiRuntimeSelectionError("Pi session turn state is interrupted")
+        for event in self.repository.list_journal(session_id):
+            if event.get("event_type") != "runtime.command.accepted":
+                continue
+            payload = event.get("payload")
+            if (
+                isinstance(payload, Mapping)
+                and payload.get("operation_type") == FrameType.RUNTIME_START_TURN.value
+            ):
+                return session
+        raise PiRuntimeSelectionError("Pi session has no active turn")
+
+    @staticmethod
+    def _tree_target_id(value: str) -> str:
+        target = str(value).strip()
+        if not target or len(target) > 200:
+            raise PiRuntimeSelectionError("Pi tree target_id is invalid")
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in target):
+            raise PiRuntimeSelectionError("Pi tree target_id contains control characters")
+        return target
+
+    @staticmethod
+    def _maintenance_instructions(value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = str(value)
+        if not text.strip():
+            raise PiRuntimeSelectionError("Pi custom instructions must be non-empty")
+        if any((ord(char) < 0x20 and char not in "\t\n\r") or ord(char) == 0x7F for char in text):
+            raise PiRuntimeSelectionError("Pi custom instructions contain control characters")
+        return text
+
+    async def _issue_session_maintenance(
+        self,
+        session: Mapping[str, Any],
+        *,
+        session_id: str,
+        frame: RuntimeFrame,
+        command: NavigateTreeCommand | CompactionCommand,
+        payload_key: str,
+        public_event: Mapping[str, Any],
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        # Resolve the worker before the durable write so an unschedulable
+        # runtime fails closed without a dangling accepted command.
+        worker = self._worker(session)
+        # The durable identity of an idempotent branch/compaction command is its
+        # intent (target, summarize, instructions, idempotency key), not the
+        # wall-clock ``requested_at``.  Strip the volatile timestamp from the
+        # digested/stored payload so a replay matches the original digest; the
+        # frame sent to the worker still carries the real timestamp.
+        command_value = command.model_dump(mode="json")
+        command_value.pop("requested_at", None)
+        write = self.repository.accept_command(
+            session_id=session_id,
+            frame_id=frame.frame_id,
+            operation_id=frame.operation_id,
+            idempotency_key=command.idempotency_key,
+            operation_type=frame.type.value,
+            payload={payload_key: command_value},
+            public_event=public_event,
+        )
+        if not write.duplicate:
+            self._publish_committed(session_id)
+        # The committed fact is authoritative.  Like accepted interventions,
+        # the frame may be resent on idempotent replay: the worker-side
+        # operations are replay-safe (tree navigation to the same target is a
+        # no-op and a repeated compaction is rejected by the SDK), so a crash
+        # between commit and send never loses the command.
+        try:
+            self.registry.send_command(worker.identity.instance_id, frame)
+        except PiRuntimeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - durable acceptance remains authoritative
+            raise PiRuntimeUnavailable("Pi worker is unavailable") from exc
+        if write.duplicate:
+            return {**result, "duplicate": True}
+        return result
+
+    async def branch_session(
+        self,
+        session_id: str,
+        target_id: str,
+        *,
+        summarize: bool = False,
+        custom_instructions: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Navigate the live Pi session tree to ``target_id`` and open a branch."""
+
+        session = self._settled_session(session_id)
+        target = self._tree_target_id(target_id)
+        instructions = self._maintenance_instructions(custom_instructions)
+        key = str(idempotency_key or uuid.uuid4().hex).strip()
+        if not key:
+            raise PiRuntimeSelectionError("Pi branch idempotency key is required")
+        digest = hashlib.sha256(
+            f"{session_id}\x00{FrameType.RUNTIME_NAVIGATE_TREE.value}\x00{key}".encode()
+        ).hexdigest()
+        operation_id = f"pi-branch-op-{digest}"
+        frame_id = f"pi-branch-{digest}"
+        command_id = f"pi-branch-cmd-{digest}"
+        now = datetime.now(UTC)
+        command = NavigateTreeCommand(
+            command_id=command_id,
+            operation_id=operation_id,
+            session_id=session_id,
+            target_id=target,
+            summarize=bool(summarize),
+            custom_instructions=instructions,
+            idempotency_key=key,
+            requested_at=now,
+        )
+        frame = NavigateTreeFrame(
+            frame_id=frame_id,
+            correlation_id=command_id,
+            session_id=session_id,
+            operation_id=operation_id,
+            sequence=0,
+            sent_at=now,
+            payload=NavigateTreePayload(navigate=command),
+        )
+        result = {
+            "session_id": session_id,
+            "operation_id": operation_id,
+            "command_id": command_id,
+            "target_id": target,
+            "summarize": bool(summarize),
+            "status": "accepted",
+            "detail": "branch",
+        }
+        return await self._issue_session_maintenance(
+            session,
+            session_id=session_id,
+            frame=frame,
+            command=command,
+            payload_key="navigate",
+            public_event={
+                "event_type": "session.branch",
+                "message": "Pi session branch requested",
+                "payload": {
+                    "operation_id": operation_id,
+                    "target_id": target,
+                    "summarize": bool(summarize),
+                },
+            },
+            result=result,
+        )
+
+    async def compact_session(
+        self,
+        session_id: str,
+        *,
+        custom_instructions: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Compact the live Pi session context into a new authoritative snapshot."""
+
+        session = self._settled_session(session_id)
+        instructions = self._maintenance_instructions(custom_instructions)
+        key = str(idempotency_key or uuid.uuid4().hex).strip()
+        if not key:
+            raise PiRuntimeSelectionError("Pi compaction idempotency key is required")
+        digest = hashlib.sha256(
+            f"{session_id}\x00{FrameType.RUNTIME_COMPACT.value}\x00{key}".encode()
+        ).hexdigest()
+        operation_id = f"pi-compact-op-{digest}"
+        frame_id = f"pi-compact-{digest}"
+        command_id = f"pi-compact-cmd-{digest}"
+        now = datetime.now(UTC)
+        command = CompactionCommand(
+            command_id=command_id,
+            operation_id=operation_id,
+            session_id=session_id,
+            custom_instructions=instructions,
+            idempotency_key=key,
+            requested_at=now,
+        )
+        frame = CompactFrame(
+            frame_id=frame_id,
+            correlation_id=command_id,
+            session_id=session_id,
+            operation_id=operation_id,
+            sequence=0,
+            sent_at=now,
+            payload=CompactPayload(compact=command),
+        )
+        result = {
+            "session_id": session_id,
+            "operation_id": operation_id,
+            "command_id": command_id,
+            "status": "accepted",
+            "detail": "compaction",
+        }
+        return await self._issue_session_maintenance(
+            session,
+            session_id=session_id,
+            frame=frame,
+            command=command,
+            payload_key="compact",
+            public_event={
+                "event_type": "session.compaction",
+                "message": "Pi session compaction requested",
+                "payload": {"operation_id": operation_id},
+            },
+            result=result,
+        )
 
     async def handle_frame(self, frame: RuntimeFrame, *, runtime_instance_id: str) -> None:
         """Handle an authenticated worker frame after registry validation."""

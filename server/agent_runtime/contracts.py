@@ -686,6 +686,32 @@ class CancellationRequest(RuntimeDomainModel):
     requested_at: UtcDateTime
 
 
+class NavigateTreeCommand(RuntimeDomainModel):
+    """Navigate the live Pi session tree to ``target_id`` and open a branch."""
+
+    contract_kind: Literal[ContractKind.COMMAND] = ContractKind.COMMAND
+    command_id: NonEmptyId
+    operation_id: NonEmptyId
+    session_id: NonEmptyId
+    target_id: NonEmptyId
+    summarize: bool = False
+    custom_instructions: BoundedCommandText | None = None
+    idempotency_key: NonEmptyId
+    requested_at: UtcDateTime
+
+
+class CompactionCommand(RuntimeDomainModel):
+    """Compact the live Pi session context into a new authoritative snapshot."""
+
+    contract_kind: Literal[ContractKind.COMMAND] = ContractKind.COMMAND
+    command_id: NonEmptyId
+    operation_id: NonEmptyId
+    session_id: NonEmptyId
+    custom_instructions: BoundedCommandText | None = None
+    idempotency_key: NonEmptyId
+    requested_at: UtcDateTime
+
+
 class SnapshotCandidate(RuntimeDomainModel):
     contract_kind: Literal[ContractKind.REQUEST] = ContractKind.REQUEST
     snapshot_id: NonEmptyId

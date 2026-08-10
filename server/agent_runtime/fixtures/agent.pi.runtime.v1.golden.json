@@ -12,9 +12,11 @@
     "runtime.ack",
     "runtime.cancel",
     "runtime.close_session",
+    "runtime.compact",
     "runtime.enqueue_followup",
     "runtime.enqueue_steering",
     "runtime.heartbeat",
+    "runtime.navigate_tree",
     "runtime.resolve_approval",
     "runtime.restore",
     "runtime.session_state",
@@ -118,6 +120,50 @@
       "sequence": 0,
       "session_id": "sess-1",
       "type": "runtime.enqueue_followup"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "payload": {
+        "navigate": {
+          "command_id": "branch-1",
+          "contract_kind": "command",
+          "custom_instructions": null,
+          "idempotency_key": "idem-nav-1",
+          "operation_id": "op-1",
+          "requested_at": "2026-08-02T04:00:00Z",
+          "session_id": "sess-1",
+          "summarize": true,
+          "target_id": "entry-1"
+        }
+      },
+      "type": "runtime.navigate_tree"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-1",
+      "operation_id": "op-1",
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "payload": {
+        "compact": {
+          "command_id": "compact-1",
+          "contract_kind": "command",
+          "custom_instructions": "keep decisions",
+          "idempotency_key": "idem-compact-1",
+          "operation_id": "op-1",
+          "requested_at": "2026-08-02T04:00:00Z",
+          "session_id": "sess-1"
+        }
+      },
+      "type": "runtime.compact"
     },
     {
       "correlation_id": "corr-1",
