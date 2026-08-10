@@ -667,6 +667,49 @@ git add server/agent_runtime/client_protocol.py server/agent_runtime/client_gate
 git commit -m "feat(agent): add agent client v2 protocol"
 ```
 
+**Main-thread integration record (2026-08-10):** Task 14 was integrated into
+`master` as merge commit `1a6fe99`, bringing in `e481bb1` (protocol, durable
+command ledger, one-time ticket, gateway, ordered delivery/ACK/resync, strict
+TypeScript transport) and `29c3abf` (cross-restart creation idempotency,
+per-sequence projection digests, snapshot cursor reset, Origin/rate-limit/
+timeout hardening, migration `021`). The public `agent.client.v2` boundary is
+fully separate from the loopback-only `agent.pi.runtime.v1` Worker transport
+per ADR-0019; the legacy Agent SSE path remains intact as the tested rollback
+until Task 16 acceptance.
+
+Merge-time verification on `master` passed:
+
+- Plan backend suite (protocol, WebSocket, unit-of-work, optional-auth,
+  application profiles): 99 passed.
+- Security batch regression (phase0, comprehensive, code executor, workspace
+  file manager, file routes): 91 passed.
+- Frontend Vitest (protocol + transport): 10 passed; `tsc --noEmit` clean;
+  `npm run build` passed within bundle budgets.
+- `git diff --check` clean.
+
+Three merge blockers were resolved during integration:
+
+- The uncommitted security hardening batch on `master` (host-execution
+  fail-closed, sandbox path escapes, bounded uploads, FileManager traversal)
+  was verified and committed separately as `ce96375` before merging.
+- `client/node_modules` was reinstalled cleanly (`npm ci`), unblocking Vitest,
+  typecheck, and build for the first time in this task.
+- Migration bookkeeping now compares `source_path` case-normalized
+  (`server/core/storage.py`); re-applying non-idempotent migrations through a
+  differently-cased checkout path (e.g. `C:\` vs `c:\`) no longer crashes
+  startup with `no such column: workflow_id`.
+
+Two test isolation defects were fixed rather than waved through: the
+optional-auth prompt test now stubs saved cloud provider credentials instead
+of depending on host secure storage, and the transport ordering test now
+establishes the protocol-required snapshot baseline before expecting
+serialized incremental delivery.
+
+Known follow-up (Task 14.5): `session.branch` and `session.compact` commands
+are defined in the protocol, but the Python Pi Provider does not yet expose
+the native operations; they currently return `service_unavailable` and must be
+wired before Task 15 surfaces those controls.
+
 ### Task 15: Rebuild the Workbench around Pi session semantics
 
 **Files:**
