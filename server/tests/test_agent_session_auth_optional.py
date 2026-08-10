@@ -14,6 +14,7 @@ from main import app
 from starlette.websockets import WebSocketDisconnect
 
 from api.agent_sessions import get_agent_session_service, get_agent_session_user
+from agent_session.services import session_lifecycle as session_lifecycle_module
 from core.config import settings
 from memory.memory_service import reset_memory_service
 from security.jwt_auth import Role, TokenPayload
@@ -48,7 +49,20 @@ def _override_agent_user(user_id: str, role: Role = Role.USER) -> None:
     )
 
 
-def test_agent_sessions_allow_desktop_optional_auth_without_token(tmp_path: Path):
+def test_agent_sessions_allow_desktop_optional_auth_without_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # The model gate must fail closed even on a developer machine with saved
+    # cloud provider credentials: this test verifies the source-only-checkout
+    # contract, so isolate it from the host's secure storage.
+    monkeypatch.setattr(
+        session_lifecycle_module.cloud_provider_repository,
+        "custom_provider_ids",
+        lambda: [],
+    )
+    monkeypatch.setattr(
+        session_lifecycle_module.cloud_provider_repository,
+        "get",
+        lambda provider_id: None,
+    )
     client, service = _client_with_service(tmp_path)
     workspace = _workspace_root()
     try:

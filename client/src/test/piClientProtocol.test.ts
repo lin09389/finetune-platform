@@ -23,7 +23,7 @@ describe('agent.client.v2 shared contract', () => {
 
   it('rejects every shared invalid frame', () => {
     for (const testCase of golden.invalid) {
-      if ('raw' in testCase) {
+      if ('raw' in testCase && typeof testCase.raw === 'string') {
         expect(() => decodePiClientFrame(testCase.raw)).toThrow();
         continue;
       }

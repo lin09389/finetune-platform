@@ -42,12 +42,28 @@ function creationReceipt(commandId: string): string {
   });
 }
 
+function snapshotFrame(sequence: number): string {
+  return JSON.stringify({
+    schema_version: 'agent.client.v2', type: 'server.snapshot', frame_id: `snapshot-${sequence}`,
+    generation: 'generation-1', session_id: 'session-1', workspace_id: 'workspace-1',
+    sent_at: '2026-08-10T01:00:00Z',
+    payload: {
+      sequence,
+      projection_schema_version: 'agent.pi.workbench.projection.v1',
+      state: {},
+      state_digest: 'c'.repeat(64),
+    },
+  });
+}
+
 describe('PiClientTransport receive ordering', () => {
   it('serializes async inbound handlers and recovers from handler rejection', async () => {
     const socket = new FakeSocket();
     const order: string[] = [];
     let releaseFirst!: () => void;
+    let markFirstStarted!: () => void;
     const firstBlocked = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
     const onProtocolError = vi.fn();
     const transport = new PiClientTransport({
       ticket: { intent: 'bind', workspace_id: 'workspace-1', session_id: 'session-1' },
@@ -63,22 +79,28 @@ describe('PiClientTransport receive ordering', () => {
         onEvents: async (frame) => {
           const sequence = frame.payload.from_sequence;
           order.push(`start-${sequence}`);
-          if (sequence === 0) await firstBlocked;
+          if (sequence === 1) {
+            markFirstStarted();
+            await firstBlocked;
+          }
           order.push(`end-${sequence}`);
-          if (sequence === 1) throw new Error('consumer failed');
+          if (sequence === 2) throw new Error('consumer failed');
         },
       },
     });
     await transport.connect();
     socket.onopen?.();
-    socket.onmessage?.({ data: serverFrame(0) });
+    // The protocol is snapshot-first: without an authoritative baseline the
+    // transport must resync instead of delivering incremental events.
+    socket.onmessage?.({ data: snapshotFrame(0) });
     socket.onmessage?.({ data: serverFrame(1) });
-    await Promise.resolve();
-    expect(order).toEqual(['start-0']);
+    socket.onmessage?.({ data: serverFrame(2) });
+    await firstStarted;
+    expect(order).toEqual(['start-1']);
     releaseFirst();
     await new Promise((resolve) => setTimeout(resolve, 0));
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(order).toEqual(['start-0', 'end-0', 'start-1', 'end-1']);
+    expect(order).toEqual(['start-1', 'end-1', 'start-2', 'end-2']);
     expect(onProtocolError).toHaveBeenCalledTimes(1);
     expect(socket.sent.some((raw) => JSON.parse(raw).type === 'client.resync')).toBe(true);
     transport.close();

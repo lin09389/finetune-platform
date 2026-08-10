@@ -165,16 +165,28 @@ def run_schema_migrations(db_path: str = APP_DB_PATH) -> dict[str, Any]:
         sql = file_path.read_text(encoding="utf-8")
         checksum = _sha256_text(sql)
 
-        # Check if already applied (read-only)
+        # Check if already applied (read-only). Compare source paths with
+        # case-normalization so the same checkout reached through different
+        # path spellings (e.g. ``C:\...`` vs ``c:\...`` on Windows) does not
+        # re-apply non-idempotent migrations.
+        file_path_key = os.path.normcase(str(file_path))
         with pool.get_readonly_connection() as conn:
-            existing = conn.execute(
+            candidates = conn.execute(
                 """
-                SELECT checksum, status FROM migration_runs
-                WHERE version = ? AND source_path = ? AND status = 'ok'
-                ORDER BY id DESC LIMIT 1
+                SELECT checksum, status, source_path FROM migration_runs
+                WHERE version = ? AND status = 'ok'
+                ORDER BY id DESC
                 """,
-                (version, str(file_path)),
-            ).fetchone()
+                (version,),
+            ).fetchall()
+        existing = next(
+            (
+                row
+                for row in candidates
+                if os.path.normcase(str(row["source_path"])) == file_path_key
+            ),
+            None,
+        )
         if existing:
             if existing["checksum"] != checksum:
                 message = f"Migration checksum mismatch for {file_path}"
