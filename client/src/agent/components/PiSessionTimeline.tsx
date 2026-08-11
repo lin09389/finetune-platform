@@ -13,6 +13,7 @@ import {
   StopOutlined,
   ToolOutlined,
   UserOutlined,
+  WarningOutlined,
 } from '@ant-design/icons';
 import { Button, Input, Segmented, Tag } from 'antd';
 import { memo, useMemo, useState } from 'react';
@@ -60,6 +61,8 @@ export interface PiTimelineEntry {
   readonly detail?: string;
   /** 短状态徽标（如“已批准”）。 */
   readonly badge?: string;
+  /** approval 条目的协议 part_id；与时间线渲染身份 id 严格分离。 */
+  readonly approvalPartId?: string;
 }
 
 export interface PiQueuedIntervention {
@@ -167,7 +170,9 @@ function ApprovalBlock({
   onApprove?: (partId: string, approved: boolean) => void;
 }) {
   const [decided, setDecided] = useState<boolean | null>(null);
+  const [submissionFailed, setSubmissionFailed] = useState(false);
   const title = entry.title.trim() || '等待审批';
+  const approvalPartId = entry.approvalPartId?.trim() || null;
 
   if (entry.status === 'unknown') {
     return (
@@ -187,6 +192,15 @@ function ApprovalBlock({
     );
   }
 
+  if (!approvalPartId) {
+    return (
+      <div className={styles.approval}>
+        <strong>{title}</strong>
+        <span className={styles.approvalUnknown}>审批目标缺失，请等待状态恢复后再操作</span>
+      </div>
+    );
+  }
+
   if (decided !== null) {
     return (
       <div className={styles.approval}>
@@ -202,6 +216,11 @@ function ApprovalBlock({
     <div className={styles.approval}>
       <strong>{title}</strong>
       {entry.detail ? <p className={styles.approvalDetail}>{entry.detail}</p> : null}
+      {submissionFailed ? (
+        <span className={styles.approvalUnknown} role="alert">
+          审批决定未能提交，请重试
+        </span>
+      ) : null}
       {onApprove ? (
         <div className={styles.approvalActions}>
           <Button
@@ -210,8 +229,13 @@ function ApprovalBlock({
             disabled={busy}
             onClick={() => {
               if (busy) return;
-              setDecided(true);
-              onApprove(entry.id, true);
+              try {
+                onApprove(approvalPartId, true);
+                setSubmissionFailed(false);
+                setDecided(true);
+              } catch {
+                setSubmissionFailed(true);
+              }
             }}
           >
             批准
@@ -222,8 +246,13 @@ function ApprovalBlock({
             disabled={busy}
             onClick={() => {
               if (busy) return;
-              setDecided(false);
-              onApprove(entry.id, false);
+              try {
+                onApprove(approvalPartId, false);
+                setSubmissionFailed(false);
+                setDecided(false);
+              } catch {
+                setSubmissionFailed(true);
+              }
             }}
           >
             拒绝
@@ -271,6 +300,19 @@ const TimelineRow = memo(function TimelineRow({
     </li>
   );
 });
+
+const TERMINAL_LABELS: Record<PiTerminalSummary['status'], string> = {
+  completed: '会话已完成',
+  failed: '会话执行失败',
+  cancelled: '会话已取消',
+  closed: '会话已关闭',
+};
+
+function terminalIcon(status: PiTerminalSummary['status']) {
+  if (status === 'completed') return <CheckCircleOutlined aria-hidden />;
+  if (status === 'failed') return <WarningOutlined aria-hidden />;
+  return <StopOutlined aria-hidden />;
+}
 
 function QueueGroup({
   group,
@@ -333,9 +375,10 @@ export default function PiSessionTimeline({
 
   const [mode, setMode] = useState<'steering' | 'follow_up'>('steering');
   const [draft, setDraft] = useState('');
+  const effectiveCommandsDisabled = commandsDisabled || terminal !== null;
   const activeHandler = mode === 'steering' ? onSteer : onFollowUp;
   const modeBusy = mode === 'steering' ? commandBusy?.steer : commandBusy?.followUp;
-  const submitDisabled = commandsDisabled || Boolean(modeBusy) || !activeHandler;
+  const submitDisabled = effectiveCommandsDisabled || Boolean(modeBusy) || !activeHandler;
 
   const submit = () => {
     const text = draft.trim();
@@ -363,7 +406,7 @@ export default function PiSessionTimeline({
               key={item.id}
               entry={item}
               maxDetailLength={maxDetailLength}
-              approvalBusy={approvalBusy}
+              approvalBusy={approvalBusy || effectiveCommandsDisabled}
               onApprove={onApprove}
             />
           ))}
@@ -393,9 +436,10 @@ export default function PiSessionTimeline({
       ) : null}
 
       {terminal ? (
-        <div className={styles.terminal} role="status">
-          <CheckCircleOutlined aria-hidden />
-          会话已结束{terminal.reasonLabel ? `：${terminal.reasonLabel}` : ''}
+        <div className={styles.terminal} role="status" data-terminal-status={terminal.status}>
+          {terminalIcon(terminal.status)}
+          {TERMINAL_LABELS[terminal.status]}
+          {terminal.reasonLabel ? `：${terminal.reasonLabel}` : ''}
         </div>
       ) : null}
 
@@ -404,7 +448,7 @@ export default function PiSessionTimeline({
           <Segmented
             size="small"
             value={mode}
-            disabled={commandsDisabled}
+            disabled={effectiveCommandsDisabled}
             onChange={(value) => setMode(value as 'steering' | 'follow_up')}
             options={[
               { value: 'steering', label: '插入引导' },
@@ -417,7 +461,7 @@ export default function PiSessionTimeline({
               aria-label="插入引导或追问"
               placeholder={mode === 'steering' ? '引导当前执行方向' : '排队一条追问'}
               value={draft}
-              disabled={commandsDisabled}
+              disabled={effectiveCommandsDisabled}
               maxLength={2_000}
               onChange={(event) => setDraft(event.target.value)}
               onPressEnter={submit}
@@ -429,9 +473,9 @@ export default function PiSessionTimeline({
               <Button
                 size="small"
                 danger
-                disabled={commandsDisabled || Boolean(commandBusy?.cancel)}
+                disabled={effectiveCommandsDisabled || Boolean(commandBusy?.cancel)}
                 onClick={() => {
-                  if (commandsDisabled || commandBusy?.cancel) return;
+                  if (effectiveCommandsDisabled || commandBusy?.cancel) return;
                   onCancel();
                 }}
               >

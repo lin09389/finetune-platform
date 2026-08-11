@@ -5,6 +5,7 @@ import PiSessionTimeline, { type PiTimelineEntry } from '../agent/components/PiS
 function approvalEntry(partial: Partial<PiTimelineEntry>): PiTimelineEntry {
   return {
     id: 'part-1',
+    approvalPartId: 'part-1',
     kind: 'approval',
     status: 'pending',
     title: '写入 src/login.tsx 前需要确认',
@@ -28,6 +29,18 @@ describe('Pi approval presentation', () => {
     expect(onApprove).toHaveBeenCalledWith('part-1', true);
   });
 
+  it('keeps the timeline row identity separate from the approval part id', () => {
+    const onApprove = vi.fn();
+    render(
+      <PiSessionTimeline
+        entries={[approvalEntry({ id: 'event-sequence-42', approvalPartId: 'part-9' })]}
+        onApprove={onApprove}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /批\s*准/ }));
+    expect(onApprove).toHaveBeenCalledWith('part-9', true);
+  });
+
   it('emits a rejection decision exactly once', () => {
     const onApprove = vi.fn();
     render(<PiSessionTimeline entries={[approvalEntry({})]} onApprove={onApprove} />);
@@ -44,6 +57,19 @@ describe('Pi approval presentation', () => {
     expect(screen.queryByRole('button', { name: /拒\s*绝/ })).not.toBeInTheDocument();
     expect(screen.getByText(/已提交审批决定/)).toBeInTheDocument();
     expect(onApprove).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps approval actions available when command submission throws', () => {
+    const onApprove = vi.fn(() => {
+      throw new Error('controller rejected command');
+    });
+    render(<PiSessionTimeline entries={[approvalEntry({})]} onApprove={onApprove} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /批\s*准/ }));
+
+    expect(screen.queryByText(/已提交审批决定/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /批\s*准/ })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /拒\s*绝/ })).toBeEnabled();
   });
 
   it('disables approval actions while busy so a submit cannot repeat', () => {
@@ -86,6 +112,18 @@ describe('Pi approval presentation', () => {
       />,
     );
     expect(screen.getByText(/审批状态未知/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /批\s*准/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /拒\s*绝/ })).not.toBeInTheDocument();
+  });
+
+  it('fails closed when a pending approval has no protocol part id', () => {
+    render(
+      <PiSessionTimeline
+        entries={[approvalEntry({ approvalPartId: undefined })]}
+        onApprove={() => undefined}
+      />,
+    );
+    expect(screen.getByText(/审批目标缺失/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /批\s*准/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /拒\s*绝/ })).not.toBeInTheDocument();
   });

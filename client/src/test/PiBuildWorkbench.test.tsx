@@ -98,8 +98,26 @@ describe('PiSessionTimeline', () => {
         onCancel={() => undefined}
       />,
     );
-    expect(screen.getByRole('status').textContent).toContain('会话已结束');
+    expect(screen.getByRole('status').textContent).toContain('会话已完成');
     expect(screen.queryByRole('button', { name: /批\s*准/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /发\s*送/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /停止当前任务/ })).toBeDisabled();
+  });
+
+  it('renders the actual terminal outcome instead of a generic success state', () => {
+    render(<PiSessionTimeline entries={[]} terminal={{ status: 'failed' }} />);
+    expect(screen.getByRole('status')).toHaveTextContent(/失败/);
+  });
+
+  it('disables commands directly from terminal state without a second caller flag', () => {
+    render(
+      <PiSessionTimeline
+        entries={[]}
+        terminal={{ status: 'cancelled' }}
+        onSteer={() => undefined}
+        onCancel={() => undefined}
+      />,
+    );
     expect(screen.getByRole('button', { name: /发\s*送/ })).toBeDisabled();
     expect(screen.getByRole('button', { name: /停止当前任务/ })).toBeDisabled();
   });
