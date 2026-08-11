@@ -93,13 +93,14 @@ function receipt(
   idempotencyKey: string,
   generation = 'generation-1',
   sessionId: string | null = 'session-1',
+  kind: PiClientCommandKind = 'prompt',
 ): PiClientFrame<PiClientReceiptPayload> {
   return frame(
     'server.receipt',
     {
       command_id: commandId,
       idempotency_key: idempotencyKey,
-      kind: 'prompt',
+      kind,
       state: 'completed',
       duplicate: false,
       result: { accepted: true },
@@ -460,6 +461,107 @@ describe('Pi Workbench connection controller', () => {
     expect(publicState).not.toContain(secret);
     expect(publicState).not.toContain('runtime_token');
     expect(controller.getState().connection.errorCode).toBe('ticket_unavailable');
+    controller.stop();
+  });
+
+  it('classifies ticket failures from the default transport without exposing the underlying error', async () => {
+    const secret = 'TOP-SECRET-DEFAULT-TICKET';
+    let ticketCalls = 0;
+    const controller = new PiWorkbenchController({
+      maxReconnectAttempts: 0,
+      ticketIssuer: async () => {
+        ticketCalls += 1;
+        throw new Error(`ticket=${secret} runtime_token=private`);
+      },
+      webSocketFactory: () => {
+        throw new Error('socket must not be constructed after ticket failure');
+      },
+    });
+
+    await controller.connect(scope);
+
+    const publicState = JSON.stringify(controller.getState());
+    expect(ticketCalls).toBe(1);
+    expect(publicState).not.toContain(secret);
+    expect(publicState).not.toContain('runtime_token');
+    expect(controller.getState().connection.errorCode).toBe('ticket_unavailable');
+    controller.stop();
+  });
+
+  it('fails closed on command identity drift without overwriting either alias', async () => {
+    const { controller, transports } = fixture();
+    await controller.connect(scope);
+    const transport = transports[0]!;
+    transport.emitSnapshot(snapshot(0));
+
+    const first = controller.sendCommand('prompt', { content: 'first' }, {
+      commandId: 'command-a',
+      idempotencyKey: 'idempotency-a',
+    });
+    expect(() => controller.sendCommand('prompt', { content: 'first' }, {
+      commandId: 'command-b',
+      idempotencyKey: 'idempotency-a',
+    })).toThrow();
+    expect(() => controller.sendCommand('prompt', { content: 'first' }, {
+      commandId: 'command-a',
+      idempotencyKey: 'idempotency-b',
+    })).toThrow();
+
+    const keyed = controller.sendCommand('prompt', { content: 'keyed' }, {
+      commandKey: 'logical-command',
+      commandId: 'command-c',
+      idempotencyKey: 'idempotency-c',
+    });
+    expect(() => controller.sendCommand('prompt', { content: 'keyed' }, {
+      commandKey: 'logical-command',
+      commandId: 'command-d',
+      idempotencyKey: 'idempotency-c',
+    })).toThrow();
+
+    expect(controller.sendCommand('prompt', { content: 'first' }, {
+      commandId: first.commandId,
+      idempotencyKey: first.idempotencyKey,
+    })).toEqual(first);
+    expect(controller.sendCommand('prompt', { content: 'keyed' }, {
+      commandId: keyed.commandId,
+      idempotencyKey: keyed.idempotencyKey,
+    })).toEqual(keyed);
+    expect(new Set(transport.commands.map(({ commandId, idempotencyKey }) => `${commandId}:${idempotencyKey}`))).toHaveLength(2);
+    controller.stop();
+  });
+
+  it('drops an unknown creation receipt before it enters public runtime state', async () => {
+    const { controller, transports } = fixture();
+    await controller.connect(scope);
+    transports[0]!.emitReceipt(receipt(
+      'unknown-command',
+      'unknown-idempotency',
+      'generation-1',
+      'session-created',
+      'session.create',
+    ));
+
+    expect(controller.getState().runtime.receipts).toHaveLength(0);
+    expect(controller.getState().runtime.generation).toBeNull();
+    controller.stop();
+  });
+
+  it('drops receipts whose command identity or kind drifts from the local command', async () => {
+    const { controller, transports } = fixture();
+    await controller.connect(scope);
+    const transport = transports[0]!;
+    transport.emitSnapshot(snapshot(0));
+    const identity = controller.sendCommand('prompt', { content: 'known' }, {
+      commandId: 'known-command',
+      idempotencyKey: 'known-idempotency',
+    });
+
+    transport.emitReceipt(receipt(identity.commandId, 'drifted-idempotency'));
+    transport.emitReceipt(receipt(identity.commandId, identity.idempotencyKey, 'generation-1', 'session-1', 'approval'));
+    expect(controller.getState().runtime.receipts).toHaveLength(0);
+
+    transport.emitReceipt(receipt(identity.commandId, identity.idempotencyKey));
+    expect(controller.getState().runtime.receipts).toHaveLength(1);
     controller.stop();
   });
 });

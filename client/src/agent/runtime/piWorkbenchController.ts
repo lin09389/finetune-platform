@@ -42,6 +42,8 @@ export interface PiWorkbenchTimerScheduler {
 export interface PiWorkbenchTransport {
   /** Existing PiClientTransport already sends the invalid-frame resync itself. */
   protocolErrorResyncHandled?: boolean;
+  /** A transport may classify a failure without exposing its underlying error. */
+  connectionErrorCode?: 'ticket_unavailable' | 'transport_error' | null;
   connect(): Promise<void>;
   close(): void;
   sendCommand(
@@ -189,7 +191,14 @@ class DefaultPiWorkbenchTransport implements PiWorkbenchTransport {
   private disposed = false;
   readonly protocolErrorResyncHandled = true;
 
-  constructor(private readonly inner: PiClientTransport) {}
+  constructor(
+    private readonly inner: PiClientTransport,
+    private readonly getConnectionErrorCode: () => 'ticket_unavailable' | null,
+  ) {}
+
+  get connectionErrorCode(): 'ticket_unavailable' | null {
+    return this.getConnectionErrorCode();
+  }
 
   async connect(): Promise<void> {
     await this.inner.connect();
@@ -219,15 +228,26 @@ class DefaultPiWorkbenchTransport implements PiWorkbenchTransport {
 }
 
 export const defaultPiWorkbenchTransportFactory: PiWorkbenchTransportFactory = (options) => {
+  let ticketUnavailable = false;
   const transport = new PiClientTransport({
     ticket: options.ticket,
     clientId: options.clientId,
     handlers: options.handlers,
-    ticketIssuer: options.ticketIssuer,
+    ticketIssuer: async (request) => {
+      try {
+        return await options.ticketIssuer(request);
+      } catch (error) {
+        ticketUnavailable = true;
+        throw error;
+      }
+    },
     maxReconnectAttempts: 0,
     ...(options.webSocketFactory ? { webSocketFactory: options.webSocketFactory } : {}),
   });
-  return new DefaultPiWorkbenchTransport(transport);
+  return new DefaultPiWorkbenchTransport(
+    transport,
+    () => (ticketUnavailable ? 'ticket_unavailable' : null),
+  );
 };
 
 export class PiWorkbenchController {
@@ -244,7 +264,8 @@ export class PiWorkbenchController {
   private readonly maxReconnectAttempts: number;
   private readonly listeners = new Set<PiWorkbenchStateListener>();
   private readonly commands = new Map<string, CommandRecord>();
-  private readonly identityToCommandKey = new Map<string, string>();
+  private readonly commandIdToCommandKey = new Map<string, string>();
+  private readonly idempotencyKeyToCommandKey = new Map<string, string>();
   private state: PiWorkbenchControllerState = initialState();
   private scope: PiWorkbenchScope | null = null;
   private activeTransport: ActiveTransport | null = null;
@@ -302,7 +323,8 @@ export class PiWorkbenchController {
     this.stopped = false;
     this.reconnectAttempt = 0;
     this.commands.clear();
-    this.identityToCommandKey.clear();
+    this.commandIdToCommandKey.clear();
+    this.idempotencyKeyToCommandKey.clear();
     this.state = initialState();
     this.emit();
     return this.connect();
@@ -333,12 +355,17 @@ export class PiWorkbenchController {
   ): PiClientCommandIdentity {
     const commandKey = options.commandKey ?? options.commandId ?? options.idempotencyKey
       ?? this.idGenerator('command-key');
-    const existing = this.commands.get(commandKey)
-      ?? this.commandByIdentity(options.commandId, options.idempotencyKey);
+    const existingByCommandKey = this.commands.get(commandKey);
+    const existingByIdentity = this.commandByIdentity(options.commandId, options.idempotencyKey);
+    if (
+      existingByCommandKey && existingByIdentity
+      && existingByCommandKey.commandKey !== existingByIdentity.commandKey
+    ) {
+      throw new Error('command identity conflict');
+    }
+    const existing = existingByCommandKey ?? existingByIdentity;
     if (existing) {
-      if (existing.kind !== kind || stableJson(existing.data) !== stableJson(data)) {
-        throw new Error('command payload conflict');
-      }
+      this.assertCommandMatches(existing, kind, data, options);
       if (!existing.receipt) this.sendRecord(existing);
       return existing.identity;
     }
@@ -346,12 +373,11 @@ export class PiWorkbenchController {
       commandId: options.commandId ?? this.idGenerator('command'),
       idempotencyKey: options.idempotencyKey ?? this.idGenerator('idempotency'),
     };
-    const identityConflict = this.commandByIdentity(identity.commandId, identity.idempotencyKey);
-    if (identityConflict) {
-      if (identityConflict.kind !== kind || stableJson(identityConflict.data) !== stableJson(data)) {
-        throw new Error('command payload conflict');
-      }
-      return identityConflict.identity;
+    if (
+      this.commandByCommandId(identity.commandId)
+      || this.commandByIdempotencyKey(identity.idempotencyKey)
+    ) {
+      throw new Error('command identity conflict');
     }
     const record: CommandRecord = {
       commandKey,
@@ -361,8 +387,8 @@ export class PiWorkbenchController {
       receipt: null,
     };
     this.commands.set(commandKey, record);
-    this.identityToCommandKey.set(identity.commandId, commandKey);
-    this.identityToCommandKey.set(identity.idempotencyKey, commandKey);
+    this.commandIdToCommandKey.set(identity.commandId, commandKey);
+    this.idempotencyKeyToCommandKey.set(identity.idempotencyKey, commandKey);
     this.sendRecord(record);
     return identity;
   }
@@ -475,7 +501,11 @@ export class PiWorkbenchController {
       return;
     }
     if (status === 'error') {
-      this.setConnection({ status: 'error', attempt, errorCode: 'transport_error' });
+      this.setConnection({
+        status: 'error',
+        attempt,
+        errorCode: this.activeTransport?.transport.connectionErrorCode ?? 'transport_error',
+      });
       this.closeActiveTransport();
       this.connectPromise = null;
       this.scheduleReconnect(this.scopeEpoch);
@@ -496,12 +526,11 @@ export class PiWorkbenchController {
   }
 
   private onReceipt(token: number, frame: PiClientFrame<PiClientReceiptPayload>): void {
+    const record = this.commandForReceipt(frame.payload);
+    if (!record) return;
     const transition = this.onFrame(token, { type: 'receipt_received', frame });
     if (!transition || (transition.outcome.disposition !== 'applied' && transition.outcome.disposition !== 'duplicate')) return;
-    const commandKey = this.identityToCommandKey.get(frame.payload.command_id)
-      ?? this.identityToCommandKey.get(frame.payload.idempotency_key);
-    const record = commandKey ? this.commands.get(commandKey) : undefined;
-    if (record) record.receipt = clone(frame.payload);
+    record.receipt = clone(frame.payload);
   }
 
   private onBackpressure(token: number, frame: PiClientBackpressureFrame): void {
@@ -614,15 +643,71 @@ export class PiWorkbenchController {
   }
 
   private commandByIdentity(commandId?: string, idempotencyKey?: string): CommandRecord | undefined {
-    const key = commandId ? this.identityToCommandKey.get(commandId)
-      : idempotencyKey ? this.identityToCommandKey.get(idempotencyKey) : undefined;
-    return key ? this.commands.get(key) : undefined;
+    const byCommandId = this.commandByCommandId(commandId);
+    const byIdempotencyKey = this.commandByIdempotencyKey(idempotencyKey);
+    if (
+      byCommandId && byIdempotencyKey
+      && byCommandId.commandKey !== byIdempotencyKey.commandKey
+    ) {
+      throw new Error('command identity conflict');
+    }
+    return byCommandId ?? byIdempotencyKey;
+  }
+
+  private commandByCommandId(commandId?: string): CommandRecord | undefined {
+    if (commandId === undefined) return undefined;
+    const commandKey = this.commandIdToCommandKey.get(commandId);
+    return commandKey === undefined ? undefined : this.commands.get(commandKey);
+  }
+
+  private commandByIdempotencyKey(idempotencyKey?: string): CommandRecord | undefined {
+    if (idempotencyKey === undefined) return undefined;
+    const commandKey = this.idempotencyKeyToCommandKey.get(idempotencyKey);
+    return commandKey === undefined ? undefined : this.commands.get(commandKey);
+  }
+
+  private assertCommandMatches(
+    record: CommandRecord,
+    kind: PiClientCommandKind,
+    data: Record<string, unknown>,
+    options: PiWorkbenchCommandOptions,
+  ): void {
+    if (
+      record.kind !== kind
+      || stableJson(record.data) !== stableJson(data)
+      || (options.commandId !== undefined && options.commandId !== record.identity.commandId)
+      || (
+        options.idempotencyKey !== undefined
+        && options.idempotencyKey !== record.identity.idempotencyKey
+      )
+    ) {
+      throw new Error('command identity conflict');
+    }
+  }
+
+  private commandForReceipt(receipt: PiClientReceiptPayload): CommandRecord | undefined {
+    const byCommandId = this.commandByCommandId(receipt.command_id);
+    const byIdempotencyKey = this.commandByIdempotencyKey(receipt.idempotency_key);
+    if (
+      !byCommandId
+      || !byIdempotencyKey
+      || byCommandId.commandKey !== byIdempotencyKey.commandKey
+      || byCommandId.identity.commandId !== receipt.command_id
+      || byIdempotencyKey.identity.idempotencyKey !== receipt.idempotency_key
+      || byCommandId.kind !== receipt.kind
+    ) {
+      return undefined;
+    }
+    return byCommandId;
   }
 
   private scheduleReconnect(epoch: number): void {
     if (this.stopped || epoch !== this.scopeEpoch || this.reconnectTimer !== null) return;
     if (this.reconnectAttempt >= this.maxReconnectAttempts) {
-      this.setConnection({ status: 'closed', errorCode: 'transport_error' });
+      this.setConnection({
+        status: 'closed',
+        errorCode: this.state.connection.errorCode ?? 'transport_error',
+      });
       return;
     }
     const delay = Math.min(
