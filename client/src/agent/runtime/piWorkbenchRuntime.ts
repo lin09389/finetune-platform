@@ -6,7 +6,12 @@ import type {
   PiClientSnapshotPayload,
 } from '../protocol/piClientProtocol';
 
-export type PiWorkbenchRuntimePhase = 'awaiting_snapshot' | 'live' | 'resyncing' | 'terminal';
+export type PiWorkbenchRuntimePhase =
+  | 'awaiting_snapshot'
+  | 'live'
+  | 'resyncing'
+  | 'terminal'
+  | 'failed';
 
 export type PiWorkbenchResyncReason =
   | 'initial'
@@ -22,7 +27,8 @@ export type PiWorkbenchRuntimeSource =
   | 'snapshot'
   | 'events'
   | 'receipt'
-  | 'terminal';
+  | 'terminal'
+  | 'recovery';
 
 export type PiWorkbenchRuntimeReason =
   | 'snapshot_required'
@@ -35,6 +41,8 @@ export type PiWorkbenchRuntimeReason =
   | 'terminal_cursor_invalid'
   | 'receipt_identity_conflict'
   | 'terminal_conflict'
+  | 'backpressure'
+  | 'failed_state'
   | 'stale_generation'
   | 'scope_mismatch';
 
@@ -51,6 +59,18 @@ export interface PiWorkbenchTerminalState extends Record<string, unknown> {
   final_sequence: number;
 }
 
+export interface PiClientBackpressurePayload extends Record<string, unknown> {
+  code: 'slow_consumer' | 'queue_overflow';
+  acknowledged_sequence: number;
+  max_unacknowledged: number;
+  retryable: boolean;
+}
+
+export interface PiWorkbenchFailureState extends Record<string, unknown> {
+  code: 'non_retryable_backpressure';
+  retryable: false;
+}
+
 export interface PiWorkbenchRuntimeState {
   generation: string | null;
   sessionId: string | null;
@@ -65,6 +85,8 @@ export interface PiWorkbenchRuntimeState {
   events: PiClientEvent[];
   receipts: PiClientReceiptPayload[];
   terminal: PiWorkbenchTerminalState | null;
+  backpressure: PiClientBackpressurePayload | null;
+  failure: PiWorkbenchFailureState | null;
   resync: PiWorkbenchResyncRequest | null;
   /** Current-generation event/batch identities used for idempotent replay. */
   eventDigests: Record<string, string>;
@@ -90,6 +112,7 @@ export interface PiWorkbenchRuntimeTransition {
 
 export type PiClientTerminalPayload = PiWorkbenchTerminalState;
 export type PiClientTerminalFrame = PiClientFrame<PiClientTerminalPayload>;
+export type PiClientBackpressureFrame = PiClientFrame<PiClientBackpressurePayload>;
 
 export type PiWorkbenchRuntimeAction =
   | {
@@ -113,6 +136,14 @@ export type PiWorkbenchRuntimeAction =
   | {
       type: 'terminal_received';
       frame: PiClientTerminalFrame;
+    }
+  | {
+      type: 'backpressure_received';
+      frame: PiClientBackpressureFrame;
+    }
+  | {
+      type: 'resync_requested';
+      reason: PiWorkbenchResyncReason;
     };
 
 export const initialPiWorkbenchRuntimeState: PiWorkbenchRuntimeState = {
@@ -127,6 +158,8 @@ export const initialPiWorkbenchRuntimeState: PiWorkbenchRuntimeState = {
   events: [],
   receipts: [],
   terminal: null,
+  backpressure: null,
+  failure: null,
   resync: null,
   eventDigests: {},
   batchDigests: {},
@@ -264,6 +297,8 @@ function applySocketGeneration(
     events: [],
     receipts: sameSessionScope ? state.receipts : [],
     terminal: null,
+    backpressure: null,
+    failure: null,
     resync: {
       reason: 'initial',
       cursor: -1,
@@ -281,6 +316,9 @@ function applySnapshot(
 ): PiWorkbenchRuntimeTransition {
   const scoped = frameScope(state, frame, 'snapshot');
   if (scoped) return scoped;
+  if (state.phase === 'failed') {
+    return transition(state, 'snapshot', 'rejected', { reason: 'failed_state' });
+  }
   const sequence = frame.payload.sequence;
   if (!Number.isSafeInteger(sequence) || sequence < -1) {
     const nextState = resyncState(state, 'invalid_cursor');
@@ -312,6 +350,8 @@ function applySnapshot(
     projectionDigest: frame.payload.state_digest,
     events: [],
     terminal: null,
+    backpressure: null,
+    failure: null,
     resync: null,
     eventDigests: {},
     batchDigests: {},
@@ -328,6 +368,9 @@ function applyEvents(
 ): PiWorkbenchRuntimeTransition {
   const scoped = frameScope(state, frame, 'events');
   if (scoped) return scoped;
+  if (state.phase === 'failed') {
+    return transition(state, 'events', 'rejected', { reason: 'failed_state' });
+  }
   if (
     !state.snapshotApplied ||
     state.phase === 'awaiting_snapshot' ||
@@ -403,6 +446,9 @@ function applyReceipt(
 ): PiWorkbenchRuntimeTransition {
   const scoped = frameScope(state, frame, 'receipt');
   if (scoped) return scoped;
+  if (state.phase === 'failed') {
+    return transition(state, 'receipt', 'rejected', { reason: 'failed_state' });
+  }
   const receipt = frame.payload;
   const sameCommand = state.receipts.find((item) => item.command_id === receipt.command_id);
   const sameIdempotency = state.receipts.find(
@@ -417,11 +463,51 @@ function applyReceipt(
   const nextState: PiWorkbenchRuntimeState = {
     ...state,
     generation: state.generation ?? frame.generation,
-    sessionId: state.sessionId ?? frame.session_id,
+    // A creation-intent connection is allowed to bind its Session only from
+    // the first authoritative snapshot. A receipt is not authoritative state.
+    sessionId: state.sessionId,
     workspaceId: state.workspaceId ?? frame.workspace_id,
     receipts: [...state.receipts, clone(receipt)],
+    backpressure: state.backpressure,
+    failure: state.failure,
   };
   return transition(nextState, 'receipt', 'applied');
+}
+
+function applyBackpressure(
+  state: PiWorkbenchRuntimeState,
+  frame: PiClientBackpressureFrame,
+): PiWorkbenchRuntimeTransition {
+  const scoped = frameScope(state, frame, 'recovery');
+  if (scoped) return scoped;
+  const backpressure = clone(frame.payload);
+  if (!backpressure.retryable) {
+    const nextState: PiWorkbenchRuntimeState = {
+      ...state,
+      phase: 'failed',
+      snapshotApplied: false,
+      backpressure,
+      failure: { code: 'non_retryable_backpressure', retryable: false },
+      resync: null,
+    };
+    return transition(nextState, 'recovery', 'applied', { reason: 'backpressure' });
+  }
+  const nextState: PiWorkbenchRuntimeState = {
+    ...resyncState(state, 'queue_overflow'),
+    backpressure,
+    failure: null,
+  };
+  return transition(nextState, 'recovery', 'applied', {
+    reason: 'backpressure',
+    resync: 'queue_overflow',
+  });
+}
+
+function applyResyncRequest(
+  state: PiWorkbenchRuntimeState,
+  reason: PiWorkbenchResyncReason,
+): PiWorkbenchRuntimeTransition {
+  return transition(resyncState(state, reason), 'recovery', 'applied', { resync: reason });
 }
 
 function applyTerminal(
@@ -430,6 +516,9 @@ function applyTerminal(
 ): PiWorkbenchRuntimeTransition {
   const scoped = frameScope(state, frame, 'terminal');
   if (scoped) return scoped;
+  if (state.phase === 'failed') {
+    return transition(state, 'terminal', 'rejected', { reason: 'failed_state' });
+  }
   const terminal = frame.payload;
   if (
     !state.snapshotApplied ||
@@ -494,6 +583,10 @@ export function piWorkbenchRuntimeReducer(
       return applyReceipt(state, action.frame);
     case 'terminal_received':
       return applyTerminal(state, action.frame);
+    case 'backpressure_received':
+      return applyBackpressure(state, action.frame);
+    case 'resync_requested':
+      return applyResyncRequest(state, action.reason);
   }
 }
 

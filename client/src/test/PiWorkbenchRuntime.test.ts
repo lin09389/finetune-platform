@@ -9,6 +9,7 @@ import type {
 import {
   initialPiWorkbenchRuntimeState,
   piWorkbenchRuntimeReducer,
+  type PiClientBackpressurePayload,
   type PiClientTerminalPayload,
   type PiWorkbenchRuntimeAction,
   type PiWorkbenchRuntimeState,
@@ -135,6 +136,24 @@ function terminal(
     generation,
     sessionId,
     workspaceId,
+  );
+}
+
+function backpressure(
+  retryable: boolean,
+  generation = 'generation-1',
+  sessionId: string | null = 'session-1',
+): PiClientFrame<PiClientBackpressurePayload> {
+  return frame(
+    'server.backpressure',
+    {
+      code: 'queue_overflow',
+      acknowledged_sequence: 0,
+      max_unacknowledged: 64,
+      retryable,
+    },
+    generation,
+    sessionId,
   );
 }
 
@@ -465,6 +484,59 @@ describe('Pi Workbench runtime state kernel', () => {
       reason: 'receipt_identity_conflict',
       acknowledge: false,
     });
+  });
+
+  it('does not bind a creation-intent session from a receipt before the first snapshot', () => {
+    const creationIntent = reduce(initialPiWorkbenchRuntimeState, {
+      type: 'socket_generation',
+      generation: 'generation-create',
+      sessionId: null,
+      workspaceId: 'workspace-1',
+    });
+    const received = reduce(creationIntent.state, {
+      type: 'receipt_received',
+      frame: receipt('create-command', 'create-idempotency', 'generation-create', 'session-created'),
+    });
+
+    expect(received.outcome.disposition).toBe('applied');
+    expect(received.state.sessionId).toBeNull();
+    expect(received.state.snapshotApplied).toBe(false);
+  });
+
+  it('freezes on retryable backpressure and fails closed on non-retryable backpressure', () => {
+    const live = reduce(connected(), { type: 'snapshot_received', frame: snapshot(0) });
+    const recoverable = reduce(live.state, {
+      type: 'backpressure_received',
+      frame: backpressure(true),
+    });
+    const blocked = reduce(recoverable.state, {
+      type: 'events_received',
+      frame: events(1),
+    });
+    const resumed = reduce(recoverable.state, {
+      type: 'snapshot_received',
+      frame: snapshot(2, { status: 'recovered' }, DIGEST_D),
+    });
+    const failed = reduce(live.state, {
+      type: 'backpressure_received',
+      frame: backpressure(false),
+    });
+    const failedEvents = reduce(failed.state, {
+      type: 'events_received',
+      frame: events(1),
+    });
+
+    expect(recoverable.outcome).toMatchObject({
+      disposition: 'applied',
+      acknowledge: false,
+      resync: 'queue_overflow',
+      reason: 'backpressure',
+    });
+    expect(recoverable.state.phase).toBe('resyncing');
+    expect(blocked.outcome).toMatchObject({ disposition: 'rejected', acknowledge: false });
+    expect(resumed.state).toMatchObject({ phase: 'live', snapshotApplied: true, cursor: 2 });
+    expect(failed.state.phase).toBe('failed');
+    expect(failedEvents.outcome).toMatchObject({ disposition: 'rejected', acknowledge: false });
   });
 
   it('enters terminal state and rejects late incremental batches without regressing the cursor', () => {
