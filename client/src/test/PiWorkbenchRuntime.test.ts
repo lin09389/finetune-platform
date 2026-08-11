@@ -1,0 +1,321 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  PiClientEvent,
+  PiClientEventsPayload,
+  PiClientFrame,
+  PiClientReceiptPayload,
+  PiClientSnapshotPayload,
+} from '../agent/protocol/piClientProtocol';
+import {
+  initialPiWorkbenchRuntimeState,
+  piWorkbenchRuntimeReducer,
+  type PiWorkbenchRuntimeAction,
+  type PiWorkbenchRuntimeState,
+} from '../agent/runtime/piWorkbenchRuntime';
+
+const DIGEST_A = 'a'.repeat(64);
+const DIGEST_B = 'b'.repeat(64);
+const DIGEST_C = 'c'.repeat(64);
+const DIGEST_D = 'd'.repeat(64);
+
+function frame<TPayload extends Record<string, unknown>>(
+  type: PiClientFrame<TPayload>['type'],
+  payload: TPayload,
+  generation = 'generation-1',
+): PiClientFrame<TPayload> {
+  return {
+    schema_version: 'agent.client.v2',
+    type,
+    frame_id: `${type}-${generation}`,
+    generation,
+    session_id: 'session-1',
+    workspace_id: 'workspace-1',
+    sent_at: '2026-08-11T01:02:03Z',
+    payload,
+  };
+}
+
+function snapshot(
+  sequence: number,
+  state: Record<string, unknown> = { status: 'running' },
+  stateDigest = DIGEST_A,
+  generation = 'generation-1',
+): PiClientFrame<PiClientSnapshotPayload> {
+  return frame(
+    'server.snapshot',
+    {
+      sequence,
+      projection_schema_version: 'agent.pi.workbench.projection.v1',
+      state,
+      state_digest: stateDigest,
+    },
+    generation,
+  );
+}
+
+function event(sequence: number): PiClientEvent {
+  return {
+    sequence,
+    event_type: sequence === 1 ? 'turn.started' : 'turn.progress',
+    message: `event-${sequence}`,
+    payload: { sequence },
+    payload_digest: DIGEST_B,
+    projection_sequence: sequence,
+  };
+}
+
+function events(
+  fromSequence: number,
+  toSequence = fromSequence,
+  projectionDigest = DIGEST_C,
+  generation = 'generation-1',
+): PiClientFrame<PiClientEventsPayload> {
+  return frame(
+    'server.events',
+    {
+      from_sequence: fromSequence,
+      to_sequence: toSequence,
+      projection_digest: projectionDigest,
+      events: Array.from({ length: toSequence - fromSequence + 1 }, (_, offset) =>
+        event(fromSequence + offset),
+      ),
+    },
+    generation,
+  );
+}
+
+function receipt(
+  commandId = 'command-1',
+  idempotencyKey = 'idempotency-1',
+  generation = 'generation-1',
+): PiClientFrame<PiClientReceiptPayload> {
+  return frame(
+    'server.receipt',
+    {
+      command_id: commandId,
+      idempotency_key: idempotencyKey,
+      kind: 'prompt',
+      state: 'completed',
+      duplicate: false,
+      result: { status: 'running' },
+    },
+    generation,
+  );
+}
+
+function reduce(state: PiWorkbenchRuntimeState, action: PiWorkbenchRuntimeAction) {
+  return piWorkbenchRuntimeReducer(state, action);
+}
+
+function connected(
+  state = initialPiWorkbenchRuntimeState,
+  generation = 'generation-1',
+): PiWorkbenchRuntimeState {
+  return reduce(state, {
+    type: 'socket_generation',
+    generation,
+    sessionId: 'session-1',
+    workspaceId: 'workspace-1',
+  }).state;
+}
+
+describe('Pi Workbench runtime state kernel', () => {
+  it('rejects incremental events before an authoritative snapshot and makes ACK unsafe', () => {
+    const result = reduce(connected(), { type: 'events_received', frame: events(0) });
+
+    expect(result.outcome).toMatchObject({
+      disposition: 'rejected',
+      reason: 'snapshot_required',
+      acknowledge: false,
+      resync: 'initial',
+      resyncRequest: { reason: 'initial', cursor: -1, projectionDigest: null },
+    });
+    expect(result.state.cursor).toBe(-1);
+    expect(result.state.events).toEqual([]);
+  });
+
+  it('commits a snapshot, then applies one ordered batch and returns its ACK cursor', () => {
+    const loaded = reduce(connected(), {
+      type: 'snapshot_received',
+      frame: snapshot(0, { status: 'running', goal: { title: 'Build' } }, DIGEST_A),
+    });
+    const applied = reduce(loaded.state, {
+      type: 'events_received',
+      frame: events(1, 2, DIGEST_C),
+    });
+
+    expect(loaded.outcome).toMatchObject({
+      disposition: 'applied',
+      acknowledge: true,
+      ackThroughSequence: 0,
+    });
+    expect(applied.outcome).toMatchObject({
+      disposition: 'applied',
+      acknowledge: true,
+      ackThroughSequence: 2,
+    });
+    expect(applied.state.snapshotApplied).toBe(true);
+    expect(applied.state.cursor).toBe(2);
+    expect(applied.state.projectionDigest).toBe(DIGEST_C);
+    expect(applied.state.projection).toEqual({ status: 'running', goal: { title: 'Build' } });
+    expect(applied.state.events.map((item) => item.sequence)).toEqual([1, 2]);
+  });
+
+  it('deduplicates an already committed batch but resyncs on a digest conflict without ACK', () => {
+    const baseline = reduce(connected(), { type: 'snapshot_received', frame: snapshot(0) });
+    const first = reduce(baseline.state, {
+      type: 'events_received',
+      frame: events(1, 1, DIGEST_C),
+    });
+    const duplicate = reduce(first.state, {
+      type: 'events_received',
+      frame: events(1, 1, DIGEST_C),
+    });
+    const conflicting = reduce(first.state, {
+      type: 'events_received',
+      frame: events(1, 1, DIGEST_D),
+    });
+
+    expect(duplicate.outcome).toMatchObject({
+      disposition: 'duplicate',
+      acknowledge: true,
+      ackThroughSequence: 1,
+    });
+    expect(duplicate.state).toEqual(first.state);
+    expect(conflicting.outcome).toMatchObject({
+      disposition: 'rejected',
+      reason: 'digest_mismatch',
+      acknowledge: false,
+      resync: 'digest_mismatch',
+      resyncRequest: { reason: 'digest_mismatch', cursor: 1, projectionDigest: DIGEST_C },
+    });
+    expect(conflicting.state.cursor).toBe(1);
+    expect(conflicting.state.phase).toBe('resyncing');
+  });
+
+  it('rejects a sequence gap, freezes incremental application, and resumes only after resync snapshot', () => {
+    const baseline = reduce(connected(), { type: 'snapshot_received', frame: snapshot(0) });
+    const gap = reduce(baseline.state, { type: 'events_received', frame: events(2) });
+    const blocked = reduce(gap.state, { type: 'events_received', frame: events(1) });
+    const resynced = reduce(gap.state, {
+      type: 'snapshot_received',
+      frame: snapshot(4, { status: 'waiting_approval' }, DIGEST_D),
+    });
+    const resumed = reduce(resynced.state, {
+      type: 'events_received',
+      frame: events(5, 5, DIGEST_C),
+    });
+
+    expect(gap.outcome).toMatchObject({
+      disposition: 'rejected',
+      reason: 'sequence_gap',
+      acknowledge: false,
+      resync: 'gap',
+      resyncRequest: { reason: 'gap', cursor: 0, projectionDigest: DIGEST_A },
+    });
+    expect(blocked.outcome).toMatchObject({ disposition: 'rejected', acknowledge: false });
+    expect(blocked.state.cursor).toBe(0);
+    expect(resynced.state).toMatchObject({
+      phase: 'live',
+      snapshotApplied: true,
+      cursor: 4,
+      projectionDigest: DIGEST_D,
+      projection: { status: 'waiting_approval' },
+      events: [],
+      resync: null,
+    });
+    expect(resumed.state.cursor).toBe(5);
+  });
+
+  it('ignores stale socket generations and requires a fresh snapshot for the new generation', () => {
+    const firstGeneration = reduce(connected(), { type: 'snapshot_received', frame: snapshot(0) });
+    const secondGeneration = reduce(firstGeneration.state, {
+      type: 'socket_generation',
+      generation: 'generation-2',
+      sessionId: 'session-1',
+      workspaceId: 'workspace-1',
+    });
+    const stale = reduce(secondGeneration.state, {
+      type: 'events_received',
+      frame: events(1, 1, DIGEST_C, 'generation-1'),
+    });
+    const premature = reduce(secondGeneration.state, {
+      type: 'events_received',
+      frame: events(1, 1, DIGEST_C, 'generation-2'),
+    });
+    const current = reduce(secondGeneration.state, {
+      type: 'snapshot_received',
+      frame: snapshot(0, { status: 'reconnected' }, DIGEST_D, 'generation-2'),
+    });
+
+    expect(stale.outcome).toMatchObject({
+      disposition: 'ignored',
+      reason: 'stale_generation',
+      acknowledge: false,
+    });
+    expect(stale.state).toEqual(secondGeneration.state);
+    expect(premature.outcome).toMatchObject({
+      disposition: 'rejected',
+      reason: 'snapshot_required',
+      acknowledge: false,
+    });
+    expect(current.state.generation).toBe('generation-2');
+    expect(current.state.projection).toEqual({ status: 'reconnected' });
+  });
+
+  it('deduplicates command receipts and rejects identity conflicts', () => {
+    const baseline = connected();
+    const first = reduce(baseline, { type: 'receipt_received', frame: receipt() });
+    const duplicate = reduce(first.state, { type: 'receipt_received', frame: receipt() });
+    const conflict = reduce(first.state, {
+      type: 'receipt_received',
+      frame: receipt('command-1', 'different-idempotency'),
+    });
+
+    expect(first.state.receipts).toHaveLength(1);
+    expect(duplicate.outcome).toMatchObject({ disposition: 'duplicate', acknowledge: false });
+    expect(duplicate.state).toEqual(first.state);
+    expect(conflict.outcome).toMatchObject({
+      disposition: 'rejected',
+      reason: 'receipt_identity_conflict',
+      acknowledge: false,
+    });
+  });
+
+  it('enters terminal state and rejects late incremental batches without regressing the cursor', () => {
+    const baseline = reduce(connected(), { type: 'snapshot_received', frame: snapshot(0) });
+    const terminal = reduce(baseline.state, {
+      type: 'terminal_received',
+      frame: frame('server.terminal', {
+        status: 'completed',
+        reason_code: 'turn_completed',
+        retryable: false,
+        final_sequence: 0,
+      }),
+    });
+    const late = reduce(terminal.state, { type: 'events_received', frame: events(1) });
+    const duplicateTerminal = reduce(terminal.state, {
+      type: 'terminal_received',
+      frame: frame('server.terminal', {
+        status: 'completed',
+        reason_code: 'turn_completed',
+        retryable: false,
+        final_sequence: 0,
+      }),
+    });
+
+    expect(terminal.outcome).toMatchObject({ disposition: 'applied', acknowledge: false });
+    expect(terminal.state.phase).toBe('terminal');
+    expect(terminal.state.terminal).toMatchObject({ status: 'completed', final_sequence: 0 });
+    expect(late.outcome).toMatchObject({
+      disposition: 'rejected',
+      reason: 'terminal_state',
+      acknowledge: false,
+    });
+    expect(late.state.cursor).toBe(0);
+    expect(duplicateTerminal.outcome).toMatchObject({
+      disposition: 'duplicate',
+      acknowledge: false,
+    });
+  });
+});
