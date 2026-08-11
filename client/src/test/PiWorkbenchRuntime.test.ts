@@ -9,6 +9,7 @@ import type {
 import {
   initialPiWorkbenchRuntimeState,
   piWorkbenchRuntimeReducer,
+  type PiClientTerminalPayload,
   type PiWorkbenchRuntimeAction,
   type PiWorkbenchRuntimeState,
 } from '../agent/runtime/piWorkbenchRuntime';
@@ -22,14 +23,16 @@ function frame<TPayload extends Record<string, unknown>>(
   type: PiClientFrame<TPayload>['type'],
   payload: TPayload,
   generation = 'generation-1',
+  sessionId: string | null = 'session-1',
+  workspaceId = 'workspace-1',
 ): PiClientFrame<TPayload> {
   return {
     schema_version: 'agent.client.v2',
     type,
     frame_id: `${type}-${generation}`,
     generation,
-    session_id: 'session-1',
-    workspace_id: 'workspace-1',
+    session_id: sessionId,
+    workspace_id: workspaceId,
     sent_at: '2026-08-11T01:02:03Z',
     payload,
   };
@@ -40,6 +43,8 @@ function snapshot(
   state: Record<string, unknown> = { status: 'running' },
   stateDigest = DIGEST_A,
   generation = 'generation-1',
+  sessionId: string | null = 'session-1',
+  workspaceId = 'workspace-1',
 ): PiClientFrame<PiClientSnapshotPayload> {
   return frame(
     'server.snapshot',
@@ -50,6 +55,8 @@ function snapshot(
       state_digest: stateDigest,
     },
     generation,
+    sessionId,
+    workspaceId,
   );
 }
 
@@ -69,6 +76,8 @@ function events(
   toSequence = fromSequence,
   projectionDigest = DIGEST_C,
   generation = 'generation-1',
+  sessionId: string | null = 'session-1',
+  workspaceId = 'workspace-1',
 ): PiClientFrame<PiClientEventsPayload> {
   return frame(
     'server.events',
@@ -81,6 +90,8 @@ function events(
       ),
     },
     generation,
+    sessionId,
+    workspaceId,
   );
 }
 
@@ -88,6 +99,8 @@ function receipt(
   commandId = 'command-1',
   idempotencyKey = 'idempotency-1',
   generation = 'generation-1',
+  sessionId: string | null = 'session-1',
+  workspaceId = 'workspace-1',
 ): PiClientFrame<PiClientReceiptPayload> {
   return frame(
     'server.receipt',
@@ -100,6 +113,28 @@ function receipt(
       result: { status: 'running' },
     },
     generation,
+    sessionId,
+    workspaceId,
+  );
+}
+
+function terminal(
+  finalSequence: number,
+  generation = 'generation-1',
+  sessionId: string | null = 'session-1',
+  workspaceId = 'workspace-1',
+): PiClientFrame<PiClientTerminalPayload> {
+  return frame(
+    'server.terminal',
+    {
+      status: 'completed',
+      reason_code: 'turn_completed',
+      retryable: false,
+      final_sequence: finalSequence,
+    },
+    generation,
+    sessionId,
+    workspaceId,
   );
 }
 
@@ -261,6 +296,156 @@ describe('Pi Workbench runtime state kernel', () => {
     });
     expect(current.state.generation).toBe('generation-2');
     expect(current.state.projection).toEqual({ status: 'reconnected' });
+  });
+
+  it('fails closed on same-generation Session scope changes while allowing creation-intent binding', () => {
+    const bound = reduce(connected(), {
+      type: 'snapshot_received',
+      frame: snapshot(0),
+    });
+    const mismatchedSnapshot = reduce(bound.state, {
+      type: 'snapshot_received',
+      frame: snapshot(1, { status: 'wrong-session' }, DIGEST_D, 'generation-1', 'session-2'),
+    });
+    const mismatchedGenerationScope = reduce(bound.state, {
+      type: 'socket_generation',
+      generation: 'generation-1',
+      sessionId: 'session-2',
+      workspaceId: 'workspace-1',
+    });
+    const creationIntent = reduce(initialPiWorkbenchRuntimeState, {
+      type: 'socket_generation',
+      generation: 'generation-create',
+      sessionId: null,
+      workspaceId: 'workspace-1',
+    });
+    const createdSession = reduce(creationIntent.state, {
+      type: 'snapshot_received',
+      frame: snapshot(0, { status: 'created' }, DIGEST_D, 'generation-create', 'session-created'),
+    });
+
+    expect(mismatchedSnapshot.outcome).toMatchObject({
+      disposition: 'ignored',
+      reason: 'scope_mismatch',
+      acknowledge: false,
+    });
+    expect(mismatchedSnapshot.state).toEqual(bound.state);
+    expect(mismatchedGenerationScope.outcome).toMatchObject({
+      disposition: 'ignored',
+      reason: 'scope_mismatch',
+      acknowledge: false,
+    });
+    expect(mismatchedGenerationScope.state).toEqual(bound.state);
+    expect(createdSession.outcome.disposition).toBe('applied');
+    expect(createdSession.state.sessionId).toBe('session-created');
+  });
+
+  it('preserves receipts only across same-Session reconnects and clears all Session state on scope switch', () => {
+    const received = reduce(
+      reduce(connected(), { type: 'snapshot_received', frame: snapshot(0) }).state,
+      { type: 'receipt_received', frame: receipt() },
+    );
+    const reconnected = reduce(received.state, {
+      type: 'socket_generation',
+      generation: 'generation-2',
+      sessionId: 'session-1',
+      workspaceId: 'workspace-1',
+    });
+    const duplicateAfterReconnect = reduce(reconnected.state, {
+      type: 'receipt_received',
+      frame: receipt('command-1', 'idempotency-1', 'generation-2'),
+    });
+    const switched = reduce(reconnected.state, {
+      type: 'socket_generation',
+      generation: 'generation-3',
+      sessionId: 'session-2',
+      workspaceId: 'workspace-2',
+    });
+    const acceptedInNewSession = reduce(switched.state, {
+      type: 'receipt_received',
+      frame: receipt('command-1', 'idempotency-1', 'generation-3', 'session-2', 'workspace-2'),
+    });
+
+    expect(reconnected.state.receipts).toHaveLength(1);
+    expect(duplicateAfterReconnect.outcome.disposition).toBe('duplicate');
+    expect(switched.state).toMatchObject({
+      sessionId: 'session-2',
+      workspaceId: 'workspace-2',
+      phase: 'awaiting_snapshot',
+      snapshotApplied: false,
+      cursor: -1,
+      projection: null,
+      projectionDigest: null,
+      events: [],
+      receipts: [],
+      terminal: null,
+      eventDigests: {},
+      batchDigests: {},
+    });
+    expect(acceptedInNewSession.outcome.disposition).toBe('applied');
+    expect(acceptedInNewSession.state.receipts).toHaveLength(1);
+  });
+
+  it('accepts terminal only at the committed cursor and gives safe outcomes before, ahead of, or behind snapshot state', () => {
+    const awaiting = reduce(connected(), {
+      type: 'terminal_received',
+      frame: terminal(0),
+    });
+    const baseline = reduce(connected(), { type: 'snapshot_received', frame: snapshot(0) });
+    const ahead = reduce(baseline.state, {
+      type: 'terminal_received',
+      frame: terminal(2),
+    });
+    const blockedIncremental = reduce(ahead.state, {
+      type: 'events_received',
+      frame: events(1),
+    });
+    const cursorTwo = reduce(connected(), {
+      type: 'snapshot_received',
+      frame: snapshot(2, { status: 'running' }, DIGEST_D),
+    });
+    const behind = reduce(cursorTwo.state, {
+      type: 'terminal_received',
+      frame: terminal(1),
+    });
+    const exact = reduce(baseline.state, {
+      type: 'terminal_received',
+      frame: terminal(0),
+    });
+
+    expect(awaiting.outcome).toMatchObject({
+      disposition: 'rejected',
+      reason: 'snapshot_required',
+      acknowledge: false,
+      resync: 'initial',
+    });
+    expect(awaiting.state.terminal).toBeNull();
+    expect(ahead.outcome).toMatchObject({
+      disposition: 'rejected',
+      reason: 'terminal_cursor_gap',
+      acknowledge: false,
+      resync: 'gap',
+      resyncRequest: { cursor: 0, projectionDigest: DIGEST_A },
+    });
+    expect(ahead.state).toMatchObject({
+      phase: 'resyncing',
+      snapshotApplied: false,
+      cursor: 0,
+      terminal: null,
+    });
+    expect(blockedIncremental.outcome).toMatchObject({
+      disposition: 'rejected',
+      acknowledge: false,
+    });
+    expect(behind.outcome).toMatchObject({
+      disposition: 'ignored',
+      reason: 'terminal_cursor_stale',
+      acknowledge: false,
+    });
+    expect(behind.state.phase).toBe('live');
+    expect(behind.state.terminal).toBeNull();
+    expect(exact.outcome).toMatchObject({ disposition: 'applied', acknowledge: false });
+    expect(exact.state).toMatchObject({ phase: 'terminal', terminal: { final_sequence: 0 } });
   });
 
   it('deduplicates command receipts and rejects identity conflicts', () => {

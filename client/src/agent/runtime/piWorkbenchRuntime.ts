@@ -30,6 +30,9 @@ export type PiWorkbenchRuntimeReason =
   | 'digest_mismatch'
   | 'invalid_batch'
   | 'terminal_state'
+  | 'terminal_cursor_gap'
+  | 'terminal_cursor_stale'
+  | 'terminal_cursor_invalid'
   | 'receipt_identity_conflict'
   | 'terminal_conflict'
   | 'stale_generation'
@@ -175,11 +178,7 @@ function frameScope(
   if (state.workspaceId !== null && frame.workspace_id !== state.workspaceId) {
     return transition(state, source, 'ignored', { reason: 'scope_mismatch' });
   }
-  if (
-    state.sessionId !== null &&
-    frame.type !== 'server.snapshot' &&
-    frame.session_id !== state.sessionId
-  ) {
+  if (state.sessionId !== null && frame.session_id !== state.sessionId) {
     return transition(state, source, 'ignored', { reason: 'scope_mismatch' });
   }
   return null;
@@ -245,8 +244,13 @@ function applySocketGeneration(
   action: Extract<PiWorkbenchRuntimeAction, { type: 'socket_generation' }>,
 ): PiWorkbenchRuntimeTransition {
   if (state.generation === action.generation) {
+    if (state.sessionId !== action.sessionId || state.workspaceId !== action.workspaceId) {
+      return transition(state, 'socket_generation', 'ignored', { reason: 'scope_mismatch' });
+    }
     return transition(state, 'socket_generation', 'duplicate');
   }
+  const sameSessionScope =
+    state.sessionId === action.sessionId && state.workspaceId === action.workspaceId;
   const nextState: PiWorkbenchRuntimeState = {
     ...state,
     generation: action.generation,
@@ -258,6 +262,7 @@ function applySocketGeneration(
     projection: null,
     projectionDigest: null,
     events: [],
+    receipts: sameSessionScope ? state.receipts : [],
     terminal: null,
     resync: {
       reason: 'initial',
@@ -426,6 +431,18 @@ function applyTerminal(
   const scoped = frameScope(state, frame, 'terminal');
   if (scoped) return scoped;
   const terminal = frame.payload;
+  if (
+    !state.snapshotApplied ||
+    state.phase === 'awaiting_snapshot' ||
+    state.phase === 'resyncing'
+  ) {
+    const reason = state.resync?.reason ?? 'initial';
+    const nextState = state.resync ? state : resyncState(state, reason);
+    return transition(nextState, 'terminal', 'rejected', {
+      reason: 'snapshot_required',
+      resync: reason,
+    });
+  }
   if (state.terminal) {
     if (
       state.terminal.status === terminal.status &&
@@ -436,6 +453,19 @@ function applyTerminal(
       return transition(state, 'terminal', 'duplicate');
     }
     return transition(state, 'terminal', 'rejected', { reason: 'terminal_conflict' });
+  }
+  if (!Number.isSafeInteger(terminal.final_sequence) || terminal.final_sequence < 0) {
+    return transition(state, 'terminal', 'ignored', { reason: 'terminal_cursor_invalid' });
+  }
+  if (terminal.final_sequence > state.cursor) {
+    const nextState = resyncState(state, 'gap');
+    return transition(nextState, 'terminal', 'rejected', {
+      reason: 'terminal_cursor_gap',
+      resync: 'gap',
+    });
+  }
+  if (terminal.final_sequence < state.cursor) {
+    return transition(state, 'terminal', 'ignored', { reason: 'terminal_cursor_stale' });
   }
   const nextState: PiWorkbenchRuntimeState = {
     ...state,
