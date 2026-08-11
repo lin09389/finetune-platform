@@ -1,0 +1,169 @@
+.timeline {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.collapsedNotice {
+  padding: 4px 10px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px dashed var(--border-color);
+  color: var(--text-tertiary);
+  font-size: 11px;
+  text-align: center;
+}
+
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+
+.item {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-primary);
+}
+
+.icon {
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 2px;
+  color: var(--text-tertiary);
+}
+
+.body {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.heading strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.detail {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.approval {
+  display: grid;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--warning-color, #b06000);
+  background: color-mix(in srgb, var(--warning-color, #b06000) 6%, transparent);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.approvalDetail {
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.approvalActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.approvalDecided,
+.approvalUnknown {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.queues {
+  display: grid;
+  gap: 8px;
+}
+
+.queueSyncing {
+  color: var(--warning-color, #b06000);
+  font-size: 11px;
+}
+
+.queue {
+  display: grid;
+  gap: 4px;
+}
+
+.queueHeader {
+  color: var(--text-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.queueList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+}
+
+.queueList li {
+  padding: 4px 8px;
+  border-left: 2px solid var(--border-color);
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.terminal {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border-color);
+  background: var(--bg-tertiary, var(--bg-secondary));
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.composer {
+  display: grid;
+  gap: 6px;
+}
+
+.composerRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.composerRow :global(.ant-input) {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.empty {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
