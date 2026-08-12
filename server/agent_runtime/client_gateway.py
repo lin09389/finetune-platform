@@ -29,6 +29,10 @@ from .repository import (
     sanitize_public_payload,
     utc_now,
 )
+from .workbench_projection import (
+    WORKBENCH_PROJECTION_SCHEMA_VERSION,
+    normalize_workbench_projection,
+)
 
 
 class AgentClientGatewayError(RuntimeError):
@@ -318,7 +322,11 @@ class AgentClientGateway:
             if connection.session_id is not None
             else None
         )
-        state = dict(projection.get("state") or {}) if projection else {}
+        state = (
+            dict(projection.get("state") or {})
+            if projection
+            else normalize_workbench_projection({"status": "idle"}, sequence=-1)
+        )
         sequence = int(projection.get("sequence") or 0) if projection else -1
         digest = str(projection.get("state_digest") or payload_digest(state)) if projection else payload_digest(state)
         connection.last_sent_sequence = sequence
@@ -338,7 +346,7 @@ class AgentClientGateway:
             sent_at=utc_now(),
             payload={
                 "sequence": sequence,
-                "projection_schema_version": "agent.pi.workbench.projection.v1",
+                "projection_schema_version": WORKBENCH_PROJECTION_SCHEMA_VERSION,
                 "state": state,
                 "state_digest": digest,
             },

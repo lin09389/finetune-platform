@@ -43,6 +43,11 @@ from .repository import (
     sanitize_public_payload,
     utc_now,
 )
+from .workbench_projection import (
+    WORKBENCH_PROJECTION_SCHEMA_VERSION,
+    WorkbenchProjectionError,
+    normalize_workbench_projection,
+)
 
 
 class _ConnectionBoundSessionRepository:
@@ -220,6 +225,14 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         ).fetchone()
         if row is None:
             raise AgentRuntimeRepositoryError(f"Agent session not found: {session_id}")
+
+    def _session_status(self, session_id: str) -> str:
+        row = self._require_connection().execute(
+            "SELECT status FROM agent_sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if row is None:
+            raise AgentRuntimeRepositoryError("Agent session was not found")
+        return str(row["status"])
 
     @staticmethod
     def _operation_row(
@@ -1039,9 +1052,10 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         state: Mapping[str, Any],
     ) -> dict[str, Any]:
         conn = self._require_connection()
-        value = sanitize_public_payload(dict(state))
-        if not isinstance(value, dict):
-            raise AgentRuntimeRepositoryError("Workbench projection must be an object")
+        try:
+            value = normalize_workbench_projection(state, sequence=sequence)
+        except WorkbenchProjectionError as exc:
+            raise AgentRuntimeRepositoryError("Workbench projection violates its public contract") from exc
         digest = state_digest(value)
         existing = conn.execute(
             "SELECT * FROM agent_runtime_workbench_projection WHERE session_id = ?",
@@ -1059,19 +1073,26 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             conn.execute(
                 """
                 UPDATE agent_runtime_workbench_projection
-                SET sequence = ?, state_json = ?, state_digest = ?, updated_at = ?
+                SET schema_version = ?, sequence = ?, state_json = ?, state_digest = ?, updated_at = ?
                 WHERE session_id = ?
                 """,
-                (sequence, canonical_json(value), digest, utc_now(), session_id),
+                (
+                    WORKBENCH_PROJECTION_SCHEMA_VERSION,
+                    sequence,
+                    canonical_json(value),
+                    digest,
+                    utc_now(),
+                    session_id,
+                ),
             )
         else:
             conn.execute(
                 """
                 INSERT INTO agent_runtime_workbench_projection
                     (session_id, schema_version, sequence, state_json, state_digest, updated_at)
-                VALUES (?, 'agent.pi.workbench.projection.v1', ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (session_id, sequence, canonical_json(value), digest, utc_now()),
+                (session_id, WORKBENCH_PROJECTION_SCHEMA_VERSION, sequence, canonical_json(value), digest, utc_now()),
             )
         row = conn.execute(
             "SELECT * FROM agent_runtime_workbench_projection WHERE session_id = ?",
@@ -1749,11 +1770,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
 
         projection_state = workbench_projection
         if projection_state is None and (public_event is not None or session_status is not None):
-            projection_state = {
-                "status": session_status,
-                "last_event_type": (public_event or {}).get("event_type"),
-                "payload": (public_event or {}).get("payload") or {},
-            }
+            projection_state = {"status": session_status or self._session_status(session_id)}
         if projection_state is not None:
             self._write_projection(
                 session_id=session_id,
@@ -1859,11 +1876,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             self._fail_after("approval")
         projection_state = workbench_projection
         if projection_state is None and (public_event is not None or session_status is not None):
-            projection_state = {
-                "status": session_status,
-                "last_event_type": (public_event or {}).get("event_type"),
-                "payload": (public_event or {}).get("payload") or {},
-            }
+            projection_state = {"status": session_status or self._session_status(session_id)}
         if projection_state is not None:
             self._write_projection(
                 session_id=session_id,
@@ -2007,6 +2020,19 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         part_id = f"agp_{uuid.uuid4().hex}"
         approval_value = dict(_as_json_value(dict(approval)))
         approval_value["part_id"] = part_id
+        public_pending_approval = {
+            "part_id": part_id,
+            "allowed_decisions": ["approve", "reject"],
+            "tool": {
+                "name": str(approval_value.get("canonical_tool_name") or "tool"),
+                "summary": str(public_event.get("message") or "Approval required"),
+            },
+        }
+        public_event_value = {
+            "event_type": "permission_asked",
+            "message": str(public_event.get("message") or "Approval required"),
+            "payload": {"pending_approval": public_pending_approval},
+        }
         event_payload = {
             "approval": approval_value,
             "invocation_id": invocation_id,
@@ -2022,7 +2048,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             identity_payload={
                 "event_type": "invocation.pending_approval",
                 "payload": event_payload,
-                "public_event": sanitize_public_payload(public_event),
+                "public_event": sanitize_public_payload(public_event_value),
             },
         )
         if duplicate:
@@ -2074,10 +2100,10 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         self._write_projection(
             session_id=session_id,
             sequence=sequence,
-            state={"status": "waiting_approval", "last_event_type": "permission_asked", "payload": public_event.get("payload") or {}},
+            state={"status": "waiting_approval", "pending_approval": public_pending_approval},
         )
         self._fail_after("projection")
-        outbox = self._write_outbox(session_id=session_id, sequence=sequence, public_event=public_event)
+        outbox = self._write_outbox(session_id=session_id, sequence=sequence, public_event=public_event_value)
         self._fail_after("outbox")
         part = conn.execute("SELECT * FROM agent_parts WHERE id = ?", (part_id,)).fetchone()
         if part is None:
@@ -2253,10 +2279,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             self._fail_after("invocation_result")
         projection = None
         if public_event is not None:
-            projection = {
-                "last_event_type": public_event.get("event_type"),
-                "payload": public_event.get("payload") or {},
-            }
+            projection = {"status": self._session_status(session_id)}
             self._write_projection(
                 session_id=session_id,
                 sequence=int(journal["sequence"]),

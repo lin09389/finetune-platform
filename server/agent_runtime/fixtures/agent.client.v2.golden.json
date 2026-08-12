@@ -157,7 +157,7 @@
         "session_id": "session-1",
         "workspace_id": "workspace-1",
         "sent_at": "2026-08-10T01:02:08Z",
-        "payload": {"sequence": 6, "projection_schema_version": "agent.pi.workbench.projection.v1", "state": {"status": "running"}, "state_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        "payload": {"sequence": 6, "projection_schema_version": "agent.pi.workbench.projection.v2", "state": {"schema_version": "agent.pi.workbench.projection.v2", "status": "running", "terminal": null, "recovery": {"availability": "unavailable"}, "timeline": {"availability": "available", "cursor": 6}, "pending_approval": null, "queues": {"steering": [], "follow_up": []}, "session_tree": {"availability": "unavailable"}, "compaction": {"availability": "unavailable"}, "goal": {"availability": "unavailable"}, "context": {"availability": "unavailable"}, "provenance": {"availability": "unavailable"}}, "state_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
       }
     },
     {

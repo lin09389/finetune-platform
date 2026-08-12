@@ -15,6 +15,10 @@ from typing import Annotated, Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from .contracts import FORBIDDEN_SECRET_FIELD_NAMES
+from .workbench_projection import (
+    WorkbenchProjectionError,
+    validate_workbench_projection,
+)
 
 CLIENT_SCHEMA_VERSION: Final = "agent.client.v2"
 MAX_CLIENT_FRAME_BYTES: Final = 1_048_576
@@ -118,9 +122,17 @@ class ClientCommandPayload(_StrictModel):
 
 class SnapshotPayload(_StrictModel):
     sequence: Annotated[int, Field(ge=-1, le=MAX_SAFE_INTEGER)]
-    projection_schema_version: Literal["agent.pi.workbench.projection.v1"]
+    projection_schema_version: Literal["agent.pi.workbench.projection.v2"]
     state: dict[str, Any]
     state_digest: _DIGEST
+
+    @model_validator(mode="after")
+    def validate_projection(self) -> SnapshotPayload:
+        try:
+            validate_workbench_projection(self.state)
+        except WorkbenchProjectionError as exc:
+            raise ValueError("snapshot Workbench projection is invalid") from exc
+        return self
 
 
 class PublicEvent(_StrictModel):

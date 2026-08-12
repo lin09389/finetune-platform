@@ -61,6 +61,20 @@ describe('agent.client.v2 shared contract', () => {
     expect(() => decodePiClientFrame(JSON.stringify(event))).toThrow();
   });
 
+  it('enforces the exact versioned Workbench projection contract', () => {
+    const snapshot = structuredClone(golden.valid.find((testCase) => testCase.name === 'snapshot')!.frame);
+    const state = (snapshot.payload as { state: Record<string, unknown> }).state;
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).not.toThrow();
+    state.unknown = true;
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
+    delete state.unknown;
+    state.runtime_token = 'private';
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
+    delete state.runtime_token;
+    (snapshot.payload as Record<string, unknown>).projection_schema_version = 'agent.pi.workbench.projection.v1';
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
+  });
+
   it.each([
     ['receipt', 'error_code'],
     ['terminal', 'reason_code'],

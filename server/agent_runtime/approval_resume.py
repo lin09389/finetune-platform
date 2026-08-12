@@ -82,14 +82,9 @@ class PiApprovalResumeCoordinator:
         public_event = {
             "event_type": "permission_asked",
             "message": "Pi tool requires approval",
-            "payload": {
-                "runtime": "pi",
-                "approval_id": approval_id,
-                "invocation_id": invocation.invocation_id,
-                "tool_call_id": invocation.tool_call_id,
-                "tool": invocation.canonical_tool_name,
-                "status": "pending",
-            },
+            # The UnitOfWork adds the generated, session-bound ``part_id``.
+            # Public clients never receive private approval/invocation ids.
+            "payload": {"runtime": "pi"},
         }
         _, part = self.repository.suspend_tool_approval(
             session_id=invocation.session_id,
@@ -152,8 +147,6 @@ class PiApprovalResumeCoordinator:
                     "payload": {
                         "runtime": "pi",
                         "part_id": part_id,
-                        "approval_id": approval_id,
-                        "invocation_id": invocation_id,
                         "status": "approved" if approved else "blocked",
                         "decision": decision.value,
                     },

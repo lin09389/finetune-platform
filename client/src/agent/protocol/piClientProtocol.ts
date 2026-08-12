@@ -1,4 +1,5 @@
 export const PI_CLIENT_PROTOCOL_VERSION = 'agent.client.v2' as const;
+export const PI_WORKBENCH_PROJECTION_VERSION = 'agent.pi.workbench.projection.v2' as const;
 export const MAX_PI_CLIENT_FRAME_BYTES = 1_048_576;
 export const PI_CLIENT_COMMAND_KINDS = [
   'session.create',
@@ -46,9 +47,40 @@ export interface PiClientCommandPayload extends Record<string, unknown> {
 
 export interface PiClientSnapshotPayload extends Record<string, unknown> {
   sequence: number;
-  projection_schema_version: 'agent.pi.workbench.projection.v1';
+  projection_schema_version: typeof PI_WORKBENCH_PROJECTION_VERSION;
+  /** Decoded frames are validated as PiWorkbenchProjection before this is exposed. */
   state: Record<string, unknown>;
   state_digest: string;
+}
+
+export type PiWorkbenchStatus =
+  | 'idle' | 'running' | 'waiting_permission' | 'waiting_approval'
+  | 'verifying' | 'repairing' | 'needs_manual_review' | 'interrupted'
+  | 'completed' | 'failed';
+
+export interface PiWorkbenchAvailability extends Record<string, unknown> {
+  availability: 'available' | 'unavailable';
+}
+
+export interface PiWorkbenchPendingApproval extends Record<string, unknown> {
+  part_id: string;
+  allowed_decisions: ['approve', 'reject'];
+  tool: { name: string; summary: string };
+}
+
+export interface PiWorkbenchProjection extends Record<string, unknown> {
+  schema_version: typeof PI_WORKBENCH_PROJECTION_VERSION;
+  status: PiWorkbenchStatus;
+  terminal: { status: 'completed' | 'failed' | 'interrupted' | 'needs_manual_review'; reason_code: string } | null;
+  recovery: PiWorkbenchAvailability;
+  timeline: { availability: 'available'; cursor: number };
+  pending_approval: PiWorkbenchPendingApproval | null;
+  queues: { steering: []; follow_up: [] };
+  session_tree: PiWorkbenchAvailability;
+  compaction: PiWorkbenchAvailability;
+  goal: PiWorkbenchAvailability;
+  context: PiWorkbenchAvailability;
+  provenance: PiWorkbenchAvailability;
 }
 
 export interface PiClientEvent {
@@ -227,6 +259,50 @@ function commandData(kind: PiClientCommandKind, value: unknown): void {
   safeJson(data);
 }
 
+function availability(value: unknown): void {
+  const partition = object(value);
+  exact(partition, ['availability']);
+  if (!['available', 'unavailable'].includes(String(partition.availability))) fail();
+}
+
+function workbenchProjection(value: unknown): void {
+  const projection = object(value);
+  exact(projection, [
+    'schema_version', 'status', 'terminal', 'recovery', 'timeline', 'pending_approval',
+    'queues', 'session_tree', 'compaction', 'goal', 'context', 'provenance',
+  ]);
+  if (projection.schema_version !== PI_WORKBENCH_PROJECTION_VERSION) fail();
+  if (![
+    'idle', 'running', 'waiting_permission', 'waiting_approval', 'verifying', 'repairing',
+    'needs_manual_review', 'interrupted', 'completed', 'failed',
+  ].includes(String(projection.status))) fail();
+  if (projection.terminal !== null) {
+    const terminal = object(projection.terminal);
+    exact(terminal, ['status', 'reason_code']);
+    if (!['completed', 'failed', 'interrupted', 'needs_manual_review'].includes(String(terminal.status))) fail();
+    boundedText(terminal.reason_code, 100);
+  }
+  availability(projection.recovery);
+  const timeline = object(projection.timeline);
+  exact(timeline, ['availability', 'cursor']);
+  if (timeline.availability !== 'available' || !Number.isSafeInteger(timeline.cursor) || (timeline.cursor as number) < -1) fail();
+  if (projection.pending_approval !== null) {
+    const pending = object(projection.pending_approval);
+    exact(pending, ['part_id', 'allowed_decisions', 'tool']);
+    id(pending.part_id);
+    if (!Array.isArray(pending.allowed_decisions) || pending.allowed_decisions.length !== 2 || pending.allowed_decisions[0] !== 'approve' || pending.allowed_decisions[1] !== 'reject') fail();
+    const tool = object(pending.tool);
+    exact(tool, ['name', 'summary']);
+    boundedText(tool.name, 200); boundedText(tool.summary, 10_000);
+  }
+  const queues = object(projection.queues);
+  exact(queues, ['steering', 'follow_up']);
+  if (!Array.isArray(queues.steering) || queues.steering.length !== 0 || !Array.isArray(queues.follow_up) || queues.follow_up.length !== 0) fail();
+  availability(projection.session_tree); availability(projection.compaction);
+  availability(projection.goal); availability(projection.context); availability(projection.provenance);
+  safeJson(projection);
+}
+
 function validatePayload(type: PiClientFrameType, raw: unknown, sessionId: string | null): void {
   const payload = object(raw);
   if (type === 'client.hello') {
@@ -254,8 +330,8 @@ function validatePayload(type: PiClientFrameType, raw: unknown, sessionId: strin
   } else if (type === 'server.snapshot') {
     exact(payload, ['sequence', 'projection_schema_version', 'state', 'state_digest']);
     if (payload.sequence !== -1) sequence(payload.sequence);
-    digest(payload.state_digest); object(payload.state);
-    if (payload.projection_schema_version !== 'agent.pi.workbench.projection.v1') fail();
+    digest(payload.state_digest); workbenchProjection(payload.state);
+    if (payload.projection_schema_version !== PI_WORKBENCH_PROJECTION_VERSION) fail();
   } else if (type === 'server.events') {
     exact(payload, ['from_sequence', 'to_sequence', 'projection_digest', 'events']);
     sequence(payload.from_sequence); sequence(payload.to_sequence); digest(payload.projection_digest);

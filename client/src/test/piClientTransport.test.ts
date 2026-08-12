@@ -49,8 +49,16 @@ function snapshotFrame(sequence: number): string {
     sent_at: '2026-08-10T01:00:00Z',
     payload: {
       sequence,
-      projection_schema_version: 'agent.pi.workbench.projection.v1',
-      state: {},
+      projection_schema_version: 'agent.pi.workbench.projection.v2',
+      state: {
+        schema_version: 'agent.pi.workbench.projection.v2', status: 'running', terminal: null,
+        recovery: { availability: 'unavailable' },
+        timeline: { availability: 'available', cursor: sequence },
+        pending_approval: null, queues: { steering: [], follow_up: [] },
+        session_tree: { availability: 'unavailable' }, compaction: { availability: 'unavailable' },
+        goal: { availability: 'unavailable' }, context: { availability: 'unavailable' },
+        provenance: { availability: 'unavailable' },
+      },
       state_digest: 'c'.repeat(64),
     },
   });

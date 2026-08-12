@@ -65,7 +65,6 @@ def _write(repository: AgentRuntimeRepository):
         },
         workbench_projection={
             "status": "waiting_approval",
-            "pending_invocation_id": "invocation-1",
         },
         public_event={
             "event_type": "approval.pending",

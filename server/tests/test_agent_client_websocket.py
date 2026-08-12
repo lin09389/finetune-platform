@@ -420,7 +420,7 @@ def test_gap_digest_mismatch_and_backpressure_require_resync(tmp_path: Path) -> 
         repository_2.append_runtime_event(
             session_id="session-1", frame_id=f"bounded-{sequence}", operation_id="bounded-op",
             event_type="turn.progress", payload={"index": sequence},
-            workbench_projection={"status": "running", "index": sequence},
+            workbench_projection={"status": "running"},
             public_event={"event_type": "turn.progress", "message": "progress", "payload": {"index": sequence}},
         )
     connection_2.acknowledged_sequence = -1
@@ -435,7 +435,7 @@ def test_ack_uses_digest_at_sent_sequence_even_when_projection_advances(tmp_path
     first = repository.append_runtime_event(
         session_id="session-1", frame_id="digest-0", operation_id="digest-op",
         event_type="turn.progress", payload={"index": 0},
-        workbench_projection={"status": "running", "index": 0},
+        workbench_projection={"status": "running"},
         public_event={"event_type": "turn.progress", "message": "zero", "payload": {"index": 0}},
     )
     first_batch = gateway.event_batch(connection, after_sequence=-1)
@@ -443,7 +443,7 @@ def test_ack_uses_digest_at_sent_sequence_even_when_projection_advances(tmp_path
     repository.append_runtime_event(
         session_id="session-1", frame_id="digest-1", operation_id="digest-op",
         event_type="turn.progress", payload={"index": 1},
-        workbench_projection={"status": "running", "index": 1},
+        workbench_projection={"status": "running"},
         public_event={"event_type": "turn.progress", "message": "one", "payload": {"index": 1}},
     )
     current = repository.get_workbench_projection("session-1")
@@ -477,7 +477,7 @@ def test_future_hello_cursor_is_not_trusted_as_backpressure_ack(tmp_path: Path) 
         repository.append_runtime_event(
             session_id="session-1", frame_id=f"future-{sequence}", operation_id="future-op",
             event_type="turn.progress", payload={"index": sequence},
-            workbench_projection={"status": "running", "index": sequence},
+            workbench_projection={"status": "running"},
             public_event={"event_type": "turn.progress", "message": "progress", "payload": {"index": sequence}},
         )
     with pytest.raises(AgentClientSlowConsumer):

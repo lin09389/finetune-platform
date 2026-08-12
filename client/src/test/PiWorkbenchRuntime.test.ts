@@ -51,7 +51,7 @@ function snapshot(
     'server.snapshot',
     {
       sequence,
-      projection_schema_version: 'agent.pi.workbench.projection.v1',
+      projection_schema_version: 'agent.pi.workbench.projection.v2',
       state,
       state_digest: stateDigest,
     },
