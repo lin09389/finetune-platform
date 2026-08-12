@@ -317,11 +317,14 @@ class AgentClientGateway:
 
     def snapshot(self, connection: AgentClientConnection) -> ServerSnapshotFrame:
         self.assert_current(connection)
-        projection = (
-            self.repository.get_workbench_projection(connection.session_id)
-            if connection.session_id is not None
-            else None
-        )
+        projection = None
+        if connection.session_id is not None:
+            projection = self.repository.get_workbench_projection(connection.session_id)
+            if (
+                projection is not None
+                and projection.get("schema_version") != WORKBENCH_PROJECTION_SCHEMA_VERSION
+            ):
+                projection = self.repository.upgrade_legacy_workbench_projection(connection.session_id)
         state = (
             dict(projection.get("state") or {})
             if projection

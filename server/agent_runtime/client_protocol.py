@@ -132,6 +132,9 @@ class SnapshotPayload(_StrictModel):
             validate_workbench_projection(self.state)
         except WorkbenchProjectionError as exc:
             raise ValueError("snapshot Workbench projection is invalid") from exc
+        timeline = self.state.get("timeline")
+        if not isinstance(timeline, dict) or timeline.get("cursor") != self.sequence:
+            raise ValueError("snapshot timeline cursor does not match sequence")
         return self
 
 

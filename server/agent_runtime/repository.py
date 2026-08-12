@@ -24,10 +24,17 @@ from core.storage import APP_DB_PATH, run_schema_migrations
 
 from .contracts import FORBIDDEN_SECRET_FIELD_NAMES, verify_platform_session_state_digest
 from .reducer import SNAPSHOT_SCHEMA_VERSION, replay_events, state_digest
+from .workbench_projection import (
+    MAX_WORKBENCH_TIMELINE_ITEMS,
+    WORKBENCH_PROJECTION_SCHEMA_VERSION,
+    WorkbenchProjectionError,
+    normalize_workbench_projection,
+    validate_workbench_projection,
+)
 
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 _ABSOLUTE_HOST_PATH = re.compile(
-    r"(?:[A-Za-z]:[\\/][^\s\"']+|/(?:Users|home|var|tmp|etc)/[^\s\"']+)"
+    r"(?:[A-Za-z]:[\\/][^\s\"']+|\\\\[^\\\s\"']+\\[^\s\"']+|/(?:Users|home|var|tmp|etc|workspace)/[^\s\"']+)"
 )
 _AUTHORIZATION_VALUE = re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,]+")
 _API_KEY_VALUE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
@@ -196,6 +203,11 @@ def sanitize_public_payload(value: Any) -> Any:
         value = _API_KEY_VALUE.sub("[REDACTED]", value)
         return _ABSOLUTE_HOST_PATH.sub("[REDACTED_PATH]", value)
     return _as_json_value(value)
+
+
+def _sanitize_public_message(message: str) -> str:
+    value = sanitize_public_payload(message)
+    return str(value).encode("utf-8")[:10_000].decode("utf-8", errors="ignore")
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -935,6 +947,118 @@ class AgentRuntimeRepository:
             return None
         data["state"] = load_json(data.pop("state_json", None), {})
         return data
+
+    def upgrade_legacy_workbench_projection(self, session_id: str) -> dict[str, Any] | None:
+        """Atomically rebuild a v1 public projection without trusting its state JSON.
+
+        The only migration inputs are authoritative Session status, pending
+        permission parts, and already-public outbox rows.  Any ambiguity is a
+        recoverable fail-closed error rather than a guessed approval mapping.
+        """
+
+        with get_db_pool(self.db_path).get_connection() as conn:
+            projection = conn.execute(
+                "SELECT * FROM agent_runtime_workbench_projection WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if projection is None:
+                return None
+            row = dict(projection)
+            schema_version = str(row.get("schema_version") or "")
+            state = load_json(row.get("state_json"), {})
+            if schema_version == WORKBENCH_PROJECTION_SCHEMA_VERSION:
+                try:
+                    validate_workbench_projection(state)
+                except WorkbenchProjectionError as exc:
+                    raise AgentRuntimeRepositoryError("stored Workbench projection is invalid") from exc
+                row["state"] = state
+                row.pop("state_json", None)
+                return row
+            if schema_version != "agent.pi.workbench.projection.v1":
+                raise AgentRuntimeRepositoryError("stored Workbench projection version is unsupported")
+            session = conn.execute(
+                "SELECT status FROM agent_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if session is None:
+                raise AgentRuntimeRepositoryError("legacy Workbench projection session is missing")
+            pending_rows = conn.execute(
+                """
+                SELECT id, payload FROM agent_parts
+                WHERE session_id = ? AND type = 'permission' AND status = 'pending'
+                ORDER BY created_at ASC, id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            if len(pending_rows) > 1:
+                raise RuntimeIdentityConflict("legacy Workbench projection has ambiguous pending approvals")
+            pending_approval = None
+            if pending_rows:
+                if str(session["status"]) != "waiting_approval":
+                    raise RuntimeIdentityConflict("legacy pending approval does not match session status")
+                part = pending_rows[0]
+                part_payload = load_json(part["payload"], {})
+                tool_name = part_payload.get("tool") if isinstance(part_payload, dict) else None
+                if not isinstance(tool_name, str) or not tool_name or len(tool_name.encode("utf-8")) > 200:
+                    tool_name = "tool"
+                pending_approval = {
+                    "part_id": str(part["id"]),
+                    "allowed_decisions": ["approve", "reject"],
+                    "tool": {"name": tool_name, "summary": "Approval required"},
+                }
+            sequence = int(row["sequence"])
+            outbox_rows = conn.execute(
+                """
+                SELECT sequence, event_type, message, payload_digest, projection_sequence
+                FROM agent_runtime_public_outbox
+                WHERE session_id = ? AND sequence <= ?
+                ORDER BY sequence DESC
+                LIMIT ?
+                """,
+                (session_id, sequence, MAX_WORKBENCH_TIMELINE_ITEMS + 1),
+            ).fetchall()
+            truncated = len(outbox_rows) > MAX_WORKBENCH_TIMELINE_ITEMS
+            kept = list(reversed(outbox_rows[:MAX_WORKBENCH_TIMELINE_ITEMS]))
+            timeline = {
+                "availability": "available",
+                "cursor": sequence,
+                "before_sequence": int(outbox_rows[MAX_WORKBENCH_TIMELINE_ITEMS]["sequence"]) if truncated else None,
+                "truncated": truncated,
+                "items": [
+                    {
+                        "sequence": int(event["sequence"]),
+                        "event_type": str(event["event_type"]),
+                        "message": _sanitize_public_message(str(event["message"])),
+                        "payload_digest": str(event["payload_digest"]),
+                        "projection_sequence": int(event["projection_sequence"]),
+                    }
+                    for event in kept
+                ],
+            }
+            try:
+                upgraded = normalize_workbench_projection(
+                    {"status": str(session["status"]), "pending_approval": pending_approval},
+                    sequence=sequence,
+                    timeline=timeline,
+                )
+            except WorkbenchProjectionError as exc:
+                raise AgentRuntimeRepositoryError("legacy Workbench projection cannot be safely upgraded") from exc
+            digest = state_digest(upgraded)
+            conn.execute(
+                """
+                UPDATE agent_runtime_workbench_projection
+                SET schema_version = ?, state_json = ?, state_digest = ?, updated_at = ?
+                WHERE session_id = ? AND schema_version = 'agent.pi.workbench.projection.v1'
+                """,
+                (WORKBENCH_PROJECTION_SCHEMA_VERSION, canonical_json(upgraded), digest, utc_now(), session_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_runtime_workbench_projection WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if updated is None:
+                raise RuntimeError("legacy Workbench projection disappeared during upgrade")
+        result = dict(updated)
+        result["state"] = load_json(result.pop("state_json", None), {})
+        return result
 
     def list_public_outbox(
         self,

@@ -5,6 +5,7 @@ import type {
   PiClientFrame,
   PiClientReceiptPayload,
   PiClientSnapshotPayload,
+  PiWorkbenchProjection,
 } from '../agent/protocol/piClientProtocol';
 import {
   initialPiWorkbenchRuntimeState,
@@ -39,9 +40,24 @@ function frame<TPayload extends Record<string, unknown>>(
   };
 }
 
+function projection(
+  cursor: number,
+  status: PiWorkbenchProjection['status'] = 'running',
+): PiWorkbenchProjection {
+  return {
+    schema_version: 'agent.pi.workbench.projection.v2', status, terminal: null,
+    recovery: { availability: 'unavailable' },
+    timeline: { availability: 'available', cursor, before_sequence: null, truncated: false, items: [] },
+    pending_approval: null, queues: { steering: [], follow_up: [] },
+    session_tree: { availability: 'unavailable' }, compaction: { availability: 'unavailable' },
+    goal: { availability: 'unavailable' }, context: { availability: 'unavailable' },
+    provenance: { availability: 'unavailable' },
+  };
+}
+
 function snapshot(
   sequence: number,
-  state: Record<string, unknown> = { status: 'running' },
+  state: PiWorkbenchProjection = projection(sequence),
   stateDigest = DIGEST_A,
   generation = 'generation-1',
   sessionId: string | null = 'session-1',
@@ -191,7 +207,7 @@ describe('Pi Workbench runtime state kernel', () => {
   it('commits a snapshot, then applies one ordered batch and returns its ACK cursor', () => {
     const loaded = reduce(connected(), {
       type: 'snapshot_received',
-      frame: snapshot(0, { status: 'running', goal: { title: 'Build' } }, DIGEST_A),
+      frame: snapshot(0, projection(0), DIGEST_A),
     });
     const applied = reduce(loaded.state, {
       type: 'events_received',
@@ -211,8 +227,26 @@ describe('Pi Workbench runtime state kernel', () => {
     expect(applied.state.snapshotApplied).toBe(true);
     expect(applied.state.cursor).toBe(2);
     expect(applied.state.projectionDigest).toBe(DIGEST_C);
-    expect(applied.state.projection).toEqual({ status: 'running', goal: { title: 'Build' } });
+    expect(applied.state.projection).toEqual(projection(0));
     expect(applied.state.events.map((item) => item.sequence)).toEqual([1, 2]);
+  });
+
+  it('restores the bounded authoritative timeline from a fresh snapshot', () => {
+    const state = projection(3);
+    state.timeline.items = [
+      { sequence: 1, event_type: 'turn.started', message: 'started', payload_digest: DIGEST_A, projection_sequence: 1 },
+      { sequence: 3, event_type: 'turn.progress', message: 'progress', payload_digest: DIGEST_C, projection_sequence: 3 },
+    ];
+    const applied = reduce(connected(), {
+      type: 'snapshot_received',
+      frame: snapshot(3, state, DIGEST_D),
+    });
+
+    expect(applied.state.events).toEqual([
+      { sequence: 1, event_type: 'turn.started', message: 'started', payload: {}, payload_digest: DIGEST_A, projection_sequence: 1 },
+      { sequence: 3, event_type: 'turn.progress', message: 'progress', payload: {}, payload_digest: DIGEST_C, projection_sequence: 3 },
+    ]);
+    expect(applied.state.cursor).toBe(3);
   });
 
   it('deduplicates an already committed batch but resyncs on a digest conflict without ACK', () => {
@@ -253,7 +287,7 @@ describe('Pi Workbench runtime state kernel', () => {
     const blocked = reduce(gap.state, { type: 'events_received', frame: events(1) });
     const resynced = reduce(gap.state, {
       type: 'snapshot_received',
-      frame: snapshot(4, { status: 'waiting_approval' }, DIGEST_D),
+      frame: snapshot(4, projection(4, 'waiting_approval'), DIGEST_D),
     });
     const resumed = reduce(resynced.state, {
       type: 'events_received',
@@ -299,7 +333,7 @@ describe('Pi Workbench runtime state kernel', () => {
     });
     const current = reduce(secondGeneration.state, {
       type: 'snapshot_received',
-      frame: snapshot(0, { status: 'reconnected' }, DIGEST_D, 'generation-2'),
+      frame: snapshot(0, projection(0), DIGEST_D, 'generation-2'),
     });
 
     expect(stale.outcome).toMatchObject({
@@ -314,7 +348,7 @@ describe('Pi Workbench runtime state kernel', () => {
       acknowledge: false,
     });
     expect(current.state.generation).toBe('generation-2');
-    expect(current.state.projection).toEqual({ status: 'reconnected' });
+    expect(current.state.projection).toEqual(projection(0));
   });
 
   it('fails closed on same-generation Session scope changes while allowing creation-intent binding', () => {
@@ -324,7 +358,7 @@ describe('Pi Workbench runtime state kernel', () => {
     });
     const mismatchedSnapshot = reduce(bound.state, {
       type: 'snapshot_received',
-      frame: snapshot(1, { status: 'wrong-session' }, DIGEST_D, 'generation-1', 'session-2'),
+      frame: snapshot(1, projection(1), DIGEST_D, 'generation-1', 'session-2'),
     });
     const mismatchedGenerationScope = reduce(bound.state, {
       type: 'socket_generation',
@@ -340,7 +374,7 @@ describe('Pi Workbench runtime state kernel', () => {
     });
     const createdSession = reduce(creationIntent.state, {
       type: 'snapshot_received',
-      frame: snapshot(0, { status: 'created' }, DIGEST_D, 'generation-create', 'session-created'),
+      frame: snapshot(0, projection(0), DIGEST_D, 'generation-create', 'session-created'),
     });
 
     expect(mismatchedSnapshot.outcome).toMatchObject({
@@ -421,7 +455,7 @@ describe('Pi Workbench runtime state kernel', () => {
     });
     const cursorTwo = reduce(connected(), {
       type: 'snapshot_received',
-      frame: snapshot(2, { status: 'running' }, DIGEST_D),
+      frame: snapshot(2, projection(2), DIGEST_D),
     });
     const behind = reduce(cursorTwo.state, {
       type: 'terminal_received',
@@ -515,7 +549,7 @@ describe('Pi Workbench runtime state kernel', () => {
     });
     const resumed = reduce(recoverable.state, {
       type: 'snapshot_received',
-      frame: snapshot(2, { status: 'recovered' }, DIGEST_D),
+      frame: snapshot(2, projection(2), DIGEST_D),
     });
     const failed = reduce(live.state, {
       type: 'backpressure_received',

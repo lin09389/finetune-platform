@@ -348,12 +348,23 @@ function applySnapshot(
     cursor: sequence,
     projection: clone(frame.payload.state),
     projectionDigest: frame.payload.state_digest,
-    events: [],
+    // Snapshot is authoritative: its bounded timeline replaces stale batches
+    // during first load and resync, while later batches start after cursor.
+    events: frame.payload.state.timeline.items.map((item) => ({
+      sequence: item.sequence,
+      event_type: item.event_type,
+      message: item.message,
+      payload: {},
+      payload_digest: item.payload_digest,
+      projection_sequence: item.projection_sequence,
+    })),
     terminal: null,
     backpressure: null,
     failure: null,
     resync: null,
-    eventDigests: {},
+    eventDigests: Object.fromEntries(
+      frame.payload.state.timeline.items.map((item) => [String(item.sequence), item.payload_digest]),
+    ),
     batchDigests: {},
   };
   return transition(nextState, 'snapshot', 'applied', {

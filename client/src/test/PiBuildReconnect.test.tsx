@@ -10,6 +10,7 @@ import type {
   PiClientFrame,
   PiClientReceiptPayload,
   PiClientSnapshotPayload,
+  PiWorkbenchProjection,
 } from '../agent/protocol/piClientProtocol';
 import {
   PiWorkbenchController,
@@ -44,6 +45,18 @@ function frame<TPayload extends Record<string, unknown>>(
   };
 }
 
+function projection(cursor: number): PiWorkbenchProjection {
+  return {
+    schema_version: 'agent.pi.workbench.projection.v2', status: 'running', terminal: null,
+    recovery: { availability: 'unavailable' },
+    timeline: { availability: 'available', cursor, before_sequence: null, truncated: false, items: [] },
+    pending_approval: null, queues: { steering: [], follow_up: [] },
+    session_tree: { availability: 'unavailable' }, compaction: { availability: 'unavailable' },
+    goal: { availability: 'unavailable' }, context: { availability: 'unavailable' },
+    provenance: { availability: 'unavailable' },
+  };
+}
+
 function snapshot(
   sequence = 0,
   generation = 'generation-1',
@@ -54,7 +67,7 @@ function snapshot(
     {
       sequence,
       projection_schema_version: 'agent.pi.workbench.projection.v2',
-      state: { status: 'running' },
+      state: projection(sequence),
       state_digest: DIGEST_A,
     },
     generation,

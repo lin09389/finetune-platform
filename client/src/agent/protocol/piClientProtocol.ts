@@ -48,8 +48,7 @@ export interface PiClientCommandPayload extends Record<string, unknown> {
 export interface PiClientSnapshotPayload extends Record<string, unknown> {
   sequence: number;
   projection_schema_version: typeof PI_WORKBENCH_PROJECTION_VERSION;
-  /** Decoded frames are validated as PiWorkbenchProjection before this is exposed. */
-  state: Record<string, unknown>;
+  state: PiWorkbenchProjection;
   state_digest: string;
 }
 
@@ -68,12 +67,26 @@ export interface PiWorkbenchPendingApproval extends Record<string, unknown> {
   tool: { name: string; summary: string };
 }
 
+export interface PiWorkbenchTimelineItem extends Record<string, unknown> {
+  sequence: number;
+  event_type: string;
+  message: string;
+  payload_digest: string;
+  projection_sequence: number;
+}
+
 export interface PiWorkbenchProjection extends Record<string, unknown> {
   schema_version: typeof PI_WORKBENCH_PROJECTION_VERSION;
   status: PiWorkbenchStatus;
   terminal: { status: 'completed' | 'failed' | 'interrupted' | 'needs_manual_review'; reason_code: string } | null;
   recovery: PiWorkbenchAvailability;
-  timeline: { availability: 'available'; cursor: number };
+  timeline: {
+    availability: 'available';
+    cursor: number;
+    before_sequence: number | null;
+    truncated: boolean;
+    items: PiWorkbenchTimelineItem[];
+  };
   pending_approval: PiWorkbenchPendingApproval | null;
   queues: { steering: []; follow_up: [] };
   session_tree: PiWorkbenchAvailability;
@@ -284,8 +297,26 @@ function workbenchProjection(value: unknown): void {
   }
   availability(projection.recovery);
   const timeline = object(projection.timeline);
-  exact(timeline, ['availability', 'cursor']);
-  if (timeline.availability !== 'available' || !Number.isSafeInteger(timeline.cursor) || (timeline.cursor as number) < -1) fail();
+  exact(timeline, ['availability', 'cursor', 'before_sequence', 'truncated', 'items']);
+  if (timeline.availability !== 'available' || typeof timeline.cursor !== 'number' || !Number.isSafeInteger(timeline.cursor) || timeline.cursor < -1) fail();
+  const cursor = timeline.cursor;
+  const beforeSequence = timeline.before_sequence === null
+    ? null
+    : typeof timeline.before_sequence === 'number' && Number.isSafeInteger(timeline.before_sequence) && timeline.before_sequence >= 0
+      ? timeline.before_sequence
+      : fail();
+  if (typeof timeline.truncated !== 'boolean' || !Array.isArray(timeline.items) || timeline.items.length > 32 || timeline.truncated !== (beforeSequence !== null)) fail();
+  const items = timeline.items;
+  let priorSequence = -1;
+  items.forEach((raw) => {
+    const item = object(raw);
+    exact(item, ['sequence', 'event_type', 'message', 'payload_digest', 'projection_sequence']);
+    sequence(item.sequence); sequence(item.projection_sequence); digest(item.payload_digest);
+    boundedText(item.event_type, 200); boundedText(item.message, 10_000);
+    if (item.sequence <= priorSequence || item.sequence > cursor || item.projection_sequence !== item.sequence) fail();
+    priorSequence = item.sequence as number;
+  });
+  if (beforeSequence !== null && (items.length === 0 || beforeSequence >= (items[0] as Record<string, number>).sequence!)) fail();
   if (projection.pending_approval !== null) {
     const pending = object(projection.pending_approval);
     exact(pending, ['part_id', 'allowed_decisions', 'tool']);
@@ -331,6 +362,7 @@ function validatePayload(type: PiClientFrameType, raw: unknown, sessionId: strin
     exact(payload, ['sequence', 'projection_schema_version', 'state', 'state_digest']);
     if (payload.sequence !== -1) sequence(payload.sequence);
     digest(payload.state_digest); workbenchProjection(payload.state);
+    if ((payload.state as Record<string, unknown>).timeline === undefined || ((payload.state as { timeline: { cursor: number } }).timeline.cursor !== payload.sequence)) fail();
     if (payload.projection_schema_version !== PI_WORKBENCH_PROJECTION_VERSION) fail();
   } else if (type === 'server.events') {
     exact(payload, ['from_sequence', 'to_sequence', 'projection_digest', 'events']);

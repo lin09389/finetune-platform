@@ -13,6 +13,7 @@ from typing import Any, Final
 from .contracts import FORBIDDEN_SECRET_FIELD_NAMES
 
 WORKBENCH_PROJECTION_SCHEMA_VERSION: Final = "agent.pi.workbench.projection.v2"
+MAX_WORKBENCH_TIMELINE_ITEMS: Final = 32
 
 _STATUSES: Final = frozenset(
     {
@@ -78,6 +79,68 @@ def _availability(value: Any) -> dict[str, str]:
     return {"availability": str(availability)}
 
 
+def _sequence(value: Any, *, allow_negative_one: bool = False) -> int:
+    minimum = -1 if allow_negative_one else 0
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise WorkbenchProjectionError("Workbench projection sequence is invalid")
+    return value
+
+
+def _digest(value: Any) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+        raise WorkbenchProjectionError("Workbench projection digest is invalid")
+    return value
+
+
+def _timeline(value: Any, *, projection_sequence: int) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise WorkbenchProjectionError("timeline partition must be an object")
+    _exact(value, {"availability", "cursor", "before_sequence", "truncated", "items"})
+    if value.get("availability") != "available" or _sequence(value.get("cursor"), allow_negative_one=True) != projection_sequence:
+        raise WorkbenchProjectionError("timeline partition is invalid")
+    before_sequence = value.get("before_sequence")
+    if before_sequence is not None:
+        before_sequence = _sequence(before_sequence)
+    if not isinstance(value.get("truncated"), bool) or not isinstance(value.get("items"), list):
+        raise WorkbenchProjectionError("timeline window is invalid")
+    items = value["items"]
+    if len(items) > MAX_WORKBENCH_TIMELINE_ITEMS:
+        raise WorkbenchProjectionError("timeline window exceeds its bound")
+    if bool(value["truncated"]) != (before_sequence is not None):
+        raise WorkbenchProjectionError("timeline truncation marker is invalid")
+    checked: list[dict[str, Any]] = []
+    previous = -1
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            raise WorkbenchProjectionError("timeline item must be an object")
+        _exact(raw, {"sequence", "event_type", "message", "payload_digest", "projection_sequence"})
+        sequence = _sequence(raw.get("sequence"))
+        if sequence <= previous or sequence > projection_sequence:
+            raise WorkbenchProjectionError("timeline item sequence is invalid")
+        item_projection_sequence = _sequence(raw.get("projection_sequence"))
+        if item_projection_sequence != sequence:
+            raise WorkbenchProjectionError("timeline item projection identity is invalid")
+        checked.append(
+            {
+                "sequence": sequence,
+                "event_type": _text(raw.get("event_type"), max_bytes=200),
+                "message": _text(raw.get("message")),
+                "payload_digest": _digest(raw.get("payload_digest")),
+                "projection_sequence": item_projection_sequence,
+            }
+        )
+        previous = sequence
+    if before_sequence is not None and (not checked or before_sequence >= checked[0]["sequence"]):
+        raise WorkbenchProjectionError("timeline before_sequence is invalid")
+    return {
+        "availability": "available",
+        "cursor": projection_sequence,
+        "before_sequence": before_sequence,
+        "truncated": bool(value["truncated"]),
+        "items": checked,
+    }
+
+
 def _pending_approval(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -124,12 +187,8 @@ def validate_workbench_projection(value: Any) -> dict[str, Any]:
             raise WorkbenchProjectionError("terminal status is invalid")
         _text(terminal.get("reason_code"), max_bytes=100)
     recovery = _availability(value.get("recovery"))
-    timeline = value.get("timeline")
-    if not isinstance(timeline, Mapping):
-        raise WorkbenchProjectionError("timeline partition must be an object")
-    _exact(timeline, {"availability", "cursor"})
-    if timeline.get("availability") != "available" or not isinstance(timeline.get("cursor"), int) or isinstance(timeline.get("cursor"), bool) or timeline["cursor"] < -1:
-        raise WorkbenchProjectionError("timeline partition is invalid")
+    projection_sequence = _sequence(value.get("timeline", {}).get("cursor") if isinstance(value.get("timeline"), Mapping) else None, allow_negative_one=True)
+    timeline = _timeline(value.get("timeline"), projection_sequence=projection_sequence)
     queues = value.get("queues")
     if not isinstance(queues, Mapping):
         raise WorkbenchProjectionError("queue partition must be an object")
@@ -141,7 +200,7 @@ def validate_workbench_projection(value: Any) -> dict[str, Any]:
         "status": str(value["status"]),
         "terminal": None if terminal is None else {"status": str(terminal["status"]), "reason_code": _text(terminal["reason_code"], max_bytes=100)},
         "recovery": recovery,
-        "timeline": {"availability": "available", "cursor": int(timeline["cursor"])},
+        "timeline": timeline,
         "pending_approval": _pending_approval(value.get("pending_approval")),
         "queues": {"steering": [], "follow_up": []},
         "session_tree": _availability(value.get("session_tree")),
@@ -154,7 +213,12 @@ def validate_workbench_projection(value: Any) -> dict[str, Any]:
     return checked
 
 
-def normalize_workbench_projection(source: Mapping[str, Any], *, sequence: int = -1) -> dict[str, Any]:
+def normalize_workbench_projection(
+    source: Mapping[str, Any],
+    *,
+    sequence: int = -1,
+    timeline: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Create the exact v2 public projection from the tiny trusted write input."""
 
     if not isinstance(source, Mapping) or set(source) - {"status", "pending_approval", "terminal"}:
@@ -169,7 +233,13 @@ def normalize_workbench_projection(source: Mapping[str, Any], *, sequence: int =
             "status": status,
             "terminal": terminal,
             "recovery": {"availability": "unavailable"},
-            "timeline": {"availability": "available", "cursor": sequence},
+            "timeline": timeline or {
+                "availability": "available",
+                "cursor": sequence,
+                "before_sequence": None,
+                "truncated": False,
+                "items": [],
+            },
             "pending_approval": source.get("pending_approval"),
             "queues": {"steering": [], "follow_up": []},
             "session_tree": {"availability": "unavailable"},
@@ -183,6 +253,7 @@ def normalize_workbench_projection(source: Mapping[str, Any], *, sequence: int =
 
 __all__ = [
     "WORKBENCH_PROJECTION_SCHEMA_VERSION",
+    "MAX_WORKBENCH_TIMELINE_ITEMS",
     "WorkbenchProjectionError",
     "normalize_workbench_projection",
     "validate_workbench_projection",

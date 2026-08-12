@@ -73,6 +73,9 @@ describe('agent.client.v2 shared contract', () => {
     delete state.runtime_token;
     (snapshot.payload as Record<string, unknown>).projection_schema_version = 'agent.pi.workbench.projection.v1';
     expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
+    (snapshot.payload as Record<string, unknown>).projection_schema_version = 'agent.pi.workbench.projection.v2';
+    ((state.timeline as Record<string, unknown>).cursor) = 1;
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
   });
 
   it.each([

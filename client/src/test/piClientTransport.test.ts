@@ -53,7 +53,7 @@ function snapshotFrame(sequence: number): string {
       state: {
         schema_version: 'agent.pi.workbench.projection.v2', status: 'running', terminal: null,
         recovery: { availability: 'unavailable' },
-        timeline: { availability: 'available', cursor: sequence },
+        timeline: { availability: 'available', cursor: sequence, before_sequence: null, truncated: false, items: [] },
         pending_approval: null, queues: { steering: [], follow_up: [] },
         session_tree: { availability: 'unavailable' }, compaction: { availability: 'unavailable' },
         goal: { availability: 'unavailable' }, context: { availability: 'unavailable' },

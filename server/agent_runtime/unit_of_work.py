@@ -44,6 +44,7 @@ from .repository import (
     utc_now,
 )
 from .workbench_projection import (
+    MAX_WORKBENCH_TIMELINE_ITEMS,
     WORKBENCH_PROJECTION_SCHEMA_VERSION,
     WorkbenchProjectionError,
     normalize_workbench_projection,
@@ -1050,10 +1051,19 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         session_id: str,
         sequence: int,
         state: Mapping[str, Any],
+        public_event: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         conn = self._require_connection()
         try:
-            value = normalize_workbench_projection(state, sequence=sequence)
+            value = normalize_workbench_projection(
+                state,
+                sequence=sequence,
+                timeline=self._timeline_window(
+                    session_id=session_id,
+                    sequence=sequence,
+                    public_event=public_event,
+                ),
+            )
         except WorkbenchProjectionError as exc:
             raise AgentRuntimeRepositoryError("Workbench projection violates its public contract") from exc
         digest = state_digest(value)
@@ -1103,6 +1113,67 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         result = dict(row)
         result["state"] = load_json(result.pop("state_json", None), {})
         return result
+
+    def _timeline_window(
+        self,
+        *,
+        session_id: str,
+        sequence: int,
+        public_event: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Build a bounded public timeline before the matching outbox row exists."""
+
+        conn = self._require_connection()
+        limit = MAX_WORKBENCH_TIMELINE_ITEMS - (1 if public_event is not None else 0)
+        comparator = "<" if public_event is not None else "<="
+        rows = conn.execute(
+            f"""
+            SELECT sequence, event_type, message, payload_digest, projection_sequence
+            FROM agent_runtime_public_outbox
+            WHERE session_id = ? AND sequence {comparator} ?
+            ORDER BY sequence DESC
+            LIMIT ?
+            """,
+            (session_id, sequence, limit + 1),
+        ).fetchall()
+        truncated = len(rows) > limit
+        kept = list(reversed(rows[:limit]))
+        items = [
+            {
+                "sequence": int(row["sequence"]),
+                "event_type": str(row["event_type"]),
+                "message": _sanitize_public_message(str(row["message"])),
+                "payload_digest": str(row["payload_digest"]),
+                "projection_sequence": int(row["projection_sequence"]),
+            }
+            for row in kept
+        ]
+        if public_event is not None:
+            event_type = str(public_event.get("event_type") or public_event.get("type") or "").strip()
+            if not event_type:
+                raise AgentRuntimeRepositoryError("public timeline event requires event_type")
+            message = _sanitize_public_message(str(public_event.get("message") or event_type))
+            payload = sanitize_public_payload(public_event.get("payload") or {})
+            if not isinstance(payload, dict):
+                payload = {}
+            items.append(
+                {
+                    "sequence": sequence,
+                    "event_type": event_type,
+                    "message": message,
+                    "payload_digest": payload_digest(
+                        {"event_type": event_type, "message": message, "payload": payload}
+                    ),
+                    "projection_sequence": sequence,
+                }
+            )
+        return {
+            "availability": "available",
+            "cursor": sequence,
+            "before_sequence": int(rows[limit]["sequence"]) if truncated else None,
+            "truncated": truncated,
+            "items": items,
+        }
 
     def _write_outbox(
         self,
@@ -1776,6 +1847,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
                 session_id=session_id,
                 sequence=journal_sequence,
                 state=projection_state,
+                public_event=public_event,
             )
             self._fail_after("projection")
 
@@ -1882,6 +1954,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
                 session_id=session_id,
                 sequence=journal_sequence,
                 state=projection_state,
+                public_event=public_event,
             )
             self._fail_after("projection")
         outbox = None
@@ -2101,6 +2174,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             session_id=session_id,
             sequence=sequence,
             state={"status": "waiting_approval", "pending_approval": public_pending_approval},
+            public_event=public_event_value,
         )
         self._fail_after("projection")
         outbox = self._write_outbox(session_id=session_id, sequence=sequence, public_event=public_event_value)
@@ -2284,6 +2358,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
                 session_id=session_id,
                 sequence=int(journal["sequence"]),
                 state=projection,
+                public_event=public_event,
             )
             self._fail_after("projection")
         outbox = None
@@ -2722,7 +2797,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
 
 def _sanitize_public_message(message: str) -> str:
     value = sanitize_public_payload(message)
-    return str(value)[:10_000]
+    return str(value).encode("utf-8")[:10_000].decode("utf-8", errors="ignore")
 
 
 __all__ = ["AgentRuntimeUnitOfWork"]
