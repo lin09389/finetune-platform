@@ -234,8 +234,8 @@ describe('Pi Workbench runtime state kernel', () => {
   it('restores the bounded authoritative timeline from a fresh snapshot', () => {
     const state = projection(3);
     state.timeline.items = [
-      { sequence: 1, event_type: 'turn.started', message: 'started', payload_digest: DIGEST_A, projection_sequence: 1 },
-      { sequence: 3, event_type: 'turn.progress', message: 'progress', payload_digest: DIGEST_C, projection_sequence: 3 },
+      { sequence: 1, event_type: 'turn.started', message: 'started', payload: { turn_id: 'turn-1' }, payload_digest: DIGEST_A, projection_sequence: 1 },
+      { sequence: 3, event_type: 'turn.progress', message: 'progress', payload: { diff: { relative_path: 'src/main.ts' } }, payload_digest: DIGEST_C, projection_sequence: 3 },
     ];
     const applied = reduce(connected(), {
       type: 'snapshot_received',
@@ -243,8 +243,8 @@ describe('Pi Workbench runtime state kernel', () => {
     });
 
     expect(applied.state.events).toEqual([
-      { sequence: 1, event_type: 'turn.started', message: 'started', payload: {}, payload_digest: DIGEST_A, projection_sequence: 1 },
-      { sequence: 3, event_type: 'turn.progress', message: 'progress', payload: {}, payload_digest: DIGEST_C, projection_sequence: 3 },
+      { sequence: 1, event_type: 'turn.started', message: 'started', payload: { turn_id: 'turn-1' }, payload_digest: DIGEST_A, projection_sequence: 1 },
+      { sequence: 3, event_type: 'turn.progress', message: 'progress', payload: { diff: { relative_path: 'src/main.ts' } }, payload_digest: DIGEST_C, projection_sequence: 3 },
     ]);
     expect(applied.state.cursor).toBe(3);
   });

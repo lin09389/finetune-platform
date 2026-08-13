@@ -35,7 +35,7 @@ def _write(repository: AgentRuntimeRepository):
         idempotency_key="idempotency-1",
         operation_type="runtime.start_turn",
         payload={"prompt": "inspect"},
-        session_status="waiting_approval",
+        session_status="running",
         model_request={
             "request_id": "request-1",
             "turn_id": "turn-1",
@@ -64,7 +64,7 @@ def _write(repository: AgentRuntimeRepository):
             "decision": "pending",
         },
         workbench_projection={
-            "status": "waiting_approval",
+            "status": "running",
         },
         public_event={
             "event_type": "approval.pending",

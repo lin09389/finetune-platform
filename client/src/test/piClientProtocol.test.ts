@@ -78,6 +78,26 @@ describe('agent.client.v2 shared contract', () => {
     expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
   });
 
+  it('requires strict bounded public payloads on authoritative timeline items', () => {
+    const snapshot = structuredClone(golden.valid.find((testCase) => testCase.name === 'snapshot')!.frame);
+    const timeline = ((snapshot.payload as { state: { timeline: Record<string, unknown> } }).state.timeline);
+    timeline.items = [{
+      sequence: 6,
+      event_type: 'diff.updated',
+      message: 'Diff ready',
+      payload: { diff: { relative_path: 'src/main.ts', additions: 2 } },
+      payload_digest: 'f'.repeat(64),
+      projection_sequence: 6,
+    }];
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).not.toThrow();
+    delete (timeline.items as Array<Record<string, unknown>>)[0]!.payload;
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
+    (timeline.items as Array<Record<string, unknown>>)[0]!.payload = { runtime_token: 'private' };
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
+    (timeline.items as Array<Record<string, unknown>>)[0]!.payload = { diff: '界'.repeat(16_385) };
+    expect(() => decodePiClientFrame(JSON.stringify(snapshot))).toThrow();
+  });
+
   it.each([
     ['receipt', 'error_code'],
     ['terminal', 'reason_code'],

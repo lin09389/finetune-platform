@@ -7,6 +7,10 @@ than guessed from private runtime state.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import re
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -14,6 +18,8 @@ from .contracts import FORBIDDEN_SECRET_FIELD_NAMES
 
 WORKBENCH_PROJECTION_SCHEMA_VERSION: Final = "agent.pi.workbench.projection.v2"
 MAX_WORKBENCH_TIMELINE_ITEMS: Final = 32
+MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES: Final = 16_384
+MAX_WORKBENCH_TIMELINE_BYTES: Final = 524_288
 
 _STATUSES: Final = frozenset(
     {
@@ -32,6 +38,10 @@ _STATUSES: Final = frozenset(
 _AVAILABILITY: Final = frozenset({"available", "unavailable"})
 _DECISIONS: Final = ("approve", "reject")
 _ID_CHARS: Final = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
+_ABSOLUTE_HOST_PATH: Final = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"']+|\\\\[^\\\s\"']+\\[^\s\"']+|/(?:Users|home|var|tmp|etc|workspace)/[^\s\"']+)"
+)
+_MAX_SAFE_INTEGER: Final = 9_007_199_254_740_991
 
 
 class WorkbenchProjectionError(ValueError):
@@ -55,9 +65,28 @@ def _text(value: Any, *, max_bytes: int = 10_000) -> str:
     return value
 
 
+def _canonical_json(value: Any) -> str:
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise WorkbenchProjectionError("Workbench projection contains an unsupported public value") from exc
+
+
+def _json_bytes(value: Any) -> int:
+    return len(_canonical_json(value).encode("utf-8"))
+
+
 def _public_value(value: Any) -> None:
     if isinstance(value, Mapping):
         for key, nested in value.items():
+            if not isinstance(key, str):
+                raise WorkbenchProjectionError("public Workbench object keys must be strings")
             normalized = str(key).lower().replace("-", "_")
             if normalized in FORBIDDEN_SECRET_FIELD_NAMES or "reasoning" in normalized:
                 raise WorkbenchProjectionError("private fields are forbidden in a Workbench projection")
@@ -65,8 +94,45 @@ def _public_value(value: Any) -> None:
     elif isinstance(value, list | tuple):
         for nested in value:
             _public_value(nested)
-    elif isinstance(value, str) and (value.startswith("/") or ":\\" in value):
-        raise WorkbenchProjectionError("absolute private paths are forbidden in a Workbench projection")
+    elif isinstance(value, str):
+        if _ABSOLUTE_HOST_PATH.search(value):
+            raise WorkbenchProjectionError("absolute private paths are forbidden in a Workbench projection")
+    elif value is None or isinstance(value, bool):
+        return
+    elif isinstance(value, int):
+        if not -_MAX_SAFE_INTEGER <= value <= _MAX_SAFE_INTEGER:
+            raise WorkbenchProjectionError("public Workbench integer exceeds the wire-safe range")
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise WorkbenchProjectionError("public Workbench number must be finite")
+    else:
+        raise WorkbenchProjectionError("Workbench projection contains an unsupported public value")
+
+
+def validate_public_event_payload(value: Any) -> dict[str, Any]:
+    """Return one strict JSON public payload within the per-event wire budget."""
+
+    if not isinstance(value, Mapping):
+        raise WorkbenchProjectionError("public event payload must be an object")
+    _public_value(value)
+    encoded = _canonical_json(value)
+    if len(encoded.encode("utf-8")) > MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES:
+        raise WorkbenchProjectionError("public event payload exceeds its byte limit")
+    decoded = json.loads(encoded)
+    if not isinstance(decoded, dict):  # pragma: no cover - guarded by Mapping above
+        raise WorkbenchProjectionError("public event payload must remain an object")
+    return decoded
+
+
+def public_event_payload_digest(*, event_type: str, message: str, payload: Mapping[str, Any]) -> str:
+    """Digest the exact public event object shared by outbox and timeline."""
+
+    checked_payload = validate_public_event_payload(payload)
+    return hashlib.sha256(
+        _canonical_json(
+            {"event_type": event_type, "message": message, "payload": checked_payload}
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _availability(value: Any) -> dict[str, str]:
@@ -92,6 +158,36 @@ def _digest(value: Any) -> str:
     return value
 
 
+def _timeline_item(raw: Any, *, projection_sequence: int) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise WorkbenchProjectionError("timeline item must be an object")
+    _exact(raw, {"sequence", "event_type", "message", "payload", "payload_digest", "projection_sequence"})
+    sequence = _sequence(raw.get("sequence"))
+    if sequence > projection_sequence:
+        raise WorkbenchProjectionError("timeline item sequence is invalid")
+    item_projection_sequence = _sequence(raw.get("projection_sequence"))
+    if item_projection_sequence != sequence:
+        raise WorkbenchProjectionError("timeline item projection identity is invalid")
+    event_type = _text(raw.get("event_type"), max_bytes=200)
+    message = _text(raw.get("message"))
+    payload = validate_public_event_payload(raw.get("payload"))
+    digest = _digest(raw.get("payload_digest"))
+    if digest != public_event_payload_digest(
+        event_type=event_type,
+        message=message,
+        payload=payload,
+    ):
+        raise WorkbenchProjectionError("timeline payload digest does not match its public event")
+    return {
+        "sequence": sequence,
+        "event_type": event_type,
+        "message": message,
+        "payload": payload,
+        "payload_digest": digest,
+        "projection_sequence": item_projection_sequence,
+    }
+
+
 def _timeline(value: Any, *, projection_sequence: int) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise WorkbenchProjectionError("timeline partition must be an object")
@@ -111,34 +207,64 @@ def _timeline(value: Any, *, projection_sequence: int) -> dict[str, Any]:
     checked: list[dict[str, Any]] = []
     previous = -1
     for raw in items:
-        if not isinstance(raw, Mapping):
-            raise WorkbenchProjectionError("timeline item must be an object")
-        _exact(raw, {"sequence", "event_type", "message", "payload_digest", "projection_sequence"})
-        sequence = _sequence(raw.get("sequence"))
-        if sequence <= previous or sequence > projection_sequence:
+        item = _timeline_item(raw, projection_sequence=projection_sequence)
+        sequence = int(item["sequence"])
+        if sequence <= previous:
             raise WorkbenchProjectionError("timeline item sequence is invalid")
-        item_projection_sequence = _sequence(raw.get("projection_sequence"))
-        if item_projection_sequence != sequence:
-            raise WorkbenchProjectionError("timeline item projection identity is invalid")
-        checked.append(
-            {
-                "sequence": sequence,
-                "event_type": _text(raw.get("event_type"), max_bytes=200),
-                "message": _text(raw.get("message")),
-                "payload_digest": _digest(raw.get("payload_digest")),
-                "projection_sequence": item_projection_sequence,
-            }
-        )
+        checked.append(item)
         previous = sequence
     if before_sequence is not None and (not checked or before_sequence >= checked[0]["sequence"]):
         raise WorkbenchProjectionError("timeline before_sequence is invalid")
-    return {
+    result = {
         "availability": "available",
         "cursor": projection_sequence,
         "before_sequence": before_sequence,
         "truncated": bool(value["truncated"]),
         "items": checked,
     }
+    if _json_bytes(result) > MAX_WORKBENCH_TIMELINE_BYTES:
+        raise WorkbenchProjectionError("timeline window exceeds its byte limit")
+    return result
+
+
+def build_workbench_timeline(
+    items: list[Mapping[str, Any]],
+    *,
+    projection_sequence: int,
+) -> dict[str, Any]:
+    """Deterministically keep the newest strict events within both bounds."""
+
+    checked: list[dict[str, Any]] = []
+    previous = -1
+    for raw in items:
+        item = _timeline_item(raw, projection_sequence=projection_sequence)
+        sequence = int(item["sequence"])
+        if sequence <= previous:
+            raise WorkbenchProjectionError("timeline item sequence is invalid")
+        checked.append(item)
+        previous = sequence
+    before_sequence: int | None = None
+    while checked:
+        candidate = {
+            "availability": "available",
+            "cursor": projection_sequence,
+            "before_sequence": before_sequence,
+            "truncated": before_sequence is not None,
+            "items": checked,
+        }
+        if len(checked) <= MAX_WORKBENCH_TIMELINE_ITEMS and _json_bytes(candidate) <= MAX_WORKBENCH_TIMELINE_BYTES:
+            return _timeline(candidate, projection_sequence=projection_sequence)
+        before_sequence = int(checked.pop(0)["sequence"])
+    return _timeline(
+        {
+            "availability": "available",
+            "cursor": projection_sequence,
+            "before_sequence": None,
+            "truncated": False,
+            "items": [],
+        },
+        projection_sequence=projection_sequence,
+    )
 
 
 def _pending_approval(value: Any) -> dict[str, Any] | None:
@@ -253,8 +379,13 @@ def normalize_workbench_projection(
 
 __all__ = [
     "WORKBENCH_PROJECTION_SCHEMA_VERSION",
+    "MAX_WORKBENCH_TIMELINE_BYTES",
     "MAX_WORKBENCH_TIMELINE_ITEMS",
+    "MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES",
     "WorkbenchProjectionError",
+    "build_workbench_timeline",
     "normalize_workbench_projection",
+    "public_event_payload_digest",
+    "validate_public_event_payload",
     "validate_workbench_projection",
 ]

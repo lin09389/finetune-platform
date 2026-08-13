@@ -1,6 +1,8 @@
 export const PI_CLIENT_PROTOCOL_VERSION = 'agent.client.v2' as const;
 export const PI_WORKBENCH_PROJECTION_VERSION = 'agent.pi.workbench.projection.v2' as const;
 export const MAX_PI_CLIENT_FRAME_BYTES = 1_048_576;
+export const MAX_PI_WORKBENCH_TIMELINE_PAYLOAD_BYTES = 16_384;
+export const MAX_PI_WORKBENCH_TIMELINE_BYTES = 524_288;
 export const PI_CLIENT_COMMAND_KINDS = [
   'session.create',
   'session.bind',
@@ -71,6 +73,7 @@ export interface PiWorkbenchTimelineItem extends Record<string, unknown> {
   sequence: number;
   event_type: string;
   message: string;
+  payload: Record<string, unknown>;
   payload_digest: string;
   projection_sequence: number;
 }
@@ -272,6 +275,39 @@ function commandData(kind: PiClientCommandKind, value: unknown): void {
   safeJson(data);
 }
 
+const ABSOLUTE_HOST_PATH = /(?:[A-Za-z]:[\\/][^\s"']+|\\\\[^\\\s"']+\\[^\s"']+|\/(?:Users|home|var|tmp|etc|workspace)\/[^\s"']+)/;
+
+function publicSafeJson(value: unknown): void {
+  if (typeof value === 'string') {
+    if (ABSOLUTE_HOST_PATH.test(value)) fail();
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach(publicSafeJson);
+    return;
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = object(value);
+    for (const [key, nested] of Object.entries(record)) {
+      const normalized = key.toLowerCase().replace(/-/g, '_');
+      if (SECRET_KEYS.has(normalized) || normalized.includes('reasoning')) fail();
+      publicSafeJson(nested);
+    }
+    return;
+  }
+  safeJson(value);
+}
+
+function jsonBytes(value: unknown): number {
+  let encoded: string;
+  try {
+    encoded = JSON.stringify(value);
+  } catch {
+    return fail();
+  }
+  return new TextEncoder().encode(encoded).byteLength;
+}
+
 function availability(value: unknown): void {
   const partition = object(value);
   exact(partition, ['availability']);
@@ -310,13 +346,16 @@ function workbenchProjection(value: unknown): void {
   let priorSequence = -1;
   items.forEach((raw) => {
     const item = object(raw);
-    exact(item, ['sequence', 'event_type', 'message', 'payload_digest', 'projection_sequence']);
+    exact(item, ['sequence', 'event_type', 'message', 'payload', 'payload_digest', 'projection_sequence']);
     sequence(item.sequence); sequence(item.projection_sequence); digest(item.payload_digest);
     boundedText(item.event_type, 200); boundedText(item.message, 10_000);
+    object(item.payload); publicSafeJson(item.payload);
+    if (jsonBytes(item.payload) > MAX_PI_WORKBENCH_TIMELINE_PAYLOAD_BYTES) fail();
     if (item.sequence <= priorSequence || item.sequence > cursor || item.projection_sequence !== item.sequence) fail();
     priorSequence = item.sequence as number;
   });
   if (beforeSequence !== null && (items.length === 0 || beforeSequence >= (items[0] as Record<string, number>).sequence!)) fail();
+  if (jsonBytes(timeline) > MAX_PI_WORKBENCH_TIMELINE_BYTES) fail();
   if (projection.pending_approval !== null) {
     const pending = object(projection.pending_approval);
     exact(pending, ['part_id', 'allowed_decisions', 'tool']);
@@ -374,7 +413,8 @@ function validatePayload(type: PiClientFrameType, raw: unknown, sessionId: strin
       sequence(event.sequence); sequence(event.projection_sequence); digest(event.payload_digest);
       boundedText(event.event_type, 200);
       if (typeof event.message !== 'string' || new TextEncoder().encode(event.message).byteLength > 10_000) fail();
-      object(event.payload);
+      object(event.payload); publicSafeJson(event.payload);
+      if (jsonBytes(event.payload) > MAX_PI_WORKBENCH_TIMELINE_PAYLOAD_BYTES) fail();
       if (event.sequence !== (payload.from_sequence as number) + index) fail();
     });
     if ((payload.events[payload.events.length - 1] as Record<string, unknown>).sequence !== payload.to_sequence) fail();

@@ -40,6 +40,7 @@ from .repository import (
     canonical_json,
     load_json,
     payload_digest,
+    prepare_public_event,
     sanitize_public_payload,
     utc_now,
 )
@@ -47,7 +48,9 @@ from .workbench_projection import (
     MAX_WORKBENCH_TIMELINE_ITEMS,
     WORKBENCH_PROJECTION_SCHEMA_VERSION,
     WorkbenchProjectionError,
+    build_workbench_timeline,
     normalize_workbench_projection,
+    public_event_payload_digest,
 )
 
 
@@ -1045,6 +1048,86 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         _decode_payload(result)
         return result
 
+    def _authoritative_projection_source(
+        self,
+        *,
+        session_id: str,
+        source: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Rebuild persistent public partitions from session-bound DB facts."""
+
+        conn = self._require_connection()
+        if set(source) - {"status", "pending_approval", "terminal"}:
+            raise AgentRuntimeRepositoryError("Workbench projection source fields are not supported")
+        session_status = self._session_status(session_id)
+        supplied_status = source.get("status")
+        projection_status = str(supplied_status or session_status)
+        if (session_status == "waiting_approval") != (projection_status == "waiting_approval"):
+            raise RuntimeIdentityConflict("Workbench approval status drifted from its session")
+        pending_rows = conn.execute(
+            """
+            SELECT id, payload FROM agent_parts
+            WHERE session_id = ? AND type = 'permission' AND status = 'pending'
+            ORDER BY created_at ASC, id ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        if len(pending_rows) > 1:
+            raise RuntimeIdentityConflict("Workbench projection has ambiguous pending approvals")
+        if session_status == "waiting_approval" and len(pending_rows) != 1:
+            raise RuntimeIdentityConflict("waiting approval session lacks one authoritative permission part")
+        if session_status != "waiting_approval" and pending_rows:
+            raise RuntimeIdentityConflict("pending permission part drifted from its session status")
+
+        pending_approval = None
+        if pending_rows:
+            part = pending_rows[0]
+            part_payload = load_json(part["payload"], {})
+            if not isinstance(part_payload, dict):
+                raise RuntimeIdentityConflict("pending permission part payload is invalid")
+            tool_name = sanitize_public_payload(part_payload.get("tool") or "tool")
+            if (
+                not isinstance(tool_name, str)
+                or not tool_name
+                or len(tool_name.encode("utf-8")) > 200
+            ):
+                tool_name = "tool"
+            summary = sanitize_public_payload(
+                part_payload.get("public_summary") or "Approval required"
+            )
+            if (
+                not isinstance(summary, str)
+                or not summary
+                or len(summary.encode("utf-8")) > 10_000
+            ):
+                summary = "Approval required"
+            pending_approval = {
+                "part_id": str(part["id"]),
+                "allowed_decisions": ["approve", "reject"],
+                "tool": {"name": tool_name, "summary": summary},
+            }
+            supplied_pending = source.get("pending_approval")
+            if supplied_pending is not None:
+                try:
+                    checked_supplied = normalize_workbench_projection(
+                        {
+                            "status": "waiting_approval",
+                            "pending_approval": supplied_pending,
+                        }
+                    )["pending_approval"]
+                except WorkbenchProjectionError as exc:
+                    raise RuntimeIdentityConflict("Workbench pending approval input is invalid") from exc
+                if checked_supplied != pending_approval:
+                    raise RuntimeIdentityConflict("Workbench pending approval identity drifted")
+
+        result: dict[str, Any] = {
+            "status": projection_status,
+            "pending_approval": pending_approval,
+        }
+        if "terminal" in source:
+            result["terminal"] = source["terminal"]
+        return result
+
     def _write_projection(
         self,
         *,
@@ -1055,8 +1138,12 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
     ) -> dict[str, Any]:
         conn = self._require_connection()
         try:
+            authoritative_source = self._authoritative_projection_source(
+                session_id=session_id,
+                source=state,
+            )
             value = normalize_workbench_projection(
-                state,
+                authoritative_source,
                 sequence=sequence,
                 timeline=self._timeline_window(
                     session_id=session_id,
@@ -1124,56 +1211,48 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         """Build a bounded public timeline before the matching outbox row exists."""
 
         conn = self._require_connection()
-        limit = MAX_WORKBENCH_TIMELINE_ITEMS - (1 if public_event is not None else 0)
+        limit = MAX_WORKBENCH_TIMELINE_ITEMS + 1
         comparator = "<" if public_event is not None else "<="
         rows = conn.execute(
             f"""
-            SELECT sequence, event_type, message, payload_digest, projection_sequence
+            SELECT *
             FROM agent_runtime_public_outbox
             WHERE session_id = ? AND sequence {comparator} ?
             ORDER BY sequence DESC
             LIMIT ?
             """,
-            (session_id, sequence, limit + 1),
+            (session_id, sequence, limit),
         ).fetchall()
-        truncated = len(rows) > limit
-        kept = list(reversed(rows[:limit]))
-        items = [
-            {
-                "sequence": int(row["sequence"]),
-                "event_type": str(row["event_type"]),
-                "message": _sanitize_public_message(str(row["message"])),
-                "payload_digest": str(row["payload_digest"]),
-                "projection_sequence": int(row["projection_sequence"]),
-            }
-            for row in kept
-        ]
+        kept = list(reversed(rows))
+        items: list[dict[str, Any]] = []
+        for raw_row in kept:
+            row = _decode_outbox(raw_row)
+            items.append(
+                {
+                    "sequence": int(row["sequence"]),
+                    "event_type": str(row["event_type"]),
+                    "message": str(row["message"]),
+                    "payload": row["payload"],
+                    "payload_digest": str(row["payload_digest"]),
+                    "projection_sequence": int(row["projection_sequence"]),
+                }
+            )
         if public_event is not None:
-            event_type = str(public_event.get("event_type") or public_event.get("type") or "").strip()
-            if not event_type:
-                raise AgentRuntimeRepositoryError("public timeline event requires event_type")
-            message = _sanitize_public_message(str(public_event.get("message") or event_type))
-            payload = sanitize_public_payload(public_event.get("payload") or {})
-            if not isinstance(payload, dict):
-                payload = {}
+            prepared = prepare_public_event(public_event)
             items.append(
                 {
                     "sequence": sequence,
-                    "event_type": event_type,
-                    "message": message,
-                    "payload_digest": payload_digest(
-                        {"event_type": event_type, "message": message, "payload": payload}
-                    ),
+                    "event_type": prepared["event_type"],
+                    "message": prepared["message"],
+                    "payload": prepared["payload"],
+                    "payload_digest": public_event_payload_digest(**prepared),
                     "projection_sequence": sequence,
                 }
             )
-        return {
-            "availability": "available",
-            "cursor": sequence,
-            "before_sequence": int(rows[limit]["sequence"]) if truncated else None,
-            "truncated": truncated,
-            "items": items,
-        }
+        try:
+            return build_workbench_timeline(items, projection_sequence=sequence)
+        except WorkbenchProjectionError as exc:
+            raise AgentRuntimeRepositoryError("public timeline violates its bounded contract") from exc
 
     def _write_outbox(
         self,
@@ -1183,17 +1262,11 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         public_event: Mapping[str, Any],
     ) -> dict[str, Any]:
         conn = self._require_connection()
-        event_type = str(public_event.get("event_type") or public_event.get("type") or "").strip()
-        if not event_type:
-            raise AgentRuntimeRepositoryError("public event requires event_type")
-        message = str(public_event.get("message") or event_type)
-        safe_message = _sanitize_public_message(message)
-        payload = sanitize_public_payload(public_event.get("payload") or {})
-        if not isinstance(payload, dict):
-            payload = {}
-        event_digest = payload_digest(
-            {"event_type": event_type, "message": safe_message, "payload": payload}
-        )
+        prepared = prepare_public_event(public_event)
+        event_type = str(prepared["event_type"])
+        safe_message = str(prepared["message"])
+        payload = prepared["payload"]
+        event_digest = public_event_payload_digest(**prepared)
         projection = conn.execute(
             """
             SELECT state_digest FROM agent_runtime_workbench_projection
@@ -2093,7 +2166,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         part_id = f"agp_{uuid.uuid4().hex}"
         approval_value = dict(_as_json_value(dict(approval)))
         approval_value["part_id"] = part_id
-        public_pending_approval = {
+        raw_public_pending_approval = {
             "part_id": part_id,
             "allowed_decisions": ["approve", "reject"],
             "tool": {
@@ -2101,11 +2174,16 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
                 "summary": str(public_event.get("message") or "Approval required"),
             },
         }
-        public_event_value = {
-            "event_type": "permission_asked",
-            "message": str(public_event.get("message") or "Approval required"),
-            "payload": {"pending_approval": public_pending_approval},
-        }
+        public_event_value = prepare_public_event(
+            {
+                "event_type": "permission_asked",
+                "message": str(public_event.get("message") or "Approval required"),
+                "payload": {"pending_approval": raw_public_pending_approval},
+            }
+        )
+        public_pending_approval = public_event_value["payload"].get("pending_approval")
+        if not isinstance(public_pending_approval, dict):
+            raise AgentRuntimeRepositoryError("public pending approval exceeded its event budget")
         event_payload = {
             "approval": approval_value,
             "invocation_id": invocation_id,
@@ -2153,7 +2231,8 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             "approval_id": approval_value["approval_id"],
             "invocation_id": invocation_id,
             "tool_call_id": approval_value["tool_call_id"],
-            "tool": approval_value.get("canonical_tool_name"),
+            "tool": public_pending_approval["tool"]["name"],
+            "public_summary": public_pending_approval["tool"]["summary"],
             "args": {},
             "allowed_decisions": ["approve", "reject"],
             "decisions": [],
@@ -2253,16 +2332,6 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         if part is None or part["session_id"] != session_id or part["status"] != "pending":
             raise RuntimeIdentityConflict("permission part is stale")
         resolution_value = dict(_as_json_value(dict(resolution)))
-        command = self.accept_command(
-            session_id=session_id,
-            frame_id=frame_id,
-            operation_id=operation_id,
-            idempotency_key=str(resolution_value.get("idempotency_key") or frame_id),
-            operation_type="runtime.resolve_approval",
-            payload={"resolution": resolution_value},
-            session_status="running",
-            public_event=public_event,
-        )
         now = utc_now()
         approval_payload = dict(stored) if isinstance(stored, dict) else {}
         approval_payload["decision"] = decision
@@ -2299,6 +2368,16 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             ("approved" if decision == "approve" else "blocked", canonical_json(part_payload), now, part_id),
         )
         self._fail_after("permission_part_resolution")
+        command = self.accept_command(
+            session_id=session_id,
+            frame_id=frame_id,
+            operation_id=operation_id,
+            idempotency_key=str(resolution_value.get("idempotency_key") or frame_id),
+            operation_type="runtime.resolve_approval",
+            payload={"resolution": resolution_value},
+            session_status="running",
+            public_event=public_event,
+        )
         return RuntimeWriteResult(
             operation=command.operation,
             journal=command.journal,

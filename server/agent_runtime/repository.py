@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 import sqlite3
@@ -26,9 +27,13 @@ from .contracts import FORBIDDEN_SECRET_FIELD_NAMES, verify_platform_session_sta
 from .reducer import SNAPSHOT_SCHEMA_VERSION, replay_events, state_digest
 from .workbench_projection import (
     MAX_WORKBENCH_TIMELINE_ITEMS,
+    MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES,
     WORKBENCH_PROJECTION_SCHEMA_VERSION,
     WorkbenchProjectionError,
+    build_workbench_timeline,
     normalize_workbench_projection,
+    public_event_payload_digest,
+    validate_public_event_payload,
     validate_workbench_projection,
 )
 
@@ -192,7 +197,7 @@ def sanitize_public_payload(value: Any) -> Any:
             if _HIDDEN_REASONING_KEY.search(key):
                 continue
             if normalized in FORBIDDEN_SECRET_FIELD_NAMES:
-                safe[key] = "[REDACTED]"
+                continue
             else:
                 safe[key] = sanitize_public_payload(nested)
         return safe
@@ -202,12 +207,127 @@ def sanitize_public_payload(value: Any) -> Any:
         value = _AUTHORIZATION_VALUE.sub(r"\1[REDACTED]", value)
         value = _API_KEY_VALUE.sub("[REDACTED]", value)
         return _ABSOLUTE_HOST_PATH.sub("[REDACTED_PATH]", value)
-    return _as_json_value(value)
+    if value is None or isinstance(value, bool | int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise AgentRuntimeRepositoryError("public payload number must be finite")
+        return value
+    converted = _as_json_value(value)
+    if converted is value:
+        raise AgentRuntimeRepositoryError("public payload contains an unsupported value type")
+    return sanitize_public_payload(converted)
 
 
 def _sanitize_public_message(message: str) -> str:
     value = sanitize_public_payload(message)
     return str(value).encode("utf-8")[:10_000].decode("utf-8", errors="ignore")
+
+
+def prepare_public_event(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Create the one bounded public event stored in both outbox and snapshot."""
+
+    if not isinstance(value, Mapping):
+        raise AgentRuntimeRepositoryError("public event must be an object")
+    event_type = str(value.get("event_type") or value.get("type") or "").strip()
+    if not event_type or len(event_type.encode("utf-8")) > 200:
+        raise AgentRuntimeRepositoryError("public event requires a bounded event_type")
+    message = _sanitize_public_message(str(value.get("message") or event_type))
+    payload = sanitize_public_payload(value.get("payload") or {})
+    if not isinstance(payload, dict):
+        raise AgentRuntimeRepositoryError("public event payload must be an object")
+    try:
+        payload_bytes = len(canonical_json(payload).encode("utf-8"))
+    except (TypeError, ValueError) as exc:
+        raise AgentRuntimeRepositoryError("public event payload is not strict JSON") from exc
+    if payload_bytes > MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES:
+        payload = {
+            "degraded": True,
+            "reason": "payload_too_large",
+            "sanitized_payload_digest": payload_digest(payload),
+        }
+    try:
+        payload = validate_public_event_payload(payload)
+    except WorkbenchProjectionError as exc:
+        raise AgentRuntimeRepositoryError("public event payload violates its public contract") from exc
+    return {"event_type": event_type, "message": message, "payload": payload}
+
+
+def _is_pre_payload_v2_projection(value: Any, *, sequence: int) -> bool:
+    """Recognize only the exact v2 timeline shape emitted before payload freeze."""
+
+    if not isinstance(value, Mapping) or set(value) != {
+        "schema_version", "status", "terminal", "recovery", "timeline",
+        "pending_approval", "queues", "session_tree", "compaction", "goal",
+        "context", "provenance",
+    }:
+        return False
+    if value.get("schema_version") != WORKBENCH_PROJECTION_SCHEMA_VERSION:
+        return False
+    timeline = value.get("timeline")
+    if not isinstance(timeline, Mapping) or set(timeline) != {
+        "availability", "cursor", "before_sequence", "truncated", "items"
+    }:
+        return False
+    if timeline.get("availability") != "available" or timeline.get("cursor") != sequence:
+        return False
+    before_sequence = timeline.get("before_sequence")
+    if before_sequence is not None and (
+        not isinstance(before_sequence, int)
+        or isinstance(before_sequence, bool)
+        or before_sequence < 0
+    ):
+        return False
+    if timeline.get("truncated") != (before_sequence is not None):
+        return False
+    items = timeline.get("items")
+    if not isinstance(items, list) or len(items) > MAX_WORKBENCH_TIMELINE_ITEMS:
+        return False
+    previous = -1
+    for item in items:
+        if not isinstance(item, Mapping) or set(item) != {
+            "sequence", "event_type", "message", "payload_digest", "projection_sequence"
+        }:
+            return False
+        item_sequence = item.get("sequence")
+        if (
+            not isinstance(item_sequence, int)
+            or isinstance(item_sequence, bool)
+            or item_sequence <= previous
+            or item_sequence > sequence
+            or item.get("projection_sequence") != item_sequence
+        ):
+            return False
+        event_type = item.get("event_type")
+        message = item.get("message")
+        digest = item.get("payload_digest")
+        if (
+            not isinstance(event_type, str)
+            or not event_type
+            or len(event_type.encode("utf-8")) > 200
+            or not isinstance(message, str)
+            or not message
+            or len(message.encode("utf-8")) > 10_000
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            return False
+        previous = item_sequence
+    if before_sequence is not None and (not items or before_sequence >= int(items[0]["sequence"])):
+        return False
+    without_items = dict(value)
+    without_items["timeline"] = {
+        "availability": "available",
+        "cursor": sequence,
+        "before_sequence": None,
+        "truncated": False,
+        "items": [],
+    }
+    try:
+        validate_workbench_projection(without_items)
+    except WorkbenchProjectionError:
+        return False
+    return True
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -224,13 +344,20 @@ def _decode_payload(row: dict[str, Any], *, field: str = "payload_json") -> dict
 def _decode_outbox(row: Mapping[str, Any]) -> dict[str, Any]:
     data = dict(row)
     _decode_payload(data)
-    expected = payload_digest(
+    prepared = prepare_public_event(
         {
             "event_type": data.get("event_type"),
             "message": data.get("message"),
             "payload": data.get("payload") or {},
         }
     )
+    if (
+        prepared["event_type"] != data.get("event_type")
+        or prepared["message"] != data.get("message")
+        or prepared["payload"] != data.get("payload")
+    ):
+        raise RuntimeOutboxConflict("public outbox is not in canonical safe form")
+    expected = public_event_payload_digest(**prepared)
     if data.get("payload_digest") != expected:
         raise RuntimeOutboxConflict("public outbox payload digest mismatch")
     return data
@@ -949,11 +1076,13 @@ class AgentRuntimeRepository:
         return data
 
     def upgrade_legacy_workbench_projection(self, session_id: str) -> dict[str, Any] | None:
-        """Atomically rebuild a v1 public projection without trusting its state JSON.
+        """Atomically rebuild a stored projection from authoritative public facts.
 
-        The only migration inputs are authoritative Session status, pending
-        permission parts, and already-public outbox rows.  Any ambiguity is a
-        recoverable fail-closed error rather than a guessed approval mapping.
+        v1 state JSON is never trusted.  A valid v2 contributes only its
+        already-validated non-approval status/terminal partition; the pending
+        approval and timeline always come from Session, permission-part, and
+        public-outbox authority.  The immediately preceding v2 timeline shape
+        (items without ``payload``) is recognized exactly and nothing broader.
         """
 
         with get_db_pool(self.db_path).get_connection() as conn:
@@ -966,15 +1095,14 @@ class AgentRuntimeRepository:
             row = dict(projection)
             schema_version = str(row.get("schema_version") or "")
             state = load_json(row.get("state_json"), {})
+            validated_v2: dict[str, Any] | None = None
             if schema_version == WORKBENCH_PROJECTION_SCHEMA_VERSION:
                 try:
-                    validate_workbench_projection(state)
-                except WorkbenchProjectionError as exc:
-                    raise AgentRuntimeRepositoryError("stored Workbench projection is invalid") from exc
-                row["state"] = state
-                row.pop("state_json", None)
-                return row
-            if schema_version != "agent.pi.workbench.projection.v1":
+                    validated_v2 = validate_workbench_projection(state)
+                except WorkbenchProjectionError:
+                    if not _is_pre_payload_v2_projection(state, sequence=int(row["sequence"])):
+                        raise AgentRuntimeRepositoryError("stored Workbench projection is invalid") from None
+            elif schema_version != "agent.pi.workbench.projection.v1":
                 raise AgentRuntimeRepositoryError("stored Workbench projection version is unsupported")
             session = conn.execute(
                 "SELECT status FROM agent_sessions WHERE id = ?", (session_id,)
@@ -991,6 +1119,8 @@ class AgentRuntimeRepository:
             ).fetchall()
             if len(pending_rows) > 1:
                 raise RuntimeIdentityConflict("legacy Workbench projection has ambiguous pending approvals")
+            if str(session["status"]) == "waiting_approval" and len(pending_rows) != 1:
+                raise RuntimeIdentityConflict("legacy waiting approval session lacks one permission part")
             pending_approval = None
             if pending_rows:
                 if str(session["status"]) != "waiting_approval":
@@ -1000,15 +1130,19 @@ class AgentRuntimeRepository:
                 tool_name = part_payload.get("tool") if isinstance(part_payload, dict) else None
                 if not isinstance(tool_name, str) or not tool_name or len(tool_name.encode("utf-8")) > 200:
                     tool_name = "tool"
+                summary = part_payload.get("public_summary") if isinstance(part_payload, dict) else None
+                summary = sanitize_public_payload(summary or "Approval required")
+                if not isinstance(summary, str) or not summary or len(summary.encode("utf-8")) > 10_000:
+                    summary = "Approval required"
                 pending_approval = {
                     "part_id": str(part["id"]),
                     "allowed_decisions": ["approve", "reject"],
-                    "tool": {"name": tool_name, "summary": "Approval required"},
+                    "tool": {"name": tool_name, "summary": summary},
                 }
             sequence = int(row["sequence"])
             outbox_rows = conn.execute(
                 """
-                SELECT sequence, event_type, message, payload_digest, projection_sequence
+                SELECT *
                 FROM agent_runtime_public_outbox
                 WHERE session_id = ? AND sequence <= ?
                 ORDER BY sequence DESC
@@ -1016,41 +1150,101 @@ class AgentRuntimeRepository:
                 """,
                 (session_id, sequence, MAX_WORKBENCH_TIMELINE_ITEMS + 1),
             ).fetchall()
-            truncated = len(outbox_rows) > MAX_WORKBENCH_TIMELINE_ITEMS
-            kept = list(reversed(outbox_rows[:MAX_WORKBENCH_TIMELINE_ITEMS]))
-            timeline = {
-                "availability": "available",
-                "cursor": sequence,
-                "before_sequence": int(outbox_rows[MAX_WORKBENCH_TIMELINE_ITEMS]["sequence"]) if truncated else None,
-                "truncated": truncated,
-                "items": [
+            kept = list(reversed(outbox_rows))
+            timeline_items: list[dict[str, Any]] = []
+            for raw_event in kept:
+                event = dict(raw_event)
+                raw_payload = load_json(event.get("payload_json"), {})
+                prepared = prepare_public_event(
+                    {
+                        "event_type": event.get("event_type"),
+                        "message": event.get("message"),
+                        "payload": raw_payload,
+                    }
+                )
+                event_digest = public_event_payload_digest(**prepared)
+                if (
+                    prepared["event_type"] != event.get("event_type")
+                    or prepared["message"] != event.get("message")
+                    or prepared["payload"] != raw_payload
+                    or event_digest != event.get("payload_digest")
+                ):
+                    conn.execute(
+                        """
+                        UPDATE agent_runtime_public_outbox
+                        SET event_type = ?, message = ?, payload_json = ?,
+                            payload_digest = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            prepared["event_type"],
+                            prepared["message"],
+                            canonical_json(prepared["payload"]),
+                            event_digest,
+                            utc_now(),
+                            event["id"],
+                        ),
+                    )
+                timeline_items.append(
                     {
                         "sequence": int(event["sequence"]),
-                        "event_type": str(event["event_type"]),
-                        "message": _sanitize_public_message(str(event["message"])),
-                        "payload_digest": str(event["payload_digest"]),
+                        "event_type": prepared["event_type"],
+                        "message": prepared["message"],
+                        "payload": prepared["payload"],
+                        "payload_digest": event_digest,
                         "projection_sequence": int(event["projection_sequence"]),
                     }
-                    for event in kept
-                ],
-            }
+                )
             try:
+                timeline = build_workbench_timeline(
+                    timeline_items,
+                    projection_sequence=sequence,
+                )
+            except WorkbenchProjectionError as exc:
+                raise AgentRuntimeRepositoryError("legacy public timeline cannot be safely rebuilt") from exc
+            try:
+                if validated_v2 is not None:
+                    current_status = str(validated_v2["status"])
+                elif schema_version == WORKBENCH_PROJECTION_SCHEMA_VERSION and isinstance(state, dict):
+                    current_status = str(state.get("status") or session["status"])
+                else:
+                    current_status = str(session["status"])
+                status = (
+                    str(session["status"])
+                    if str(session["status"]) == "waiting_approval" or current_status == "waiting_approval"
+                    else current_status
+                )
+                projection_source: dict[str, Any] = {
+                    "status": status,
+                    "pending_approval": pending_approval,
+                }
+                if validated_v2 is not None and validated_v2.get("terminal") is not None:
+                    projection_source["terminal"] = validated_v2["terminal"]
                 upgraded = normalize_workbench_projection(
-                    {"status": str(session["status"]), "pending_approval": pending_approval},
+                    projection_source,
                     sequence=sequence,
                     timeline=timeline,
                 )
             except WorkbenchProjectionError as exc:
                 raise AgentRuntimeRepositoryError("legacy Workbench projection cannot be safely upgraded") from exc
             digest = state_digest(upgraded)
-            conn.execute(
-                """
-                UPDATE agent_runtime_workbench_projection
-                SET schema_version = ?, state_json = ?, state_digest = ?, updated_at = ?
-                WHERE session_id = ? AND schema_version = 'agent.pi.workbench.projection.v1'
-                """,
-                (WORKBENCH_PROJECTION_SCHEMA_VERSION, canonical_json(upgraded), digest, utc_now(), session_id),
-            )
+            if state != upgraded or row.get("state_digest") != digest or schema_version != WORKBENCH_PROJECTION_SCHEMA_VERSION:
+                conn.execute(
+                    """
+                    UPDATE agent_runtime_workbench_projection
+                    SET schema_version = ?, state_json = ?, state_digest = ?, updated_at = ?
+                    WHERE session_id = ? AND schema_version = ? AND state_digest = ?
+                    """,
+                    (
+                        WORKBENCH_PROJECTION_SCHEMA_VERSION,
+                        canonical_json(upgraded),
+                        digest,
+                        utc_now(),
+                        session_id,
+                        schema_version,
+                        row["state_digest"],
+                    ),
+                )
             updated = conn.execute(
                 "SELECT * FROM agent_runtime_workbench_projection WHERE session_id = ?", (session_id,)
             ).fetchone()

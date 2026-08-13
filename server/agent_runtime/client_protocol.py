@@ -17,6 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from .contracts import FORBIDDEN_SECRET_FIELD_NAMES
 from .workbench_projection import (
     WorkbenchProjectionError,
+    public_event_payload_digest,
+    validate_public_event_payload,
     validate_workbench_projection,
 )
 
@@ -152,6 +154,18 @@ class PublicEvent(_StrictModel):
             raise ValueError("event_type exceeds UTF-8 byte limit")
         if len(self.message.encode("utf-8")) > 10_000:
             raise ValueError("message exceeds UTF-8 byte limit")
+        try:
+            checked_payload = validate_public_event_payload(self.payload)
+        except WorkbenchProjectionError as exc:
+            raise ValueError("public event payload is invalid") from exc
+        if checked_payload != self.payload:
+            raise ValueError("public event payload is not canonical")
+        if self.payload_digest != public_event_payload_digest(
+            event_type=self.event_type,
+            message=self.message,
+            payload=checked_payload,
+        ):
+            raise ValueError("public event payload digest mismatch")
         return self
 
 

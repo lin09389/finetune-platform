@@ -320,10 +320,7 @@ class AgentClientGateway:
         projection = None
         if connection.session_id is not None:
             projection = self.repository.get_workbench_projection(connection.session_id)
-            if (
-                projection is not None
-                and projection.get("schema_version") != WORKBENCH_PROJECTION_SCHEMA_VERSION
-            ):
+            if projection is not None:
                 projection = self.repository.upgrade_legacy_workbench_projection(connection.session_id)
         state = (
             dict(projection.get("state") or {})

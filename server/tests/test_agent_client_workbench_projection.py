@@ -13,6 +13,8 @@ from agent_runtime.client_protocol import (
 )
 from agent_runtime.repository import (
     AgentRuntimeRepository,
+    AgentRuntimeRepositoryError,
+    RuntimeIdentityConflict,
     canonical_json,
     payload_digest,
     sanitize_public_payload,
@@ -133,6 +135,62 @@ def test_permission_snapshot_and_outbox_share_real_part_id_without_private_corre
         {"user_id": "user-1", "workspace_id": "workspace-1", "session_id": "session-1", "intent": "bind", "generation": "generation-2"}
     )
     assert gateway.snapshot(reconnected).payload.state["pending_approval"] == pending
+
+    repository.append_runtime_event(
+        session_id="session-1",
+        frame_id="approval-recovery-frame",
+        operation_id="operation-1",
+        event_type="recovery.classified",
+        payload={"classification": "resume_pending_approval"},
+        workbench_projection={"status": "waiting_approval"},
+        public_event={
+            "event_type": "turn.recovery",
+            "message": "Approval is still required",
+            "payload": {"classification": "resume_pending_approval"},
+        },
+    )
+    after_recovery = repository.get_workbench_projection("session-1")
+    assert after_recovery is not None
+    assert after_recovery["state"]["pending_approval"] == pending
+    recovered_connection = gateway.connection_from_ticket(
+        {"user_id": "user-1", "workspace_id": "workspace-1", "session_id": "session-1", "intent": "bind", "generation": "generation-3"}
+    )
+    assert gateway.snapshot(recovered_connection).payload.state["pending_approval"] == pending
+
+    approval = repository.list_approvals("session-1")[0]
+    with repository.unit_of_work() as uow:
+        uow.resolve_tool_approval(
+            session_id="session-1",
+            frame_id="approval-resolved-frame",
+            operation_id="approval-resolution-1",
+            approval_id=str(approval["approval_id"]),
+            part_id=str(part["id"]),
+            decision="reject",
+            resolution={
+                "approval_id": approval["approval_id"],
+                "invocation_id": "invocation-1",
+                "tool_call_id": "call-1",
+                "operation_id": "approval-resolution-1",
+                "session_id": "session-1",
+                "decision": "reject",
+                "idempotency_key": "approval-resolution-1",
+                "resolved_at": "2026-08-13T01:00:00Z",
+            },
+            public_event={
+                "event_type": "permission_decided",
+                "message": "Approval rejected",
+                "payload": {"part_id": part["id"], "decision": "reject"},
+            },
+        )
+    resolved_connection = gateway.connection_from_ticket(
+        {"user_id": "user-1", "workspace_id": "workspace-1", "session_id": "session-1", "intent": "bind", "generation": "generation-4"}
+    )
+    resolved_snapshot = gateway.snapshot(resolved_connection)
+    assert resolved_snapshot.payload.state["pending_approval"] is None
+    assert resolved_snapshot.payload.state["timeline"]["items"][-1]["payload"] == {
+        "decision": "reject",
+        "part_id": part["id"],
+    }
 
 
 def test_snapshot_projection_wire_rejects_unknown_fields_and_versions() -> None:
@@ -264,6 +322,65 @@ def test_legacy_projection_upgrades_from_authoritative_public_facts_with_bounded
     assert [event.sequence for event in batch.payload.events] == [3]
 
 
+def test_pre_payload_v2_projection_rebuilds_timeline_from_canonical_public_outbox(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    repository.append_runtime_event(
+        session_id="session-1",
+        frame_id="pre-payload-v2-event",
+        operation_id="pre-payload-v2-operation",
+        event_type="turn.progress",
+        payload={},
+        session_status="running",
+        workbench_projection={"status": "running"},
+        public_event={
+            "event_type": "diff.updated",
+            "message": "Diff C:/private/worktree ready",
+            "payload": {
+                "diff": {"relative_path": "src/main.ts", "additions": 2},
+                "token": "must-not-leak",
+            },
+        },
+    )
+    stored = repository.get_workbench_projection("session-1")
+    assert stored is not None
+    old_state = stored["state"]
+    old_state["timeline"]["items"] = [
+        {
+            key: value
+            for key, value in old_state["timeline"]["items"][0].items()
+            if key != "payload"
+        }
+    ]
+    with sqlite3.connect(repository.db_path) as conn:
+        conn.execute(
+            """
+            UPDATE agent_runtime_workbench_projection
+            SET state_json = ?, state_digest = ? WHERE session_id = 'session-1'
+            """,
+            (canonical_json(old_state), payload_digest(old_state)),
+        )
+
+    class NoopDispatcher:
+        async def dispatch(self, **_kwargs: object) -> dict[str, object]:
+            return {}
+
+    gateway = AgentClientGateway(repository, NoopDispatcher())
+    connection = gateway.connection_from_ticket(
+        {"user_id": "user-1", "workspace_id": "workspace-1", "session_id": "session-1", "intent": "bind", "generation": "generation-1"}
+    )
+    snapshot = gateway.snapshot(connection)
+    item = snapshot.payload.state["timeline"]["items"][0]
+    outbox = repository.list_public_outbox("session-1")[0]
+
+    assert item["payload"] == {"diff": {"additions": 2, "relative_path": "src/main.ts"}}
+    assert item["payload"] == outbox["payload"]
+    assert item["payload_digest"] == outbox["payload_digest"]
+    assert "must-not-leak" not in json.dumps(snapshot.payload.state)
+    assert "C:/private/worktree" not in item["message"]
+
+
 @pytest.mark.parametrize(
     "absolute_path",
     [r"C:\private\file.txt", "C:/private/file.txt", "\\\\server\\share\\private.txt", "/home/user/private.txt"],
@@ -312,6 +429,211 @@ def test_snapshot_timeline_is_deterministically_bounded_by_items_and_utf8_bytes(
     assert timeline["truncated"] is True
     assert [item["sequence"] for item in timeline["items"]] == list(range(3, 35))
     assert all(len(item["message"].encode("utf-8")) <= 10_000 for item in timeline["items"])
+
+    from agent_runtime.workbench_projection import (  # noqa: PLC0415 - public byte bound
+        MAX_WORKBENCH_TIMELINE_BYTES,
+    )
+
+    for sequence in range(35, 65):
+        repository.append_runtime_event(
+            session_id="session-1",
+            frame_id=f"timeline-byte-bound-{sequence}",
+            operation_id="timeline-bound-operation",
+            event_type="turn.progress",
+            payload={"sequence": sequence},
+            workbench_projection={"status": "running"},
+            public_event={
+                "event_type": "turn.progress",
+                "message": "界" * 3_000,
+                "payload": {"detail": "界" * 4_000},
+            },
+        )
+    byte_bounded = gateway.snapshot(
+        gateway.connection_from_ticket(
+            {"user_id": "user-1", "workspace_id": "workspace-1", "session_id": "session-1", "intent": "bind", "generation": "generation-2"}
+        )
+    ).payload.state["timeline"]
+    assert len(byte_bounded["items"]) < 32
+    assert byte_bounded["items"][-1]["sequence"] == 64
+    assert byte_bounded["truncated"] is True
+    assert len(canonical_json(byte_bounded).encode("utf-8")) <= MAX_WORKBENCH_TIMELINE_BYTES
+
+
+def test_snapshot_timeline_restores_bounded_public_payloads_with_outbox_digest_identity(
+    tmp_path: Path,
+) -> None:
+    from agent_runtime.workbench_projection import (  # noqa: PLC0415 - public wire limits
+        MAX_WORKBENCH_TIMELINE_BYTES,
+        MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES,
+    )
+
+    repository = _repository(tmp_path)
+    public_events = [
+        {
+            "event_type": "tool.completed",
+            "message": "Tool completed",
+            "payload": {
+                "tool": {"name": "workspace.read_file", "result": {"relative_path": "src/main.ts"}},
+                "nested": {
+                    "runtime_token": "must-not-leak",
+                    "hidden_reasoning": "must-not-leak",
+                    "paths": [r"C:\private\one.txt", "C:/private/two.txt", r"\\server\share\three.txt", "/home/user/four.txt"],
+                },
+            },
+        },
+        {
+            "event_type": "diff.updated",
+            "message": "Diff ready",
+            "payload": {"diff": {"relative_path": "src/main.ts", "additions": 3, "deletions": 1}},
+        },
+        {
+            "event_type": "permission_decided",
+            "message": "Approval resolved",
+            "payload": {"approval": {"part_id": "agp_public", "decision": "approve"}},
+        },
+    ]
+    for sequence, public_event in enumerate(public_events):
+        repository.append_runtime_event(
+            session_id="session-1",
+            frame_id=f"structured-timeline-{sequence}",
+            operation_id="structured-timeline-operation",
+            event_type="turn.progress",
+            payload={"sequence": sequence},
+            session_status="running" if sequence == 0 else None,
+            workbench_projection={"status": "running"},
+            public_event=public_event,
+        )
+
+    class NoopDispatcher:
+        async def dispatch(self, **_kwargs: object) -> dict[str, object]:
+            return {}
+
+    gateway = AgentClientGateway(repository, NoopDispatcher())
+    connection = gateway.connection_from_ticket(
+        {"user_id": "user-1", "workspace_id": "workspace-1", "session_id": "session-1", "intent": "bind", "generation": "generation-1"}
+    )
+    snapshot = gateway.snapshot(connection)
+    timeline = snapshot.payload.state["timeline"]
+    outbox = repository.list_public_outbox("session-1")
+
+    assert [item["payload"] for item in timeline["items"]] == [event["payload"] for event in outbox]
+    assert [item["payload_digest"] for item in timeline["items"]] == [event["payload_digest"] for event in outbox]
+    assert all(
+        item["payload_digest"]
+        == payload_digest({"event_type": item["event_type"], "message": item["message"], "payload": item["payload"]})
+        for item in timeline["items"]
+    )
+    dumped = json.dumps(timeline, ensure_ascii=False)
+    assert "must-not-leak" not in dumped
+    assert "hidden_reasoning" not in dumped
+    assert "[REDACTED_PATH]" in dumped
+    assert timeline["items"][0]["payload"]["tool"]["result"]["relative_path"] == "src/main.ts"
+    assert len(canonical_json(timeline).encode("utf-8")) <= MAX_WORKBENCH_TIMELINE_BYTES
+    assert all(
+        len(canonical_json(item["payload"]).encode("utf-8")) <= MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES
+        for item in timeline["items"]
+    )
+
+    reconnect = gateway.connection_from_ticket(
+        {"user_id": "user-1", "workspace_id": "workspace-1", "session_id": "session-1", "intent": "bind", "generation": "generation-2"}
+    )
+    assert gateway.snapshot(reconnect).payload.state["timeline"] == timeline
+
+    repository.append_runtime_event(
+        session_id="session-1",
+        frame_id="oversized-public-payload",
+        operation_id="structured-timeline-operation",
+        event_type="turn.progress",
+        payload={"sequence": 3},
+        workbench_projection={"status": "running"},
+        public_event={
+            "event_type": "diff.updated",
+            "message": "Large diff",
+            "payload": {"diff": "界" * (MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES + 1)},
+        },
+    )
+    oversized_outbox = repository.list_public_outbox("session-1")[-1]
+    oversized_item = repository.get_workbench_projection("session-1")["state"]["timeline"]["items"][-1]
+    assert oversized_outbox["payload"] == oversized_item["payload"]
+    assert oversized_outbox["payload_digest"] == oversized_item["payload_digest"]
+    assert oversized_item["payload"] == {
+        "degraded": True,
+        "reason": "payload_too_large",
+        "sanitized_payload_digest": oversized_item["payload"]["sanitized_payload_digest"],
+    }
+    assert len(canonical_json(oversized_item["payload"]).encode("utf-8")) <= MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES
+
+    with pytest.raises(AgentRuntimeRepositoryError):
+        repository.append_runtime_event(
+            session_id="session-1",
+            frame_id="unknown-public-value",
+            operation_id="structured-timeline-operation",
+            event_type="turn.progress",
+            payload={"sequence": 4},
+            workbench_projection={"status": "running"},
+            public_event={"event_type": "tool.completed", "message": "bad", "payload": {"result": object()}},
+        )
+
+
+def test_pending_approval_authority_rejects_zero_multiple_and_session_drift(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    sessions = AgentSessionRepository(repository.db_path)
+    with sqlite3.connect(repository.db_path) as conn:
+        conn.execute("UPDATE agent_sessions SET status = 'waiting_approval' WHERE id = 'session-1'")
+
+    def append(frame_id: str, *, pending_approval: object = None) -> None:
+        projection: dict[str, object] = {"status": "waiting_approval"}
+        if pending_approval is not None:
+            projection["pending_approval"] = pending_approval
+        repository.append_runtime_event(
+            session_id="session-1",
+            frame_id=frame_id,
+            operation_id="approval-authority-operation",
+            event_type="turn.recovery",
+            payload={"classification": "resume_pending_approval"},
+            workbench_projection=projection,
+            public_event={"event_type": "turn.recovery", "message": "recover", "payload": {}},
+        )
+
+    with pytest.raises(RuntimeIdentityConflict):
+        append("approval-authority-zero")
+
+    first = sessions.add_part(
+        "session-1", "permission", status="pending", title="First", content="Paused", payload={"runtime": "pi"}
+    )
+    second = sessions.add_part(
+        "session-1", "permission", status="pending", title="Second", content="Paused", payload={"runtime": "pi"}
+    )
+    with pytest.raises(RuntimeIdentityConflict):
+        append("approval-authority-multiple")
+
+    with sqlite3.connect(repository.db_path) as conn:
+        conn.execute("UPDATE agent_parts SET status = 'blocked' WHERE id = ?", (second["id"],))
+    with pytest.raises(RuntimeIdentityConflict):
+        append(
+            "approval-authority-part-drift",
+            pending_approval={
+                "part_id": "agp_guessed",
+                "allowed_decisions": ["approve", "reject"],
+                "tool": {"name": "tool", "summary": "Approval required"},
+            },
+        )
+
+    with sqlite3.connect(repository.db_path) as conn:
+        conn.execute("UPDATE agent_sessions SET status = 'running' WHERE id = 'session-1'")
+    with pytest.raises(RuntimeIdentityConflict):
+        repository.append_runtime_event(
+            session_id="session-1",
+            frame_id="approval-authority-session-drift",
+            operation_id="approval-authority-operation",
+            event_type="turn.progress",
+            payload={},
+            workbench_projection={"status": "running"},
+            public_event={"event_type": "turn.progress", "message": "progress", "payload": {}},
+        )
+    assert first["session_id"] == "session-1"
 
 
 @pytest.mark.asyncio

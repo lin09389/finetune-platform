@@ -354,7 +354,7 @@ function applySnapshot(
       sequence: item.sequence,
       event_type: item.event_type,
       message: item.message,
-      payload: {},
+      payload: clone(item.payload),
       payload_digest: item.payload_digest,
       projection_sequence: item.projection_sequence,
     })),
