@@ -89,13 +89,36 @@ def test_blocks_legacy_control_plane_activation_in_pi_entrypoints(
     assert "PI002" in _ids(root)
 
 
-def test_blocks_public_client_importing_private_worker_boundary(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("relative", "source"),
+    [
+        (
+            "server/api/agent_client.py",
+            "from agent_runtime.websocket import register_runtime_routes\n",
+        ),
+        (
+            "server/api/agent_client.py",
+            "from agent_runtime import websocket\n",
+        ),
+        (
+            "server/api/agent_client.py",
+            "from agent_runtime import protocol\n",
+        ),
+        (
+            "server/agent_runtime/client_gateway.py",
+            "from . import websocket\n",
+        ),
+        (
+            "server/agent_runtime/client_gateway.py",
+            "from .protocol import RuntimeFrame\n",
+        ),
+    ],
+)
+def test_blocks_public_client_importing_private_worker_boundary(
+    tmp_path: Path, relative: str, source: str
+) -> None:
     root = _repo(tmp_path)
-    _write(
-        root,
-        "server/api/agent_client.py",
-        "from agent_runtime.websocket import register_runtime_routes\n",
-    )
+    _write(root, relative, source)
 
     assert "PI003" in _ids(root)
 
@@ -125,16 +148,140 @@ def test_blocks_websocket_to_sse_fallback(tmp_path: Path) -> None:
     assert "PI005" in _ids(root)
 
 
-def test_blocks_pi_route_with_two_active_event_transports(tmp_path: Path) -> None:
+def test_allows_route_with_pi_and_legacy_in_separate_conditional_branches(
+    tmp_path: Path,
+) -> None:
     root = _repo(tmp_path)
     _write(
         root,
         "client/src/agent/workbench/AgentWorkbenchRoute.tsx",
+        "import PiAgentWorkbench from './PiAgentWorkbench';\n"
+        "import AgentWorkbenchPage from './AgentWorkbenchPage';\n"
+        "export default function Route({ isPiBuild }) {\n"
+        "  return isPiBuild ? <PiAgentWorkbench /> : <AgentWorkbenchPage />;\n"
+        "}\n",
+    )
+    _write(
+        root,
+        "client/src/agent/workbench/PiAgentWorkbench.tsx",
         "import { usePiWorkbench } from '../runtime/usePiWorkbench';\n"
-        "import { connectAgentSessionStream } from '../transport/agentTransport';\n",
+        "export default function PiAgentWorkbench() { usePiWorkbench(); return <main />; }\n",
+    )
+    _write(
+        root,
+        "client/src/agent/workbench/AgentWorkbenchPage.tsx",
+        "import { connectAgentSessionStream } from '../transport/agentTransport';\n"
+        "export default function AgentWorkbenchPage() { return <main />; }\n",
+    )
+
+    assert "PI006" not in _ids(root)
+
+
+def test_blocks_pi_and_legacy_owners_mounted_in_same_composition(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "client/src/agent/workbench/AgentWorkbenchRoute.tsx",
+        "import PiAgentWorkbench from './PiAgentWorkbench';\n"
+        "import LegacyOwner from './LegacyOwner';\n"
+        "export default function Route() {\n"
+        "  return <><PiAgentWorkbench /><LegacyOwner /></>;\n"
+        "}\n",
+    )
+    _write(
+        root,
+        "client/src/agent/workbench/PiAgentWorkbench.tsx",
+        "import { usePiWorkbench } from '../runtime/usePiWorkbench';\n"
+        "export default function PiAgentWorkbench() { return <main />; }\n",
+    )
+    _write(
+        root,
+        "client/src/agent/workbench/LegacyOwner.tsx",
+        "import { connectAgentSessionStream } from '../transport/agentTransport';\n"
+        "export default function LegacyOwner() { return <main />; }\n",
     )
 
     assert "PI006" in _ids(root)
+
+
+def test_renderer_dependency_closure_blocks_new_pi_component_sse_fallback(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "client/src/agent/workbench/AgentWorkbenchRoute.tsx",
+        "import PiAgentWorkbench from './PiAgentWorkbench';\n"
+        "export default function Route() { return <PiAgentWorkbench />; }\n",
+    )
+    _write(
+        root,
+        "client/src/agent/workbench/PiAgentWorkbench.tsx",
+        "import { connectAgentSessionStream } from '../transport/agentTransport';\n"
+        "export default function PiAgentWorkbench() { return <main />; }\n",
+    )
+
+    findings = scan_repository(root)
+
+    assert any(
+        item.rule_id == "PI005"
+        and item.path == "client/src/agent/workbench/PiAgentWorkbench.tsx"
+        for item in findings
+    )
+
+
+def test_renderer_dependency_closure_ignores_named_type_only_legacy_import(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "client/src/agent/workbench/AgentWorkbenchRoute.tsx",
+        "import PiAgentWorkbench from './PiAgentWorkbench';\n"
+        "export default function Route() { return <PiAgentWorkbench />; }\n",
+    )
+    _write(
+        root,
+        "client/src/agent/workbench/PiAgentWorkbench.tsx",
+        "import { type AgentTransport } from '../transport/agentTransport';\n"
+        "import { usePiWorkbench } from '../runtime/usePiWorkbench';\n"
+        "export default function PiAgentWorkbench() { return <main />; }\n",
+    )
+
+    assert "PI005" not in _ids(root)
+
+
+def test_renderer_dependency_closure_blocks_new_adapter_private_authority(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "client/src/agent/workbench/AgentWorkbenchRoute.tsx",
+        "import PiAgentWorkbench from './PiAgentWorkbench';\n"
+        "export default function Route() { return <PiAgentWorkbench />; }\n",
+    )
+    _write(
+        root,
+        "client/src/agent/workbench/PiAgentWorkbench.tsx",
+        "import { readPrivateState } from '../runtime/piPrivateAdapter';\n"
+        "export default function PiAgentWorkbench() { readPrivateState(); return <main />; }\n",
+    )
+    _write(
+        root,
+        "client/src/agent/runtime/piPrivateAdapter.ts",
+        "export const readPrivateState = () => payload.runtimeToken;\n",
+    )
+
+    findings = scan_repository(root)
+
+    assert any(
+        item.rule_id == "PI004"
+        and item.path == "client/src/agent/runtime/piPrivateAdapter.ts"
+        for item in findings
+    )
 
 
 @pytest.mark.parametrize(
@@ -192,6 +339,37 @@ def test_fail_closed_adapter_method_definitions_are_not_activation(
     )
 
     assert scan_repository(root) == []
+
+
+def test_pi_host_comments_and_explanatory_strings_do_not_activate_pi_authority(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/platform-model-runtime.ts",
+        "// readFileSync('auth.json') and resourceLoader.loadExtensions() stay disabled\n"
+        "const explanation = \"readFileSync('auth.json')\";\n"
+        "class Adapter { loadExtensions(): never { throw new Error('disabled'); } }\n",
+    )
+
+    assert scan_repository(root) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "const auth = readFileSync('auth.json');\n",
+        "resourceLoader.loadExtensions();\n",
+    ],
+)
+def test_pi_host_real_sensitive_file_and_loader_calls_remain_blocked(
+    tmp_path: Path, source: str
+) -> None:
+    root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/platform-resource-loader.ts", source)
+
+    assert "PI007" in _ids(root)
 
 
 def test_root_discovery_uses_markers_and_accepts_windows_style_start(

@@ -41,6 +41,13 @@ PI_RENDERER_ENTRYPOINTS = (
     "client/src/agent/workbench/AgentWorkbenchRoute.tsx",
 )
 PI_ROUTE = "client/src/agent/workbench/AgentWorkbenchRoute.tsx"
+AGENT_RENDERER_ROOT = "client/src/agent"
+DORMANT_RENDERER_MODULES = frozenset(
+    {
+        "client/src/agent/transport/agentTransport.ts",
+        "client/src/agent/workbench/AgentWorkbenchPage.tsx",
+    }
+)
 PI_HOST_GLOB = "electron/pi-runtime/*.ts"
 PI_HOST_EXCLUDED = frozenset(
     {"electron/pi-runtime/sdk-probe.ts", "electron/pi-runtime/ws.d.ts"}
@@ -95,26 +102,191 @@ def _existing(root: Path, relatives: Iterable[str]) -> Iterable[tuple[str, Path]
             yield relative, path
 
 
-def _python_imports(source: str) -> list[tuple[str, int]]:
+def _python_imports(source: str, relative: str) -> list[tuple[str, int]]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return []
+    module_parts = list(Path(relative).with_suffix("").parts)
+    if module_parts and module_parts[0] == "server":
+        module_parts = module_parts[1:]
+    package_parts = module_parts[:-1]
     imports: list[tuple[str, int]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imports.extend((alias.name, node.lineno) for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imports.append((node.module, node.lineno))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                keep = max(0, len(package_parts) - node.level + 1)
+                resolved_parts = package_parts[:keep]
+            else:
+                resolved_parts = []
+            if node.module:
+                resolved_parts.extend(node.module.split("."))
+            resolved = ".".join(resolved_parts)
+            if resolved:
+                imports.append((resolved, node.lineno))
+            if not node.module or resolved in {"agent_runtime", "server.agent_runtime"}:
+                for alias in node.names:
+                    child = ".".join(part for part in (resolved, alias.name) if part)
+                    imports.append((child, node.lineno))
     return imports
 
 
+def _mask_ts(source: str, *, strings: bool) -> str:
+    """Mask comments and optionally strings while preserving offsets/newlines."""
+
+    output = list(source)
+    index = 0
+    while index < len(source):
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            end = len(source) if end < 0 else end
+            for position in range(index, end):
+                output[position] = " "
+            index = end
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            end = len(source) if end < 0 else end + 2
+            for position in range(index, end):
+                if output[position] != "\n":
+                    output[position] = " "
+            index = end
+            continue
+        if source[index] in {"'", '"', "`"}:
+            quote = source[index]
+            end = index + 1
+            while end < len(source):
+                if source[end] == "\\":
+                    end += 2
+                    continue
+                if source[end] == quote:
+                    end += 1
+                    break
+                end += 1
+            if strings:
+                for position in range(index, min(end, len(source))):
+                    if output[position] != "\n":
+                        output[position] = " "
+            index = end
+            continue
+        index += 1
+    return "".join(output)
+
+
+def _strip_ts_comments(source: str) -> str:
+    return _mask_ts(source, strings=False)
+
+
 def _strip_ts_comments_and_strings(source: str) -> str:
-    pattern = re.compile(
-        r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`",
-        re.DOTALL,
+    return _mask_ts(source, strings=True)
+
+
+@dataclass(frozen=True)
+class TsImport:
+    specifier: str
+    line: int
+    local_names: tuple[str, ...]
+    type_only: bool
+
+
+_TS_IMPORT_RE = re.compile(
+    r"\bimport\s+(?P<clause>.*?)\s+from\s+(?P<quote>['\"])(?P<specifier>[^'\"]+)(?P=quote)",
+    re.DOTALL,
+)
+
+
+def _ts_imports(source: str) -> list[TsImport]:
+    uncommented = _strip_ts_comments(source)
+    imports: list[TsImport] = []
+    for match in _TS_IMPORT_RE.finditer(uncommented):
+        clause = match.group("clause").strip()
+        names: list[str] = []
+        named_items: list[str] = []
+        default = re.match(r"(?:type\s+)?([A-Za-z_$][\w$]*)", clause)
+        if default:
+            names.append(default.group(1))
+        named = re.search(r"\{(.*?)\}", clause, re.DOTALL)
+        if named:
+            for item in named.group(1).split(","):
+                token = item.strip()
+                if not token:
+                    continue
+                named_items.append(token)
+                token = re.sub(r"^type\s+", "", token)
+                names.append(re.split(r"\s+as\s+", token)[-1].strip())
+        type_only = clause.startswith("type ") or (
+            default is None
+            and bool(named_items)
+            and all(item.startswith("type ") for item in named_items)
+        )
+        imports.append(
+            TsImport(
+                specifier=match.group("specifier"),
+                line=_line(uncommented, match.start()),
+                local_names=tuple(name for name in names if name),
+                type_only=type_only,
+            )
+        )
+    return imports
+
+
+def _resolve_ts_import(root: Path, source_relative: str, specifier: str) -> str | None:
+    if not specifier.startswith("."):
+        return None
+    base = root / Path(source_relative).parent / specifier
+    candidates = (
+        base,
+        base.with_suffix(".ts"),
+        base.with_suffix(".tsx"),
+        base / "index.ts",
+        base / "index.tsx",
     )
-    return pattern.sub(lambda match: "\n" * match.group(0).count("\n"), source)
+    renderer_root = (root / AGENT_RENDERER_ROOT).resolve()
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(renderer_root)
+        except ValueError:
+            return None
+        relative = _relative(root, resolved)
+        if re.search(r"(?:^|[./])(?:test|tests|__tests__)(?:[./])", relative):
+            return None
+        if re.search(r"\.(?:test|spec|stories|story)\.[^.]+$", relative):
+            return None
+        return relative
+    return None
+
+
+def _renderer_dependency_closure(
+    root: Path,
+) -> tuple[list[str], dict[str, list[tuple[TsImport, str | None]]]]:
+    seeds = [PI_ROUTE, *PI_RENDERER_ENTRYPOINTS]
+    pending = sorted({item for item in seeds if (root / item).is_file()})
+    visited: set[str] = set()
+    graph: dict[str, list[tuple[TsImport, str | None]]] = {}
+    while pending:
+        relative = pending.pop(0)
+        if relative in visited or relative in DORMANT_RENDERER_MODULES:
+            continue
+        visited.add(relative)
+        records: list[tuple[TsImport, str | None]] = []
+        for imported in _ts_imports(_read(root / relative)):
+            target = _resolve_ts_import(root, relative, imported.specifier)
+            records.append((imported, target))
+            if (
+                target
+                and not imported.type_only
+                and target not in visited
+                and target not in DORMANT_RENDERER_MODULES
+            ):
+                pending.append(target)
+        graph[relative] = records
+        pending.sort()
+    return sorted(visited), graph
 
 
 def _add_pattern_findings(
@@ -134,6 +306,161 @@ def _add_pattern_findings(
                 Finding(rule_id, relative, _line(haystack, match.start()), reason)
             )
             return
+
+
+def _private_worker_module(module: str) -> bool:
+    normalized = module.removeprefix("server.")
+    return normalized in {"agent_runtime.websocket", "agent_runtime.protocol"}
+
+
+def _legacy_renderer_target(target: str | None, specifier: str) -> bool:
+    if target in DORMANT_RENDERER_MODULES:
+        return target.endswith("agentTransport.ts")
+    return bool(re.search(r"(?:agentTransport|agentSessionStream)$", specifier))
+
+
+def _renderer_target_owner(target: str | None, specifier: str) -> str | None:
+    if target == "client/src/agent/workbench/AgentWorkbenchPage.tsx":
+        return "legacy"
+    if _legacy_renderer_target(target, specifier):
+        return "legacy"
+    if _pi_renderer_target(target, specifier):
+        return "pi"
+    return None
+
+
+def _pi_renderer_target(target: str | None, specifier: str) -> bool:
+    value = target or specifier
+    return bool(
+        re.search(
+            r"(?:piClientTransport|usePiWorkbench|piWorkbenchController|piWorkbenchRuntime)(?:\.[^.]+)?$",
+            value,
+        )
+    )
+
+
+def _return_expressions(source: str) -> list[tuple[str, int]]:
+    code = _strip_ts_comments(source)
+    return [
+        (match.group(1), _line(code, match.start()))
+        for match in re.finditer(r"\breturn\s+(.+?);", code, re.DOTALL)
+    ]
+
+
+def _split_top_level_ternary(expression: str) -> tuple[str, str] | None:
+    depth = 0
+    question = -1
+    for index, char in enumerate(expression):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}" and depth:
+            depth -= 1
+        elif char == "?" and depth == 0 and question < 0:
+            question = index
+        elif char == ":" and depth == 0 and question >= 0:
+            return expression[question + 1 : index], expression[index + 1 :]
+    return None
+
+
+def _mounted_components(expression: str) -> set[str]:
+    return set(re.findall(r"<([A-Z][A-Za-z0-9_$]*)\b", expression))
+
+
+def _renderer_owner_facts(
+    root: Path,
+    closure: Sequence[str],
+    graph: dict[str, list[tuple[TsImport, str | None]]],
+) -> tuple[dict[str, frozenset[str]], dict[str, dict[str, str]]]:
+    owners: dict[str, set[str]] = {relative: set() for relative in closure}
+    owners["client/src/agent/workbench/AgentWorkbenchPage.tsx"] = {"legacy"}
+    owners["client/src/agent/transport/agentTransport.ts"] = {"legacy"}
+    components: dict[str, dict[str, str]] = {relative: {} for relative in closure}
+    for relative in closure:
+        source = _read(root / relative)
+        code = _strip_ts_comments_and_strings(source)
+        if re.search(r"\bnew\s+PiClientTransport\s*\(", code):
+            owners[relative].add("pi")
+        if re.search(r"\bnew\s+EventSource\s*\(", code):
+            owners[relative].add("legacy")
+        for imported, target in graph.get(relative, []):
+            if imported.type_only:
+                continue
+            target_owner = _renderer_target_owner(target, imported.specifier)
+            if target_owner:
+                owners[relative].add(target_owner)
+            if target:
+                for local_name in imported.local_names:
+                    components[relative][local_name] = target
+
+    changed = True
+    while changed:
+        changed = False
+        for relative in closure:
+            for target in components[relative].values():
+                if target not in owners:
+                    continue
+                before = len(owners[relative])
+                owners[relative].update(owners[target])
+                changed = changed or len(owners[relative]) != before
+    return {key: frozenset(value) for key, value in owners.items()}, components
+
+
+def _branch_has_dual_mount(
+    relative: str,
+    expression: str,
+    direct_owners: frozenset[str],
+    owners: dict[str, frozenset[str]],
+    components: dict[str, dict[str, str]],
+) -> bool:
+    if direct_owners == {"pi", "legacy"}:
+        return True
+    sources: list[frozenset[str]] = []
+    if direct_owners:
+        sources.append(direct_owners)
+    for name in _mounted_components(expression):
+        target = components.get(relative, {}).get(name)
+        if target and owners.get(target):
+            sources.append(owners[target])
+    if len(sources) < 2:
+        return False
+    combined = frozenset().union(*sources)
+    return combined == {"pi", "legacy"}
+
+
+def _scan_renderer_compositions(
+    root: Path,
+    closure: Sequence[str],
+    graph: dict[str, list[tuple[TsImport, str | None]]],
+    findings: list[Finding],
+) -> None:
+    owners, components = _renderer_owner_facts(root, closure, graph)
+    for relative in closure:
+        source = _read(root / relative)
+        imported_owners: set[str] = set()
+        for imported, target in graph.get(relative, []):
+            if imported.type_only:
+                continue
+            if _pi_renderer_target(target, imported.specifier):
+                imported_owners.add("pi")
+            if _legacy_renderer_target(target, imported.specifier):
+                imported_owners.add("legacy")
+        direct = frozenset(imported_owners)
+        for expression, line_number in _return_expressions(source):
+            ternary = _split_top_level_ternary(expression)
+            branches = ternary if ternary else (expression,)
+            if any(
+                _branch_has_dual_mount(relative, branch, direct, owners, components)
+                for branch in branches
+            ):
+                findings.append(
+                    Finding(
+                        "PI006",
+                        relative,
+                        line_number,
+                        "one renderer composition mounts Pi and legacy event owners together",
+                    )
+                )
+                break
 
 
 def _scan_runtime_dependencies(root: Path, findings: list[Finding]) -> None:
@@ -190,7 +517,7 @@ def scan_repository(root: str | Path) -> list[Finding]:
 
     for relative, path in _existing(root_path, PYTHON_PI_ENTRYPOINTS):
         source = _read(path)
-        for module, line_number in _python_imports(source):
+        for module, line_number in _python_imports(source, relative):
             if (
                 module == "langgraph"
                 or module.startswith("langgraph.")
@@ -224,8 +551,8 @@ def scan_repository(root: str | Path) -> list[Finding]:
                 )
 
     for relative, path in _existing(root_path, PUBLIC_CLIENT_PYTHON):
-        for module, line_number in _python_imports(_read(path)):
-            if module in {"agent_runtime.websocket", "agent_runtime.protocol"}:
+        for module, line_number in _python_imports(_read(path), relative):
+            if _private_worker_module(module):
                 findings.append(
                     Finding(
                         "PI003",
@@ -249,17 +576,9 @@ def scan_repository(root: str | Path) -> list[Finding]:
             "renderer handles a provider secret",
         ),
     )
-    fallback_patterns = (
-        (
-            re.compile(r"\bnew\s+EventSource\s*\("),
-            "Pi WebSocket path constructs an EventSource fallback",
-        ),
-        (
-            re.compile(r"from\s+[^\n]*(?:agentTransport|agentSessionStream)"),
-            "Pi WebSocket path imports legacy SSE transport",
-        ),
-    )
-    for relative, path in _existing(root_path, PI_RENDERER_ENTRYPOINTS):
+    renderer_closure, renderer_graph = _renderer_dependency_closure(root_path)
+    for relative in renderer_closure:
+        path = root_path / relative
         source = _read(path)
         _add_pattern_findings(
             findings,
@@ -268,35 +587,32 @@ def scan_repository(root: str | Path) -> list[Finding]:
             source=source,
             patterns=renderer_patterns,
         )
-        _add_pattern_findings(
-            findings,
-            rule_id="PI005",
-            relative=relative,
-            source=source,
-            patterns=fallback_patterns,
+        code = _strip_ts_comments_and_strings(source)
+        event_source = re.search(r"\bnew\s+EventSource\s*\(", code)
+        legacy_import = next(
+            (
+                imported
+                for imported, target in renderer_graph.get(relative, [])
+                if not imported.type_only
+                and _legacy_renderer_target(target, imported.specifier)
+            ),
+            None,
         )
-
-    route = root_path / PI_ROUTE
-    if route.is_file():
-        source = _read(route)
-        has_pi = bool(
-            re.search(r"(?:usePiWorkbench|PiWorkbench|piClientTransport)", source)
-        )
-        has_legacy = bool(
-            re.search(
-                r"(?:AgentWorkbenchPage|AgentTransport|connectAgentSessionStream|agentTransport)",
-                source,
+        if event_source or legacy_import:
+            line_number = (
+                _line(code, event_source.start())
+                if event_source
+                else legacy_import.line
             )
-        )
-        if has_pi and has_legacy:
             findings.append(
                 Finding(
-                    "PI006",
-                    PI_ROUTE,
-                    1,
-                    "Pi Build route composes both public WebSocket and legacy SSE paths",
+                    "PI005",
+                    relative,
+                    line_number,
+                    "Pi renderer dependency activates or imports the legacy SSE transport",
                 )
             )
+    _scan_renderer_compositions(root_path, renderer_closure, renderer_graph, findings)
 
     host_paths = sorted(root_path.glob(PI_HOST_GLOB))
     legacy_control_patterns = (
@@ -330,16 +646,13 @@ def scan_repository(root: str | Path) -> list[Finding]:
             ),
             "Pi host enables executable resources or provider registration",
         ),
-        (
-            re.compile(r"\breadFileSync\s*\(\s*['\"][^'\"]*(?:auth|models)\.json['\"]"),
-            "Pi host reads Pi auth/model authority files",
-        ),
     )
     for path in host_paths:
         relative = _relative(root_path, path)
         if relative in PI_HOST_EXCLUDED:
             continue
         source = _read(path)
+        code = _strip_ts_comments_and_strings(source)
         _add_pattern_findings(
             findings,
             rule_id="PI002",
@@ -351,10 +664,24 @@ def scan_repository(root: str | Path) -> list[Finding]:
             findings,
             rule_id="PI007",
             relative=relative,
-            source=source,
+            source=code,
             patterns=local_authority_patterns,
-            stripped=False,
         )
+        for read_call in re.finditer(r"\breadFileSync\s*\(", code):
+            argument = source[read_call.end() : read_call.end() + 300]
+            literal = re.match(r"\s*(['\"])([^'\"]+)\1", argument)
+            if literal and re.search(
+                r"(?:^|[/\\])(?:auth|models)\.json$", literal.group(2)
+            ):
+                findings.append(
+                    Finding(
+                        "PI007",
+                        relative,
+                        _line(code, read_call.start()),
+                        "Pi host reads Pi auth/model authority files",
+                    )
+                )
+                break
 
     _scan_runtime_dependencies(root_path, findings)
     return sorted(set(findings))
