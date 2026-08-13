@@ -169,6 +169,14 @@ function ticketRequest(scope: PiWorkbenchScope): AgentClientTicketRequest {
   return { intent: 'create', workspace_id: scope.workspaceId };
 }
 
+const PUBLIC_SESSION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
+
+export function publicSessionIdFromCreateResult(result: Record<string, unknown>): string | null {
+  const value = result.id ?? result.session_id;
+  if (typeof value !== 'string' || !PUBLIC_SESSION_ID.test(value)) return null;
+  return value;
+}
+
 function initialState(): PiWorkbenchControllerState {
   return {
     runtime: clone(initialPiWorkbenchRuntimeState),
@@ -531,6 +539,15 @@ export class PiWorkbenchController {
     const transition = this.onFrame(token, { type: 'receipt_received', frame });
     if (!transition || (transition.outcome.disposition !== 'applied' && transition.outcome.disposition !== 'duplicate')) return;
     record.receipt = clone(frame.payload);
+    this.bindCreatedSession(record, frame.payload);
+  }
+
+  private bindCreatedSession(record: CommandRecord, receipt: PiClientReceiptPayload): void {
+    if (record.kind !== 'session.create' || receipt.state !== 'completed' || !this.scope) return;
+    const createdId = publicSessionIdFromCreateResult(receipt.result);
+    if (!createdId) return;
+    if (this.scope.sessionId && this.scope.sessionId !== createdId) return;
+    this.scope = { workspaceId: this.scope.workspaceId, sessionId: createdId };
   }
 
   private onBackpressure(token: number, frame: PiClientBackpressureFrame): void {

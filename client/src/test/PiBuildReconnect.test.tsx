@@ -177,13 +177,16 @@ class FakeTransport implements PiWorkbenchTransport {
   ticketCalls = 0;
   closed = false;
   readonly handlers: ControllerHandlers;
+  readonly ticket: AgentClientTicketRequest;
   readonly ticketIssuer: (request: AgentClientTicketRequest) => Promise<AgentClientTicketGrant>;
 
   constructor(
     handlers: ControllerHandlers,
     ticketIssuer: (request: AgentClientTicketRequest) => Promise<AgentClientTicketGrant>,
+    ticket: AgentClientTicketRequest,
   ) {
     this.handlers = handlers;
+    this.ticket = ticket;
     this.ticketIssuer = async (request) => {
       this.ticketCalls += 1;
       return ticketIssuer(request);
@@ -192,7 +195,7 @@ class FakeTransport implements PiWorkbenchTransport {
 
   async connect(): Promise<void> {
     this.connectCalls += 1;
-    await this.ticketIssuer({ intent: 'bind', workspace_id: 'workspace-1', session_id: 'session-1' });
+    await this.ticketIssuer(this.ticket);
     if (this.closed) return;
     this.handlers.onConnectionChange?.('open', 0);
   }
@@ -268,8 +271,14 @@ function fixture(
 ) {
   const timers = options.timers ?? new ManualTimers();
   const transports: FakeTransport[] = [];
-  const factory: PiWorkbenchTransportFactory = ({ handlers }) => {
-    const transport = new FakeTransport(handlers, options.ticketIssuer ?? (async () => grant()));
+  const tickets: AgentClientTicketRequest[] = [];
+  const factory: PiWorkbenchTransportFactory = (factoryOptions) => {
+    tickets.push(factoryOptions.ticket);
+    const transport = new FakeTransport(
+      factoryOptions.handlers,
+      options.ticketIssuer ?? (async () => grant()),
+      factoryOptions.ticket,
+    );
     transports.push(transport);
     return transport;
   };
@@ -279,7 +288,7 @@ function fixture(
     idGenerator: (prefix) => `${prefix}-stable`,
     maxReconnectAttempts: options.maxReconnectAttempts ?? 4,
   });
-  return { controller, timers, transports };
+  return { controller, timers, transports, tickets };
 }
 
 const scope = { workspaceId: 'workspace-1', sessionId: 'session-1' };
@@ -575,6 +584,112 @@ describe('Pi Workbench connection controller', () => {
 
     transport.emitReceipt(receipt(identity.commandId, identity.idempotencyKey));
     expect(controller.getState().runtime.receipts).toHaveLength(1);
+    controller.stop();
+  });
+});
+
+function createReceipt(
+  commandId: string,
+  idempotencyKey: string,
+  result: Record<string, unknown> = { id: 'session-created' },
+  duplicate = false,
+): PiClientFrame<PiClientReceiptPayload> {
+  return frame(
+    'server.receipt',
+    {
+      command_id: commandId,
+      idempotency_key: idempotencyKey,
+      kind: 'session.create',
+      state: 'completed',
+      duplicate,
+      result,
+    },
+    'generation-1',
+    typeof result.id === 'string' ? result.id : typeof result.session_id === 'string' ? result.session_id : null,
+  );
+}
+
+describe('Pi Workbench create-intent bind promotion', () => {
+  const createScope = { workspaceId: 'workspace-1', sessionId: null };
+  const createData = { agent_id: 'build', task_mode: 'build' };
+  const createIdentity = {
+    commandKey: 'pi-session-create',
+    commandId: 'create-command',
+    idempotencyKey: 'create-idempotency',
+  };
+
+  async function createdController() {
+    const harness = fixture();
+    await harness.controller.connect(createScope);
+    const identity = harness.controller.sendCommand('session.create', createData, createIdentity);
+    harness.transports[0]!.emitReceipt(createReceipt(identity.commandId, identity.idempotencyKey));
+    return { ...harness, identity };
+  }
+
+  it('submits session.create only once for a stable caller-owned command key', async () => {
+    const { controller, transports } = fixture();
+    await controller.connect(createScope);
+    const first = controller.sendCommand('session.create', createData, createIdentity);
+    const second = controller.sendCommand('session.create', createData, createIdentity);
+    expect(second).toEqual(first);
+    expect(new Set(
+      transports[0]!.commands
+        .filter((command) => command.kind === 'session.create')
+        .map((command) => command.commandId),
+    ).size).toBe(1);
+    controller.stop();
+  });
+
+  it('promotes create-intent scope to bind after a successful public create receipt', async () => {
+    const { controller, tickets, identity } = await createdController();
+    expect(tickets[0]).toEqual({ intent: 'create', workspace_id: 'workspace-1' });
+    expect(controller.sendCommand('session.create', createData, createIdentity)).toEqual(identity);
+    expect(tickets).toHaveLength(1);
+    controller.stop();
+  });
+
+  it('reconnects with a bind ticket after create succeeds and does not create a second session', async () => {
+    const { controller, transports, tickets, timers } = await createdController();
+    transports[0]!.emitClose();
+    timers.runNext();
+    await Promise.resolve();
+
+    expect(tickets).toEqual([
+      { intent: 'create', workspace_id: 'workspace-1' },
+      { intent: 'bind', workspace_id: 'workspace-1', session_id: 'session-created' },
+    ]);
+    expect(transports[1]!.commands.filter((command) => command.kind === 'session.create')).toHaveLength(0);
+    expect(transports[0]!.commands.filter((command) => command.kind === 'session.create')).toHaveLength(1);
+    controller.stop();
+  });
+
+  it('does not resubmit session.create after a duplicate or replayed create receipt', async () => {
+    const { controller, transports, tickets, timers, identity } = await createdController();
+    transports[0]!.emitReceipt(createReceipt(identity.commandId, identity.idempotencyKey, { id: 'session-created' }, true));
+    controller.sendCommand('session.create', createData, createIdentity);
+    transports[0]!.emitClose();
+    timers.runNext();
+    await Promise.resolve();
+
+    expect(tickets[1]).toEqual({
+      intent: 'bind',
+      workspace_id: 'workspace-1',
+      session_id: 'session-created',
+    });
+    expect(transports.flatMap((transport) => transport.commands).filter((command) => command.kind === 'session.create')).toHaveLength(1);
+    controller.stop();
+  });
+
+  it('does not guess a session id when the create receipt has no public id', async () => {
+    const { controller, transports, tickets, timers } = fixture();
+    await controller.connect(createScope);
+    const identity = controller.sendCommand('session.create', createData, createIdentity);
+    transports[0]!.emitReceipt(createReceipt(identity.commandId, identity.idempotencyKey, { status: 'accepted' }));
+    transports[0]!.emitClose();
+    timers.runNext();
+    await Promise.resolve();
+
+    expect(tickets[1]).toEqual({ intent: 'create', workspace_id: 'workspace-1' });
     controller.stop();
   });
 });
