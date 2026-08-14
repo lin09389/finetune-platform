@@ -431,11 +431,15 @@ describe('Pi Build route classification', () => {
     expect(screen.queryByTestId('pi-agent-workbench')).not.toBeInTheDocument();
   });
 
-  it('uses the Pi create path when there is no existing session', () => {
+  it('uses the Pi create path when there is no existing session', async () => {
     renderRoute(null);
     expect(screen.getByTestId('pi-agent-workbench')).toBeInTheDocument();
     expect(screen.queryByTestId('legacy-agent-workbench')).not.toBeInTheDocument();
     expect(apiMocks.getAgentSession).not.toHaveBeenCalled();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
   });
 
   it('exposes an actionable Workspace choice for a clean user without a persisted path', async () => {
@@ -490,7 +494,7 @@ describe('Pi Build route classification', () => {
     await waitFor(() => expect(persisted.activeSessionId).toBe('session-refreshed'));
     expect(persisted.sessions[0]).toMatchObject({ id: 'session-refreshed', agentId: 'build', taskMode: 'build' });
     first.unmount();
-    firstHarness.controller.stop();
+    act(() => firstHarness.controller.stop());
 
     apiMocks.getAgentSession.mockResolvedValue(sessionFacts({ id: 'session-refreshed' }));
     const secondHarness = controllerFixture();
@@ -500,7 +504,7 @@ describe('Pi Build route classification', () => {
       intent: 'bind', workspace_id: 'workspace-1', session_id: 'session-refreshed',
     }));
     expect(secondHarness.tickets[0]).not.toEqual({ intent: 'create', workspace_id: 'workspace-1' });
-    secondHarness.controller.stop();
+    act(() => secondHarness.controller.stop());
   });
 });
 
@@ -546,7 +550,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     const items = screen.getAllByRole('listitem');
     expect(items.map((item) => item.getAttribute('data-entry-id'))).toEqual(['0', '1']);
     expect(screen.getByText('先改样式')).toBeInTheDocument();
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('ignores stale generation frames after a session switch', async () => {
@@ -589,7 +593,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     });
     expect(screen.queryByText('stale generation must not render')).not.toBeInTheDocument();
     expect(screen.queryByText('修复登录页')).toEqual(before);
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('enters resync recovery after a digest mismatch', async () => {
@@ -618,7 +622,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
       }));
     });
     expect(await screen.findByText(/状态校验不一致/)).toBeInTheDocument();
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('disables mutating commands after a terminal snapshot', async () => {
@@ -645,7 +649,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     });
     expect(screen.getByRole('button', { name: /发\s*送/ })).toBeDisabled();
     expect(screen.getByRole('button', { name: /停止当前任务/ })).toBeDisabled();
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('shows a fail-closed error for an unknown projection version instead of inventing rows', async () => {
@@ -673,7 +677,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     });
     expect(await screen.findByText(/投影不可用|投影版本/)).toBeInTheDocument();
     expect(screen.queryByText('修复登录页')).not.toBeInTheDocument();
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('sends prompt, steering, follow-up, cancel, branch, and compaction through one controller', async () => {
@@ -711,7 +715,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
       'cancel',
       'compaction',
     ]);
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('approves with the session-bound part_id from the projection, not the row id', async () => {
@@ -775,7 +779,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
         data: { part_id: 'part-real-7', approved: true },
       }),
     ]);
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('recovers an approval action when the authoritative pending row was truncated from the timeline', async () => {
@@ -827,7 +831,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
       }));
     });
     expect(screen.queryByRole('button', { name: /批\s*准/ })).not.toBeInTheDocument();
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('renders manual-review terminal state as failed instead of cancelled', async () => {
@@ -848,7 +852,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     });
     expect(screen.getByText(/会话执行失败/)).toBeInTheDocument();
     expect(screen.queryByText('会话已取消')).not.toBeInTheDocument();
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('does not resubmit a prompt when the same command is clicked twice', async () => {
@@ -868,7 +872,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
     expect(uniqueCommands(transports[0]!.commands, 'prompt')).toHaveLength(1);
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('uses bounded opaque wire identities, suppresses only in-flight duplicates, and permits the same text after receipt', async () => {
@@ -915,7 +919,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     const promptCommands = transports[0]!.commands.filter((command) => command.kind === 'prompt');
     expect(promptCommands).toHaveLength(2);
     expect(promptCommands[1]!.commandId).not.toBe(first.commandId);
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('keeps every mutating command disabled until a current authoritative live snapshot exists', async () => {
@@ -929,7 +933,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     );
     expect(screen.getByLabelText('提交任务')).toBeDisabled();
     expect(screen.getByRole('button', { name: /停止当前任务/ })).toBeDisabled();
-    controller.stop();
+    act(() => controller.stop());
   });
 });
 
@@ -971,8 +975,10 @@ describe('Pi create intent bind and initial prompt', () => {
     await act(async () => {
       transports[0]!.handlers.onConnectionChange?.('closed', 0);
     });
-    timers.runNext();
-    await act(async () => Promise.resolve());
+    await act(async () => {
+      timers.runNext();
+      await Promise.resolve();
+    });
     expect(tickets[1]).toEqual({
       intent: 'bind',
       workspace_id: 'workspace-1',
@@ -980,7 +986,7 @@ describe('Pi create intent bind and initial prompt', () => {
     });
     expect(uniqueCommands(transports.flatMap((transport) => transport.commands), 'session.create')).toHaveLength(1);
     expect(uniqueCommands(transports.flatMap((transport) => transport.commands), 'prompt')).toHaveLength(1);
-    controller.stop();
+    act(() => controller.stop());
   });
 
   it('does not create or prompt again after a duplicate create receipt', async () => {
@@ -1031,6 +1037,6 @@ describe('Pi create intent bind and initial prompt', () => {
     );
     expect(uniqueCommands(transports[0]!.commands, 'session.create')).toHaveLength(1);
     expect(uniqueCommands(transports[0]!.commands, 'prompt')).toHaveLength(1);
-    controller.stop();
+    act(() => controller.stop());
   });
 });

@@ -159,10 +159,15 @@ describe('Pi Workbench transport failure stays on the public socket', () => {
         controller={controller}
       />,
     );
-    await act(async () => Promise.resolve());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(transports).toHaveLength(1);
     expect(EventSourceMock).not.toHaveBeenCalled();
-    controller.stop();
+    act(() => {
+      controller.stop();
+    });
     vi.unstubAllGlobals();
   });
 });

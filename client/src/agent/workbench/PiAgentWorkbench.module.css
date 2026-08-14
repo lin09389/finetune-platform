@@ -8,6 +8,13 @@
   overflow: auto;
 }
 
+.title {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+}
+
 .promptRow {
   display: flex;
   gap: 8px;

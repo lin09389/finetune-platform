@@ -285,8 +285,10 @@ export default function PiAgentWorkbench({
   return (
     <div className={styles.page} data-testid="pi-agent-workbench">
       <header>
-        <strong>Agent 工作台</strong>
-        <span> Pi Build</span>
+        <h1 className={styles.title}>
+          <strong>Agent 工作台</strong>
+          <span> Pi Build</span>
+        </h1>
       </header>
       {(sessions.length > 0 || onNewSession) ? (
         <nav className={styles.sessionNav} aria-label="Pi 会话导航">

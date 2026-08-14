@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import type { PiClientCommandKind } from '../protocol/piClientProtocol';
 import type { PiClientCommandIdentity } from '../transport/piClientTransport';
 import {
@@ -52,11 +52,15 @@ export function usePiWorkbench(options: UsePiWorkbenchOptions = {}): UsePiWorkbe
     controllerRef.current = options.controller ?? new PiWorkbenchController(options);
   }
   const controller = controllerRef.current;
-  const [state, setState] = useState<PiWorkbenchControllerState>(() => controller.getState());
   const scopeWorkspaceId = options.scope?.workspaceId;
   const scopeSessionId = options.scope?.sessionId ?? null;
 
-  useEffect(() => controller.subscribe(setState), [controller]);
+  const subscribe = useCallback(
+    (listener: () => void) => controller.subscribe(listener),
+    [controller],
+  );
+  const getSnapshot = useCallback(() => controller.getState(), [controller]);
+  const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   useEffect(() => {
     if (!options.autoConnect && options.autoConnect !== undefined) return undefined;
@@ -97,22 +101,37 @@ export function usePiWorkbench(options: UsePiWorkbenchOptions = {}): UsePiWorkbe
     [controller],
   );
 
+  const actions = useMemo<UsePiWorkbenchActions>(() => ({
+    connect,
+    setScope,
+    stop,
+    sendCommand,
+    prompt,
+    approval,
+    steering,
+    followUp,
+    cancel,
+    branch,
+    compaction,
+    diagnostics,
+  }), [
+    connect,
+    setScope,
+    stop,
+    sendCommand,
+    prompt,
+    approval,
+    steering,
+    followUp,
+    cancel,
+    branch,
+    compaction,
+    diagnostics,
+  ]);
+
   return {
     state,
     controller,
-    actions: {
-      connect,
-      setScope,
-      stop,
-      sendCommand,
-      prompt,
-      approval,
-      steering,
-      followUp,
-      cancel,
-      branch,
-      compaction,
-      diagnostics,
-    },
+    actions,
   };
 }
