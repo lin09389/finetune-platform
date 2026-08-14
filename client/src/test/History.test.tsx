@@ -73,8 +73,8 @@ vi.mock('recharts', async () => {
   };
 });
 
-vi.mock('react-virtuoso', () => {
-  const React = require('react');
+vi.mock('react-virtuoso', async () => {
+  const React = await import('react');
   function MockVirtuoso({
     data,
     itemContent,

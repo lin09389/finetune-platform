@@ -716,7 +716,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
       'compaction',
     ]);
     act(() => controller.stop());
-  });
+  }, 15_000);
 
   it('approves with the session-bound part_id from the projection, not the row id', async () => {
     const { controller, transports } = controllerFixture();

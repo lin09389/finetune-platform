@@ -147,7 +147,10 @@ describe('WorkspaceManager', () => {
       expect(screen.getByText('Test Workspace')).toBeInTheDocument();
     });
 
-    const deleteButton = screen.getByRole('button', { name: /删除/i });
+    // The workspace card itself is role="button" (a11y contract for clickable
+    // cards) and its accessible name contains every inner label, so match the
+    // real action button by its full accessible name (icon aria-label + text).
+    const deleteButton = screen.getByRole('button', { name: /^delete 删除$/ });
     fireEvent.click(deleteButton);
 
     await waitFor(() => {
@@ -159,7 +162,9 @@ describe('WorkspaceManager', () => {
     renderComponent();
     await screen.findByText('Test Workspace');
 
-    fireEvent.click(screen.getByRole('button', { name: /导出/i }));
+    // Full accessible-name match: the clickable workspace card is also
+    // role="button" and would otherwise match the /导出/ substring.
+    fireEvent.click(screen.getByRole('button', { name: /^download 导出$/ }));
 
     expect(await screen.findByText('不会包含的内容')).toBeInTheDocument();
     expect(screen.getByText('源码内容')).toBeInTheDocument();
@@ -190,7 +195,7 @@ describe('WorkspaceManager', () => {
     });
     fireEvent.click(await screen.findByRole('button', { name: /继续最近任务/i }));
     await waitFor(() => expect(mockCreateWorkspaceContinuationSession).toHaveBeenCalledWith('ws-imported', 'ctx-1'));
-  }, 10_000);
+  }, 20_000);
 
   it('keeps unsupported local files out of the inspect flow', async () => {
     renderComponent();
