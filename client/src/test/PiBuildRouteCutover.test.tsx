@@ -11,10 +11,12 @@ import type {
   PiClientCommandKind,
   PiClientEventsPayload,
   PiClientFrame,
+  PiClientCommandPayload,
   PiClientReceiptPayload,
   PiClientSnapshotPayload,
   PiWorkbenchProjection,
 } from '../agent/protocol/piClientProtocol';
+import { encodePiClientFrame } from '../agent/protocol/piClientProtocol';
 import {
   PiWorkbenchController,
   type PiWorkbenchTimerScheduler,
@@ -386,6 +388,71 @@ describe('Pi Build route classification', () => {
     expect(screen.queryByTestId('legacy-agent-workbench')).not.toBeInTheDocument();
     expect(apiMocks.getAgentSession).not.toHaveBeenCalled();
   });
+
+  it('exposes an actionable Workspace choice for a clean user without a persisted path', async () => {
+    localStorage.clear();
+    apiMocks.validateWorkspacePath.mockResolvedValue({
+      ok: false,
+      resolved_path: null,
+      allowed: false,
+      exists: false,
+      is_dir: false,
+      needs_register: false,
+      message: '未选择工作区',
+      error_code: 'path_missing',
+    });
+    renderRoute(null);
+    expect(await screen.findByRole('combobox', { name: '选择工作区' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '确认工作区' })).toBeDisabled();
+  });
+
+  it('persists the authoritative create receipt and refreshes into a bind scope', async () => {
+    let persisted = { version: 1 as const, activeSessionId: null as string | null, sessions: [] as never[] };
+    const persistence: AgentRuntimePersistence = {
+      read: () => persisted,
+      write: (value) => { persisted = value as typeof persisted; },
+    };
+    const firstHarness = controllerFixture();
+    const first = render(
+      <AgentWorkbenchRoute
+        persistence={persistence}
+        piController={firstHarness.controller}
+      />,
+    );
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '选择工作区' })).toBeInTheDocument());
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: '选择工作区' }), 'workspace-1');
+    await userEvent.click(screen.getByRole('button', { name: '确认工作区' }));
+    await waitFor(() => expect(screen.getByLabelText('提交任务')).toBeEnabled());
+    await userEvent.type(screen.getByLabelText('提交任务'), '刷新后继续');
+    await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
+    await waitFor(() => expect(firstHarness.transports[0]?.commands.some((command) => command.kind === 'session.create')).toBe(true));
+    const createCommand = firstHarness.transports[0]!.commands.find((command) => command.kind === 'session.create')!;
+    await act(async () => {
+      firstHarness.transports[0]!.emitReceipt(frame('server.receipt', {
+        command_id: createCommand.commandId,
+        idempotency_key: createCommand.idempotencyKey,
+        kind: 'session.create',
+        state: 'completed',
+        duplicate: false,
+        result: { id: 'session-refreshed' },
+      }, 'generation-1', 'session-refreshed'));
+      firstHarness.transports[0]!.emitSnapshot(snapshotFrame(-1, projection(-1), 'generation-1', 'session-refreshed'));
+    });
+    await waitFor(() => expect(persisted.activeSessionId).toBe('session-refreshed'));
+    expect(persisted.sessions[0]).toMatchObject({ id: 'session-refreshed', agentId: 'build', taskMode: 'build' });
+    first.unmount();
+    firstHarness.controller.stop();
+
+    apiMocks.getAgentSession.mockResolvedValue(sessionFacts({ id: 'session-refreshed' }));
+    const secondHarness = controllerFixture();
+    render(<AgentWorkbenchRoute persistence={persistence} piController={secondHarness.controller} />);
+    expect(await screen.findByTestId('pi-agent-workbench')).toBeInTheDocument();
+    await waitFor(() => expect(secondHarness.tickets[0]).toEqual({
+      intent: 'bind', workspace_id: 'workspace-1', session_id: 'session-refreshed',
+    }));
+    expect(secondHarness.tickets[0]).not.toEqual({ intent: 'create', workspace_id: 'workspace-1' });
+    secondHarness.controller.stop();
+  });
 });
 
 describe('Pi Workbench snapshot, isolation, and commands', () => {
@@ -617,10 +684,29 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
           before_sequence: null,
           truncated: false,
           items: [{
+            sequence: 1,
+            event_type: 'permission_asked',
+            message: '历史审批已经处理',
+            payload: {
+              pending_approval: {
+                part_id: 'part-old-1',
+                allowed_decisions: ['approve', 'reject'],
+                tool: { name: 'edit', summary: '历史审批已经处理' },
+              },
+            },
+            payload_digest: DIGEST_B,
+            projection_sequence: 1,
+          }, {
             sequence: 2,
-            event_type: 'approval',
+            event_type: 'permission_asked',
             message: '写入 src/login.tsx 前需要确认',
-            payload: { invocation_id: 'inv-9', approval_id: 'appr-9' },
+            payload: {
+              pending_approval: {
+                part_id: 'part-real-7',
+                allowed_decisions: ['approve', 'reject'],
+                tool: { name: 'edit', summary: '写入 src/login.tsx 前需要确认' },
+              },
+            },
             payload_digest: DIGEST_C,
             projection_sequence: 2,
           }],
@@ -632,6 +718,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
         },
       }));
     });
+    expect(screen.getAllByRole('button', { name: /批\s*准/ })).toHaveLength(1);
     await userEvent.click(screen.getByRole('button', { name: /批\s*准/ }));
     expect(transports[0]!.commands).toEqual([
       expect.objectContaining({
@@ -659,6 +746,67 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
     expect(uniqueCommands(transports[0]!.commands, 'prompt')).toHaveLength(1);
+    controller.stop();
+  });
+
+  it('uses bounded opaque wire identities, suppresses only in-flight duplicates, and permits the same text after receipt', async () => {
+    const { controller, transports } = controllerFixture();
+    render(
+      <PiAgentWorkbench
+        workspaceId="workspace-1"
+        sessionId="session-pi"
+        controller={controller}
+      />,
+    );
+    await act(async () => {
+      transports[0]!.emitSnapshot(snapshotFrame(0));
+    });
+    const prompt = screen.getByLabelText('提交任务');
+    await userEvent.type(prompt, '继续实现登录页');
+    await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
+    await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
+    const firstCommands = transports[0]!.commands.filter((command) => command.kind === 'prompt');
+    expect(firstCommands).toHaveLength(1);
+    const first = firstCommands[0]!;
+    expect(first.commandId).toMatch(/^[A-Za-z0-9._:-]{1,200}$/);
+    expect(first.idempotencyKey).toMatch(/^[A-Za-z0-9._:-]{1,200}$/);
+    expect(first.commandId).not.toContain('继续实现登录页');
+    expect(first.idempotencyKey).not.toContain('继续实现登录页');
+    expect(() => encodePiClientFrame(frame('client.command', {
+      command_id: first.commandId,
+      idempotency_key: first.idempotencyKey,
+      kind: 'prompt',
+      data: { content: '继续实现登录页' },
+    } satisfies PiClientCommandPayload))).not.toThrow();
+
+    await act(async () => {
+      transports[0]!.emitReceipt(frame('server.receipt', {
+        command_id: first.commandId,
+        idempotency_key: first.idempotencyKey,
+        kind: 'prompt',
+        state: 'completed',
+        duplicate: false,
+        result: { accepted: true },
+      }));
+    });
+    await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
+    const promptCommands = transports[0]!.commands.filter((command) => command.kind === 'prompt');
+    expect(promptCommands).toHaveLength(2);
+    expect(promptCommands[1]!.commandId).not.toBe(first.commandId);
+    controller.stop();
+  });
+
+  it('keeps every mutating command disabled until a current authoritative live snapshot exists', async () => {
+    const { controller } = controllerFixture();
+    render(
+      <PiAgentWorkbench
+        workspaceId="workspace-1"
+        sessionId="session-pi"
+        controller={controller}
+      />,
+    );
+    expect(screen.getByLabelText('提交任务')).toBeDisabled();
+    expect(screen.getByRole('button', { name: /停止当前任务/ })).toBeDisabled();
     controller.stop();
   });
 });

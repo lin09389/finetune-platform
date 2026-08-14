@@ -22,6 +22,7 @@ const TIMELINE_KINDS: Record<string, PiTimelineEntryKind> = {
   turn_progress: 'turn_progress',
   tool: 'tool',
   approval: 'approval',
+  permission_asked: 'approval',
   steering: 'steering',
   follow_up: 'follow_up',
   mutation: 'mutation',
@@ -49,14 +50,27 @@ function timelineEntryFromItem(
   pendingPartId: string | null,
 ): PiTimelineEntry {
   const kind = TIMELINE_KINDS[item.event_type] ?? 'unknown';
-  const pendingApproval = kind === 'approval' && Boolean(pendingPartId);
+  const itemPendingPartId = item.event_type === 'permission_asked'
+    ? pendingPartIdFromPayload(item.payload)
+    : null;
+  const pendingApproval = kind === 'approval'
+    && item.event_type === 'permission_asked'
+    && Boolean(pendingPartId)
+    && itemPendingPartId === pendingPartId;
   return {
     id: String(item.sequence),
     kind,
     status: statusForEntry(kind, pendingApproval, projectionStatus(item)),
     title: item.message,
-    ...(kind === 'approval' && pendingPartId ? { approvalPartId: pendingPartId } : {}),
+    ...(pendingApproval ? { approvalPartId: pendingPartId! } : {}),
   };
+}
+
+function pendingPartIdFromPayload(payload: Record<string, unknown>): string | null {
+  const pending = payload.pending_approval;
+  if (!pending || typeof pending !== 'object' || Array.isArray(pending)) return null;
+  const partId = (pending as { part_id?: unknown }).part_id;
+  return typeof partId === 'string' && partId.trim() ? partId.trim() : null;
 }
 
 function projectionStatus(_item: PiWorkbenchTimelineItem): PiTimelineEntryStatus {

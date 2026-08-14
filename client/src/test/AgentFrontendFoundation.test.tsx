@@ -13,7 +13,7 @@ import {
 import { agentRuntimeReducer, initialAgentRuntimeState, type RecentAgentSession } from '../agent/runtime/agentRuntime';
 import { selectTimeline } from '../agent/selectors/workbenchSelectors';
 import type { AgentTransport } from '../agent/transport/agentTransport';
-import type { AgentSession, AgentSessionCreate, AgentWorkspace } from '../services/api';
+import type { AgentSession, AgentSessionCreate } from '../services/api';
 import baselineFixture from '../agent/testing/fixtures/agent-session-baseline.json';
 import {
   AGENT_PROTOCOL_BASELINE_VERSION,
@@ -146,7 +146,7 @@ describe('Agent frontend Phase 1 foundation', () => {
     expect(response.task_mode).toBe('hybrid');
   });
 
-  it('renders the independent Workbench shell when enabled', async () => {
+  it('renders the independent Pi Workbench shell for a clean user', async () => {
     const transport = isolatedTransport();
     render(
       <MemoryRouter
@@ -163,47 +163,19 @@ describe('Agent frontend Phase 1 foundation', () => {
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(transport.listAgents).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByTestId('pi-agent-workbench')).toBeInTheDocument());
     expect(screen.getByText('Agent 工作台')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '新建任务' })).toBeInTheDocument();
-    expect(screen.getByLabelText('任务目标')).toBeInTheDocument();
-    expect(screen.getByRole('navigation', { name: '工作台面板' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: '任务中心' })).toBeInTheDocument();
-    const sessionResizeHandle = screen.getByRole('separator', { name: '调整会话栏宽度' });
-    expect(sessionResizeHandle).toBeInTheDocument();
-    expect(screen.getByRole('separator', { name: '调整工作区宽度' })).toBeInTheDocument();
-    expect(screen.getByRole('separator', { name: '调整终端高度' })).toBeInTheDocument();
-    expect(screen.getByRole('separator', { name: '调整工作区与任务中心比例' })).toBeInTheDocument();
-    fireEvent.keyDown(sessionResizeHandle, { key: 'ArrowLeft' });
-    expect(sessionResizeHandle).toHaveAttribute('aria-valuenow', '216');
-    fireEvent.click(screen.getByRole('button', { name: '环境' }));
-    expect(screen.getByText('环境信息')).toBeInTheDocument();
+    expect(screen.getByText('Train 已禁用')).toBeInTheDocument();
+    expect(screen.getByText('Hybrid 已禁用')).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: '选择工作区' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '确认工作区' })).toBeDisabled();
+    expect(transport.listAgents).not.toHaveBeenCalled();
+    expect(transport.connectStream).not.toHaveBeenCalled();
+    expect(transport.connectGlobalStream).not.toHaveBeenCalled();
   });
 
-  it('creates a session with the confirmed Workspace path, id, and selected mode', async () => {
-    localStorage.setItem('finetune.agent-workbench.settings.v1', JSON.stringify({
-      projectPath: 'C:/repo/demo',
-      workspaceId: 'ws_demo',
-      taskMode: 'hybrid',
-      autonomyMode: 'safe_auto',
-    }));
+  it('enables the Pi Build composer only after confirming the Workspace', async () => {
     const transport = isolatedTransport();
-    const session = agentSessionFixture();
-    vi.mocked(transport.createSession).mockResolvedValue(session);
-    vi.mocked(transport.prompt).mockResolvedValue(session);
-    vi.mocked(transport.getWorkspace).mockResolvedValue({
-      session,
-      timeline: [],
-      artifacts: [],
-      changed_files: [],
-      next_actions: [],
-      recent_events: [],
-      status_text: {},
-      plan: { todos: [], source: 'empty' },
-      todos: [],
-      diagnostics: {},
-      async_tasks: { tasks: [], metrics: {} },
-    } as unknown as AgentWorkspace);
 
     render(
       <MemoryRouter initialEntries={['/agent']} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
@@ -211,17 +183,12 @@ describe('Agent frontend Phase 1 foundation', () => {
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /Demo project/ })).toBeInTheDocument(), { timeout: 5000 });
-    fireEvent.change(screen.getByLabelText('任务模式'), { target: { value: 'hybrid' } });
-    expect(screen.getByLabelText('任务模式')).toHaveValue('hybrid');
-    fireEvent.change(screen.getByLabelText('任务目标'), { target: { value: '训练并验证 LoRA' } });
-    fireEvent.click(screen.getByRole('button', { name: '提交任务' }));
-
-    await waitFor(() => expect(transport.createSession).toHaveBeenCalledWith(expect.objectContaining({
-      workspace_id: 'ws_demo',
-      project_path: 'C:/repo/demo',
-      task_mode: 'hybrid',
-    })), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '选择工作区' })).toBeInTheDocument(), { timeout: 5000 });
+    fireEvent.change(screen.getByRole('combobox', { name: '选择工作区' }), { target: { value: 'ws_demo' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认工作区' }));
+    await waitFor(() => expect(screen.getByLabelText('提交任务')).toBeEnabled(), { timeout: 5000 });
+    expect(screen.getByRole('button', { name: '新建 Pi Build' })).toBeInTheDocument();
+    expect(transport.createSession).not.toHaveBeenCalled();
   }, 15000);
 
   it('blocks a new Build task until a Workspace has been confirmed', async () => {
@@ -242,14 +209,11 @@ describe('Agent frontend Phase 1 foundation', () => {
       </MemoryRouter>,
     );
 
-    // Visible composer status (full reason string is tooltip / command-layer only).
-    await waitFor(
-      () => expect(screen.getByText('下一步：选择并确认工作区后，即可发送任务。')).toBeInTheDocument(),
-      { timeout: 5000 },
-    );
-    expect(screen.getByRole('button', { name: '第 1 步：选择并确认工作区' })).toBeEnabled();
-    fireEvent.change(screen.getByLabelText('任务目标'), { target: { value: '构建项目' } });
-    await waitFor(() => expect(screen.getByRole('button', { name: '提交任务' })).toBeDisabled(), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '选择工作区' })).toBeInTheDocument(), { timeout: 5000 });
+    fireEvent.change(screen.getByRole('combobox', { name: '选择工作区' }), { target: { value: 'ws_demo' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认工作区' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '确认工作区' })).toBeInTheDocument(), { timeout: 5000 });
+    expect(screen.getByRole('button', { name: '提交任务' })).toBeDisabled();
     expect(transport.createSession).not.toHaveBeenCalled();
   }, 15000);
 

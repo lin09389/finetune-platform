@@ -172,9 +172,12 @@ function ticketRequest(scope: PiWorkbenchScope): AgentClientTicketRequest {
 const PUBLIC_SESSION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
 
 export function publicSessionIdFromCreateResult(result: Record<string, unknown>): string | null {
-  const value = result.id ?? result.session_id;
-  if (typeof value !== 'string' || !PUBLIC_SESSION_ID.test(value)) return null;
-  return value;
+  const candidates = [result.id, result.session_id].filter((value) => value !== undefined && value !== null);
+  if (candidates.length === 0 || candidates.some((value) => typeof value !== 'string' || !PUBLIC_SESSION_ID.test(value))) {
+    return null;
+  }
+  const [first, ...rest] = candidates as string[];
+  return first !== undefined && rest.every((value) => value === first) ? first : null;
 }
 
 function initialState(): PiWorkbenchControllerState {
@@ -274,6 +277,7 @@ export class PiWorkbenchController {
   private readonly commands = new Map<string, CommandRecord>();
   private readonly commandIdToCommandKey = new Map<string, string>();
   private readonly idempotencyKeyToCommandKey = new Map<string, string>();
+  private commandIdentitySequence = 0;
   private state: PiWorkbenchControllerState = initialState();
   private scope: PiWorkbenchScope | null = null;
   private activeTransport: ActiveTransport | null = null;
@@ -374,12 +378,11 @@ export class PiWorkbenchController {
     const existing = existingByCommandKey ?? existingByIdentity;
     if (existing) {
       this.assertCommandMatches(existing, kind, data, options);
-      if (!existing.receipt) this.sendRecord(existing);
       return existing.identity;
     }
     const identity: PiClientCommandIdentity = {
-      commandId: options.commandId ?? this.idGenerator('command'),
-      idempotencyKey: options.idempotencyKey ?? this.idGenerator('idempotency'),
+      commandId: options.commandId ?? this.nextGeneratedIdentity('command'),
+      idempotencyKey: options.idempotencyKey ?? this.nextGeneratedIdentity('idempotency'),
     };
     if (
       this.commandByCommandId(identity.commandId)
@@ -536,18 +539,52 @@ export class PiWorkbenchController {
   private onReceipt(token: number, frame: PiClientFrame<PiClientReceiptPayload>): void {
     const record = this.commandForReceipt(frame.payload);
     if (!record) return;
+    if (record.kind === 'session.create' && frame.payload.state === 'completed') {
+      const createdId = publicSessionIdFromCreateResult(frame.payload.result);
+      if (
+        !createdId
+        || frame.session_id !== createdId
+        || !this.scope
+        || frame.workspace_id !== this.scope.workspaceId
+        || (this.scope?.sessionId !== null && this.scope?.sessionId !== createdId)
+      ) {
+        this.failClosedProtocolIdentity();
+        return;
+      }
+    }
     const transition = this.onFrame(token, { type: 'receipt_received', frame });
     if (!transition || (transition.outcome.disposition !== 'applied' && transition.outcome.disposition !== 'duplicate')) return;
     record.receipt = clone(frame.payload);
-    this.bindCreatedSession(record, frame.payload);
+    this.bindCreatedSession(record, frame);
   }
 
-  private bindCreatedSession(record: CommandRecord, receipt: PiClientReceiptPayload): void {
+  private bindCreatedSession(record: CommandRecord, frame: PiClientFrame<PiClientReceiptPayload>): void {
+    const receipt = frame.payload;
     if (record.kind !== 'session.create' || receipt.state !== 'completed' || !this.scope) return;
     const createdId = publicSessionIdFromCreateResult(receipt.result);
-    if (!createdId) return;
-    if (this.scope.sessionId && this.scope.sessionId !== createdId) return;
+    if (!createdId || frame.session_id !== createdId) {
+      this.failClosedProtocolIdentity();
+      return;
+    }
+    if (this.scope.sessionId && this.scope.sessionId !== createdId) {
+      this.failClosedProtocolIdentity();
+      return;
+    }
     this.scope = { workspaceId: this.scope.workspaceId, sessionId: createdId };
+  }
+
+  private nextGeneratedIdentity(prefix: 'command' | 'idempotency'): string {
+    this.commandIdentitySequence += 1;
+    const seed = this.idGenerator(prefix).replace(/[^A-Za-z0-9._:-]/g, '-').slice(0, 96) || 'local';
+    return `${prefix}-${this.scopeEpoch}-${this.commandIdentitySequence}-${seed}`.slice(0, 200);
+  }
+
+  private failClosedProtocolIdentity(): void {
+    this.stopped = true;
+    this.clearReconnectTimer();
+    this.connectPromise = null;
+    this.closeActiveTransport();
+    this.setConnection({ status: 'failed', recovery: null, errorCode: 'protocol_error' });
   }
 
   private onBackpressure(token: number, frame: PiClientBackpressureFrame): void {
@@ -610,18 +647,22 @@ export class PiWorkbenchController {
   private dispatch(token: number, action: PiWorkbenchRuntimeAction): PiWorkbenchRuntimeTransition | null {
     if (!this.isCurrentTransport(token) && action.type !== 'socket_generation') return null;
     const transition = piWorkbenchRuntimeReducer(this.state.runtime, action);
-    const recovery = transition.outcome.resync ? 'resyncing' : this.state.connection.recovery;
     const snapshotCommitted = action.type === 'snapshot_received'
       && (transition.outcome.disposition === 'applied' || transition.outcome.disposition === 'duplicate')
       && transition.state.snapshotApplied;
+    const recovery = snapshotCommitted
+      ? null
+      : transition.outcome.resync
+        ? 'resyncing' as const
+        : this.state.connection.recovery;
     if (snapshotCommitted) this.reconnectAttempt = 0;
     this.state = {
       runtime: transition.state,
       connection: {
         ...this.state.connection,
         generation: transition.state.generation,
-        ...(snapshotCommitted ? { status: 'open', recovery: null, errorCode: null } : {}),
-        ...(recovery ? { recovery } : {}),
+        ...(snapshotCommitted ? { status: 'open', errorCode: null } : {}),
+        recovery,
       },
     };
     this.emit();

@@ -680,7 +680,7 @@ describe('Pi Workbench create-intent bind promotion', () => {
     controller.stop();
   });
 
-  it('does not guess a session id when the create receipt has no public id', async () => {
+  it('fails closed when a completed create receipt has no public session id', async () => {
     const { controller, transports, tickets, timers } = fixture();
     await controller.connect(createScope);
     const identity = controller.sendCommand('session.create', createData, createIdentity);
@@ -689,7 +689,46 @@ describe('Pi Workbench create-intent bind promotion', () => {
     timers.runNext();
     await Promise.resolve();
 
-    expect(tickets[1]).toEqual({ intent: 'create', workspace_id: 'workspace-1' });
+    expect(tickets).toEqual([{ intent: 'create', workspace_id: 'workspace-1' }]);
+    expect(controller.getState().connection).toMatchObject({ status: 'failed', errorCode: 'protocol_error' });
+    expect(controller.getState().runtime.receipts).toHaveLength(0);
+    controller.stop();
+  });
+
+  it('keeps generated identities opaque and distinct for the same text after a session switch', async () => {
+    const { controller, transports } = fixture();
+    await controller.connect(scope);
+    transports[0]!.emitSnapshot(snapshot(0));
+    const first = controller.sendCommand('prompt', { content: '同一段中文任务' });
+
+    await controller.setScope({ workspaceId: 'workspace-1', sessionId: 'session-2' });
+    transports[1]!.emitSnapshot(snapshot(0, 'generation-2', 'session-2'));
+    const second = controller.sendCommand('prompt', { content: '同一段中文任务' });
+
+    expect(second.commandId).not.toBe(first.commandId);
+    expect(second.idempotencyKey).not.toBe(first.idempotencyKey);
+    expect(first.commandId).toMatch(/^[A-Za-z0-9._:-]{1,200}$/);
+    expect(second.idempotencyKey).toMatch(/^[A-Za-z0-9._:-]{1,200}$/);
+    expect(first.commandId).not.toContain('同一段中文任务');
+    expect(second.idempotencyKey).not.toContain('同一段中文任务');
+    controller.stop();
+  });
+
+  it('fails closed when create receipt result id disagrees with the frame session id', async () => {
+    const { controller, transports } = fixture();
+    await controller.connect(createScope);
+    const identity = controller.sendCommand('session.create', createData, createIdentity);
+    transports[0]!.emitReceipt({
+      ...createReceipt(identity.commandId, identity.idempotencyKey, { id: 'session-result' }),
+      session_id: 'session-frame',
+    });
+
+    expect(controller.getState().connection).toMatchObject({
+      status: 'failed',
+      errorCode: 'protocol_error',
+    });
+    expect(controller.getState().runtime.receipts).toHaveLength(0);
+    expect(transports[0]!.closed).toBe(true);
     controller.stop();
   });
 });
