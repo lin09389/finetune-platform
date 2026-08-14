@@ -1,4 +1,4 @@
-import { Button, Input, Tag } from 'antd';
+import { Button, Input, Tag, type InputRef } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   listWorkspaces,
@@ -79,6 +79,8 @@ export default function PiAgentWorkbench({
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [draft, setDraft] = useState(initialCreatePrompt);
+  const promptInputRef = useRef<InputRef>(null);
+  const focusPromptAfterWorkspaceConfirmation = useRef(false);
   const pendingInitialPrompt = useRef<string | null>(initialCreatePrompt.trim() ? initialCreatePrompt.trim() : null);
   const notifiedSessionId = useRef<string | null>(null);
   const pendingCommands = useRef(new Map<string, { commandId: string; idempotencyKey: string; commandKey: string }>());
@@ -95,6 +97,12 @@ export default function PiAgentWorkbench({
       : undefined,
     autoConnect: Boolean(effectiveWorkspaceId && sessionId),
   });
+
+  useEffect(() => {
+    if (!focusPromptAfterWorkspaceConfirmation.current || !effectiveWorkspaceId) return;
+    focusPromptAfterWorkspaceConfirmation.current = false;
+    promptInputRef.current?.focus();
+  }, [effectiveWorkspaceId]);
 
   useEffect(() => {
     commandScopeNonce.current += 1;
@@ -188,6 +196,7 @@ export default function PiAgentWorkbench({
       setWorkspaceError(validation.message || validation.error_code || '工作区路径不可用');
       return;
     }
+    focusPromptAfterWorkspaceConfirmation.current = true;
     setResolvedWorkspaceId(selected.id);
     setWorkspaceConfirmed(true);
     persistAgentWorkbenchSettings({
@@ -296,6 +305,7 @@ export default function PiAgentWorkbench({
             <Button
               key={item.id}
               type={item.id === (sessionId || createdSessionId) ? 'primary' : 'default'}
+              aria-current={item.id === (sessionId || createdSessionId) ? 'page' : undefined}
               onClick={() => onSelectSession?.(item.id)}
             >
               {item.displayTitle || item.title || item.id}
@@ -337,7 +347,12 @@ export default function PiAgentWorkbench({
             aria-label="选择工作区"
             value={workspaceCandidateId || ''}
             disabled={workspaceLoading}
-            onChange={(event) => setWorkspaceCandidateId(event.target.value || null)}
+            aria-invalid={workspaceError ? true : undefined}
+            aria-describedby={workspaceError ? 'pi-workspace-error' : undefined}
+            onChange={(event) => {
+              setWorkspaceCandidateId(event.target.value || null);
+              setWorkspaceError(null);
+            }}
           >
             <option value="">请选择工作区</option>
             {workspaceOptions.map((item) => (
@@ -352,7 +367,9 @@ export default function PiAgentWorkbench({
             确认工作区
           </Button>
           {workspaceLoading ? <span className={styles.notice}>正在读取工作区…</span> : null}
-          {workspaceError ? <p className={styles.error} role="alert">{workspaceError}</p> : null}
+          {workspaceError ? (
+            <p id="pi-workspace-error" className={styles.error} role="alert">{workspaceError}</p>
+          ) : null}
         </section>
       ) : null}
       {createFailed?.error_code ? (
@@ -399,6 +416,7 @@ export default function PiAgentWorkbench({
       )}
       <div className={styles.promptRow}>
         <Input
+          ref={promptInputRef}
           aria-label="提交任务"
           value={draft}
           disabled={commandsDisabled || !effectiveWorkspaceId}
