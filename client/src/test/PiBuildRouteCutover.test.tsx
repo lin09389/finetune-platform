@@ -26,6 +26,7 @@ import {
 import type { AgentTransport } from '../agent/transport/agentTransport';
 import AgentWorkbenchRoute from '../agent/workbench/AgentWorkbenchRoute';
 import PiAgentWorkbench from '../agent/workbench/PiAgentWorkbench';
+import { timelineEntriesFromProjection } from '../agent/workbench/piWorkbenchViewModel';
 
 const apiMocks = vi.hoisted(() => ({
   getAgentSession: vi.fn(),
@@ -147,6 +148,54 @@ function snapshotFrame(
     sessionId,
   );
 }
+
+describe('Pi production projection event mapping', () => {
+  it('maps production dotted event types to truthful Task 15C presentation states', () => {
+    const entries = timelineEntriesFromProjection(projection(10, {
+      ...projection(10),
+      timeline: {
+        availability: 'available',
+        cursor: 10,
+        before_sequence: null,
+        truncated: false,
+        items: [
+          'turn.started',
+          'turn.completed',
+          'turn.failed',
+          'runtime.cancellation.applied',
+          'tool.started',
+          'tool.completed',
+          'tool.failed',
+          'session.branch',
+          'session.compaction',
+          'permission_decided',
+          'runtime.future_event',
+        ].map((eventType, index) => ({
+          sequence: index + 1,
+          event_type: eventType,
+          message: eventType,
+          payload: {},
+          payload_digest: DIGEST_C,
+          projection_sequence: index + 1,
+        })),
+      },
+    }));
+
+    expect(entries.map(({ kind, status }) => [kind, status])).toEqual([
+      ['turn_progress', 'running'],
+      ['terminal', 'completed'],
+      ['terminal', 'failed'],
+      ['terminal', 'cancelled'],
+      ['tool', 'running'],
+      ['tool', 'completed'],
+      ['tool', 'failed'],
+      ['branch', 'unknown'],
+      ['compaction', 'unknown'],
+      ['approval', 'completed'],
+      ['unknown', 'unknown'],
+    ]);
+  });
+});
 
 class ManualTimers implements PiWorkbenchTimerScheduler {
   private nextId = 1;
@@ -726,6 +775,79 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
         data: { part_id: 'part-real-7', approved: true },
       }),
     ]);
+    controller.stop();
+  });
+
+  it('recovers an approval action when the authoritative pending row was truncated from the timeline', async () => {
+    const { controller, transports } = controllerFixture();
+    render(
+      <PiAgentWorkbench
+        workspaceId="workspace-1"
+        sessionId="session-pi"
+        controller={controller}
+      />,
+    );
+    await act(async () => {
+      transports[0]!.emitSnapshot(snapshotFrame(2, {
+        ...projection(2),
+        status: 'waiting_approval',
+        timeline: {
+          availability: 'available',
+          cursor: 2,
+          before_sequence: 0,
+          truncated: true,
+          items: [{
+            sequence: 2,
+            event_type: 'turn_progress',
+            message: '恢复后的进度',
+            payload: { phase: 'waiting_approval' },
+            payload_digest: DIGEST_C,
+            projection_sequence: 2,
+          }],
+        },
+        pending_approval: {
+          part_id: 'part-recovered-9',
+          allowed_decisions: ['approve', 'reject'],
+          tool: { name: 'edit', summary: '恢复后仍需确认的修改' },
+        },
+      }));
+    });
+    expect(screen.getAllByRole('button', { name: /批\s*准/ })).toHaveLength(1);
+    await userEvent.click(screen.getByRole('button', { name: /批\s*准/ }));
+    expect(transports[0]!.commands).toEqual([
+      expect.objectContaining({
+        kind: 'approval',
+        data: { part_id: 'part-recovered-9', approved: true },
+      }),
+    ]);
+    await act(async () => {
+      transports[0]!.emitSnapshot(snapshotFrame(3, {
+        ...projection(3),
+        pending_approval: null,
+      }));
+    });
+    expect(screen.queryByRole('button', { name: /批\s*准/ })).not.toBeInTheDocument();
+    controller.stop();
+  });
+
+  it('renders manual-review terminal state as failed instead of cancelled', async () => {
+    const { controller, transports } = controllerFixture();
+    render(
+      <PiAgentWorkbench
+        workspaceId="workspace-1"
+        sessionId="session-pi"
+        controller={controller}
+      />,
+    );
+    await act(async () => {
+      transports[0]!.emitSnapshot(snapshotFrame(3, {
+        ...projection(3),
+        status: 'completed',
+        terminal: { status: 'needs_manual_review', reason_code: 'operator_review' },
+      }));
+    });
+    expect(screen.getByText(/会话执行失败/)).toBeInTheDocument();
+    expect(screen.queryByText('会话已取消')).not.toBeInTheDocument();
     controller.stop();
   });
 

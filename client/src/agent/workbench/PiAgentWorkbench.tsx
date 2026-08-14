@@ -227,10 +227,12 @@ export default function PiAgentWorkbench({
   const connection = connectionPresentation(state);
   const terminal = state.runtime.terminal
     ? { status: state.runtime.terminal.status, reasonLabel: state.runtime.terminal.reason_code }
-    : projectionReady && projection.terminal
-      ? {
-          status: projection.terminal.status === 'interrupted' || projection.terminal.status === 'needs_manual_review'
-            ? 'cancelled' as const
+      : projectionReady && projection.terminal
+        ? {
+          status: projection.terminal.status === 'needs_manual_review'
+            ? 'failed' as const
+            : projection.terminal.status === 'interrupted'
+              ? 'cancelled' as const
             : projection.terminal.status,
           reasonLabel: projection.terminal.reason_code,
         }

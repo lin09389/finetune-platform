@@ -30,6 +30,40 @@ const TIMELINE_KINDS: Record<string, PiTimelineEntryKind> = {
   compaction: 'compaction',
   branch: 'branch',
   terminal: 'terminal',
+  'turn.started': 'turn_progress',
+  'turn.completed': 'terminal',
+  'turn.failed': 'terminal',
+  'runtime.cancellation.applied': 'terminal',
+  'tool.started': 'tool',
+  'tool.completed': 'tool',
+  'tool.failed': 'tool',
+  'session.branch': 'branch',
+  'session.compaction': 'compaction',
+  permission_decided: 'approval',
+};
+
+const PRODUCTION_EVENT_TYPES = new Set([
+  'turn.started',
+  'turn.completed',
+  'turn.failed',
+  'runtime.cancellation.applied',
+  'tool.started',
+  'tool.completed',
+  'tool.failed',
+  'session.branch',
+  'session.compaction',
+  'permission_decided',
+]);
+
+const PRODUCTION_EVENT_STATUSES: Record<string, PiTimelineEntryStatus> = {
+  'turn.started': 'running',
+  'turn.completed': 'completed',
+  'turn.failed': 'failed',
+  'runtime.cancellation.applied': 'cancelled',
+  'tool.started': 'running',
+  'tool.completed': 'completed',
+  'tool.failed': 'failed',
+  permission_decided: 'completed',
 };
 
 export function isPiWorkbenchProjection(value: unknown): value is PiWorkbenchProjection {
@@ -42,7 +76,15 @@ export function isPiWorkbenchProjection(value: unknown): value is PiWorkbenchPro
 
 export function timelineEntriesFromProjection(projection: PiWorkbenchProjection): PiTimelineEntry[] {
   const pendingPartId = projection.pending_approval?.part_id?.trim() || null;
-  return projection.timeline.items.map((item) => timelineEntryFromItem(item, pendingPartId));
+  const entries = projection.timeline.items.map((item) => timelineEntryFromItem(item, pendingPartId));
+  if (
+    pendingPartId
+    && projection.pending_approval
+    && !entries.some((entry) => entry.approvalPartId === pendingPartId)
+  ) {
+    entries.push(pendingApprovalEntry(projection.pending_approval, pendingPartId));
+  }
+  return entries;
 }
 
 function timelineEntryFromItem(
@@ -60,9 +102,25 @@ function timelineEntryFromItem(
   return {
     id: String(item.sequence),
     kind,
-    status: statusForEntry(kind, pendingApproval, projectionStatus(item)),
+    status: statusForEntry(kind, pendingApproval, projectionStatus(item, kind)),
     title: item.message,
     ...(pendingApproval ? { approvalPartId: pendingPartId! } : {}),
+  };
+}
+
+function pendingApprovalEntry(
+  pending: NonNullable<PiWorkbenchProjection['pending_approval']>,
+  partId: string,
+): PiTimelineEntry {
+  const toolName = pending.tool.name.trim();
+  const summary = pending.tool.summary.trim();
+  return {
+    id: `pending-approval:${partId}`,
+    kind: 'approval',
+    status: 'pending',
+    title: summary || (toolName ? `确认 ${toolName}` : '等待确认'),
+    ...(toolName ? { detail: `工具：${toolName}` } : {}),
+    approvalPartId: partId,
   };
 }
 
@@ -73,8 +131,29 @@ function pendingPartIdFromPayload(payload: Record<string, unknown>): string | nu
   return typeof partId === 'string' && partId.trim() ? partId.trim() : null;
 }
 
-function projectionStatus(_item: PiWorkbenchTimelineItem): PiTimelineEntryStatus {
-  return 'completed';
+function projectionStatus(
+  item: PiWorkbenchTimelineItem,
+  kind: PiTimelineEntryKind,
+): PiTimelineEntryStatus {
+  const explicitStatus = PRODUCTION_EVENT_STATUSES[item.event_type];
+  if (explicitStatus) return explicitStatus;
+  if (PRODUCTION_EVENT_TYPES.has(item.event_type)) return statusFromPayload(item.payload);
+  return kind === 'unknown' ? 'unknown' : 'completed';
+}
+
+function statusFromPayload(payload: Record<string, unknown>): PiTimelineEntryStatus {
+  const status = payload.status;
+  if (
+    status === 'pending'
+    || status === 'running'
+    || status === 'completed'
+    || status === 'failed'
+    || status === 'cancelled'
+    || status === 'unknown'
+  ) {
+    return status;
+  }
+  return 'unknown';
 }
 
 function statusForEntry(
@@ -82,7 +161,7 @@ function statusForEntry(
   pendingApproval: boolean,
   fallback: PiTimelineEntryStatus,
 ): PiTimelineEntryStatus {
-  if (kind === 'approval') return pendingApproval ? 'pending' : 'completed';
+  if (kind === 'approval') return pendingApproval ? 'pending' : fallback;
   if (kind === 'unknown') return 'unknown';
   return fallback;
 }
