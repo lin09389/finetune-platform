@@ -110,6 +110,64 @@ async def test_cancel_is_idempotent_and_does_not_resurrect_terminal_state(tmp_pa
     assert repository.get_session("session-1")["status"] == "interrupted"
 
 
+@pytest.mark.asyncio
+async def test_cancel_failure_rolls_back_approval_and_terminal_projection_together(tmp_path: Path) -> None:
+    repository, registry, provider = _runtime(tmp_path)
+    handle = await _start(provider, registry)
+    queued = await provider.enqueue_steering("session-1", "Stop safely.", idempotency_key="rollback-steer")
+    registry.require("runtime-1").connection.pop_outbound(0.1)
+    pending = _invocation(handle, "inv-rollback", status="requested")
+    repository.append_runtime_event(
+        session_id="session-1",
+        frame_id="rollback-invocation-frame",
+        operation_id=handle.operation_id,
+        event_type="invocation.requested",
+        payload={"invocation": pending},
+        invocation=pending,
+    )
+    _, part = repository.suspend_tool_approval(
+        session_id="session-1",
+        frame_id="rollback-approval-frame",
+        operation_id=handle.operation_id,
+        invocation_id="inv-rollback",
+        approval={
+            "approval_id": "approval-rollback",
+            "invocation_id": "inv-rollback",
+            "tool_call_id": "call-inv-rollback",
+            "canonical_tool_name": "workspace.write_file",
+            "decision": "pending",
+        },
+        title="Permission",
+        content="Allow the write?",
+        public_event={"event_type": "approval.pending", "message": "Permission required", "payload": {}},
+    )
+
+    def fail_after_cancellation_applied(step: str) -> None:
+        if step == "cancellation_applied":
+            raise RuntimeError("injected cancellation failure")
+
+    with pytest.raises(RuntimeError, match="injected cancellation failure"), repository.unit_of_work(
+        failure_injector=fail_after_cancellation_applied
+    ) as uow:
+        uow.cancel_turn(
+            session_id="session-1",
+            frame_id="rollback-cancel-frame",
+            operation_id="rollback-cancel-operation",
+            idempotency_key="rollback-cancel-key",
+            target_operation_id=handle.operation_id,
+            target_turn_id=handle.turn_id,
+            payload={"cancel": {"reason": "user"}},
+            public_event={"event_type": "turn.failed", "message": "Pi turn cancelled", "payload": {}},
+        )
+
+    assert repository.get_queue("session-1", queued["queue_entry_id"])["state"] == "accepted"
+    assert repository.get_invocation("inv-rollback")["status"] == "pending_approval"
+    assert repository.get_approval("approval-rollback")["decision"] == "pending"
+    assert repository.get_part(part["id"])["status"] == "pending"
+    assert repository.get_session("session-1")["status"] == "waiting_approval"
+    assert all(event["frame_id"] != "rollback-cancel-frame" for event in repository.list_journal("session-1"))
+
+
 def test_reducer_replays_queue_and_terminal_cancellation_deterministically() -> None:
     def event(sequence: int, event_type: str, payload: dict[str, object], frame_id: str) -> dict[str, object]:
         return {
