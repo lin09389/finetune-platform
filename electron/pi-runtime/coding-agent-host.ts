@@ -713,7 +713,7 @@ export class CodingAgentHost {
       await this.flushOutbound();
     } catch (_error) {
       if (this.cancelled) throw new Error("coding-agent compaction was cancelled");
-      console.error("DIAGNOSTIC compaction failure:", _error);
+      console.error("coding-agent compaction failed:", _error);
       throw new Error("coding-agent compaction failed");
     }
   }
