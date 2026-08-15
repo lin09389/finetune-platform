@@ -667,6 +667,8 @@ export class CodingAgentHost {
   private agentSessionDisposeCount = 0;
   private platformStoreDisposeCount = 0;
   private sessionSignature: string | null = null;
+  private settledTurn: TurnRecord | null = null;
+  private maintenanceTurn: TurnRecord | null = null;
 
   constructor(sendFrame: SendFrame, onFinished: Finished) {
     if (typeof sendFrame !== "function" || typeof onFinished !== "function") {
@@ -711,6 +713,7 @@ export class CodingAgentHost {
       await this.flushOutbound();
     } catch (_error) {
       if (this.cancelled) throw new Error("coding-agent compaction was cancelled");
+      console.error("coding-agent compaction failed:", _error);
       throw new Error("coding-agent compaction failed");
     }
   }
@@ -753,6 +756,7 @@ export class CodingAgentHost {
     ) throw new Error("coding-agent session maintenance correlation conflict");
     text(command.idempotency_key, "idempotency_key");
     const customInstructions = typeof command.custom_instructions === "string" ? command.custom_instructions : undefined;
+    this.ensureMaintenanceRunner(frame.operation_id);
     if (frame.type === "runtime.navigate_tree") {
       await this.navigateTree(text(command.target_id, "target_id"), {
         summarize: command.summarize === true,
@@ -761,6 +765,26 @@ export class CodingAgentHost {
       return;
     }
     await this.compact(customInstructions);
+  }
+
+  /**
+   * Durable maintenance arrives only after the turn settles, and the settled
+   * turn dropped its runner. Compaction and summarized navigation still need
+   * the model broker, so the runner is rebuilt from the settled turn with the
+   * maintenance command's operation identity.
+   */
+  private ensureMaintenanceRunner(operationId: string): void {
+    // The runner captures the operation id at construction (model.sample
+    // requests are tagged with it), so a different maintenance command must
+    // rebuild the adapters; an idempotent retry of the same command reuses
+    // the runner it already has.
+    if (this.runner && this.maintenanceTurn?.operationId === operationId) return;
+    const settled = this.settledTurn;
+    if (!settled || !this.session || !this.store) {
+      throw new Error("coding-agent session maintenance runner is unavailable");
+    }
+    this.maintenanceTurn = { ...settled, operationId };
+    this.createTurnAdapters(this.maintenanceTurn);
   }
 
   async start(frame: RuntimeFrame): Promise<void> {
@@ -967,14 +991,20 @@ export class CodingAgentHost {
     this.runner = null;
     this.modelRuntime = null;
     this.sessionToolDefinitions = null;
+    this.maintenanceTurn = null;
   }
 
   handleFrame(frame: RuntimeFrame): boolean {
-    if (!this.turn || frame.session_id !== this.turn.sessionId) return false;
-    if (frame.type === "runtime.resolve_approval") return this.handleApprovalResolution(frame);
     if (frame.type === "model.delta" || frame.type === "model.completion" || frame.type === "model.error") {
+      // Session maintenance (compact / summarized navigation) rebuilds a model
+      // runner only after the turn settles, so model frames must route through
+      // the runner even without an active turn.
+      const sessionId = this.turn?.sessionId ?? (this.runner ? this.maintenanceTurn?.sessionId : undefined);
+      if (!sessionId || frame.session_id !== sessionId) return false;
       return this.runner?.handleFrame(frame) || false;
     }
+    if (!this.turn || frame.session_id !== this.turn.sessionId) return false;
+    if (frame.type === "runtime.resolve_approval") return this.handleApprovalResolution(frame);
     if (frame.type === "tool.result" || frame.type === "tool.error") {
       if (this.pendingRestore) {
         if (frame.correlation_id !== this.pendingRestore.invocationId || frame.session_id !== this.pendingRestore.sessionId || frame.operation_id !== this.pendingRestore.operationId) {
@@ -1001,6 +1031,7 @@ export class CodingAgentHost {
     this.pendingRestore = null;
     this.approvalId = null;
     this.restoreRun = null;
+    this.maintenanceTurn = null;
     this.outboundError = null;
     this.modelBoundaryError = null;
     this.cancelled = false;
@@ -1115,13 +1146,13 @@ export class CodingAgentHost {
       operationId: turn.operationId,
       onJournalEntry: journal,
       onSnapshotCandidate: (candidate) => {
-        const activeTurn = this.turn;
+        const activeTurn = this.turn ?? (this.runner ? this.maintenanceTurn : null);
         if (activeTurn && candidate.session_id === activeTurn.sessionId) {
           this.emitSnapshot({ ...candidate, operation_id: activeTurn.operationId });
         }
       },
       onSessionState: (event: PlatformSessionStateEvent) => {
-        const activeTurn = this.turn;
+        const activeTurn = this.turn ?? (this.runner ? this.maintenanceTurn : null);
         if (activeTurn && event.session_id === activeTurn.sessionId) this.emitSessionState(event);
       },
       resourceManifestDigest: turn.facts.resources.manifestDigest,
@@ -1446,6 +1477,7 @@ export class CodingAgentHost {
     this.pendingInterventions.clear();
     this.runner = null;
     this.toolOperations = null;
+    this.settledTurn = this.turn;
     this.turn = null;
     this.onFinished();
   }

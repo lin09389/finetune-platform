@@ -122,7 +122,7 @@ function startFrame({ operationId = 'operation-1', turnId = 'turn-1', promptText
         },
       }],
     },
-  });
+  }, operationId);
 }
 
 function modelError(request) {
@@ -465,5 +465,144 @@ test('cancel during native compaction persists an aborted boundary and fails clo
   assert.ok(stateEvents.some((event) => event.phase === 'before_compaction'));
   assert.ok(stateEvents.some((event) => event.phase === 'compaction_aborted'));
   assert.equal(host.getSessionManager().getEntries().some((entry) => entry.type === 'compaction'), false);
+  await host.close();
+});
+
+test('coding-agent host serves durable compaction after the turn settles', async () => {
+  // The Python driver issues runtime.compact only after a turn commits its
+  // terminal frame (see provider.compact_session). finishTurnOnce drops the
+  // turn runner, so session maintenance must rebuild one from the settled
+  // turn or the compaction model request fails closed.
+  const sent = [];
+  let host;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type !== 'model.sample') return;
+    const request = outbound.payload.request;
+    host.handleFrame(frame('model.completion', request.sequence + 1, request.request_id, {
+      completion: {
+        contract_kind: 'result',
+        request_id: request.request_id,
+        operation_id: request.operation_id,
+        session_id: request.session_id,
+        stop_reason: 'stop',
+        assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'settled compaction summary' }] },
+        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
+        completed_at: NOW,
+      },
+    }, request.operation_id));
+  }, () => {});
+
+  // Two durable turns on one AgentSession. Turn 2's prompt alone exceeds the
+  // host-pinned compaction budget (keepRecentTokens 2048, ~8192 chars), so the
+  // SDK cut point lands on turn 2's user entry and turn 1 becomes summarizable
+  // history without splitting a turn.
+  await host.start(startFrame({ promptText: `durable context\n${'context '.repeat(2_000)}` }));
+  assert.ok(sent.some((item) => item.type === 'turn.completed'));
+  await host.start(startFrame({
+    operationId: 'operation-2',
+    turnId: 'turn-2',
+    promptText: `follow-up durable context\n${'context '.repeat(1_100)}`,
+  }));
+  assert.ok(sent.some((item) => item.type === 'turn.completed' && item.operation_id === 'operation-2'));
+
+  try {
+    await host.applySessionMaintenance(frame('runtime.compact', 1, 'compact-command-1', {
+    compact: {
+      contract_kind: 'command',
+      session_id: 'session-1',
+      operation_id: 'compact-operation-1',
+      command_id: 'compact-command-1',
+      idempotency_key: 'compact-key-1',
+      custom_instructions: 'summarize the settled branch',
+      requested_at: NOW,
+    },
+  }, 'compact-operation-1'));
+  } catch (error) {
+    process.stderr.write(`MAINTENANCE-ERROR ${error && error.stack}\n`);
+    process.stderr.write(`MAINTENANCE-FRAMES ${JSON.stringify(sent.map((item) => item.type))}\n`);
+    throw error;
+  }
+
+  const compactSamples = sent.filter((item) => item.type === 'model.sample'
+    && item.payload.request.operation_id === 'compact-operation-1');
+  assert.equal(compactSamples.length, 1);
+  const stateEvents = sent
+    .filter((item) => item.type === 'runtime.session_state')
+    .map((item) => item.payload.session_state);
+  assert.ok(stateEvents.some((event) => event.phase === 'before_compaction'));
+  assert.ok(host.getSessionManager().getEntries().some((entry) => entry.type === 'compaction'));
+  await host.close();
+});
+
+test('sequential session maintenance tags each command with its own operation id', async () => {
+  // A second maintenance command on one settled host, with no intervening
+  // turn, must not inherit the first command's operation identity: the runner
+  // tags model.sample requests with the operation id captured at
+  // construction, so the adapters are rebuilt per command or the journal
+  // would misattribute the second command's model traffic.
+  const sent = [];
+  let host;
+  host = new CodingAgentHost((outbound) => {
+    sent.push(outbound);
+    if (outbound.type !== 'model.sample') return;
+    const request = outbound.payload.request;
+    host.handleFrame(frame('model.completion', request.sequence + 1, request.request_id, {
+      completion: {
+        contract_kind: 'result',
+        request_id: request.request_id,
+        operation_id: request.operation_id,
+        session_id: request.session_id,
+        stop_reason: 'stop',
+        assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'sequential maintenance summary' }] },
+        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
+        completed_at: NOW,
+      },
+    }, request.operation_id));
+  }, () => {});
+
+  await host.start(startFrame({ promptText: `durable context\n${'context '.repeat(2_000)}` }));
+  await host.start(startFrame({
+    operationId: 'operation-2',
+    turnId: 'turn-2',
+    promptText: `follow-up durable context\n${'context '.repeat(1_100)}`,
+  }));
+  await host.applySessionMaintenance(frame('runtime.compact', 1, 'compact-command-1', {
+    compact: {
+      contract_kind: 'command',
+      session_id: 'session-1',
+      operation_id: 'compact-operation-1',
+      command_id: 'compact-command-1',
+      idempotency_key: 'compact-key-1',
+      custom_instructions: 'summarize the settled branch',
+      requested_at: NOW,
+    },
+  }, 'compact-operation-1'));
+
+  // The summarized navigation still drives the model broker, and it arrives
+  // while the runner rebuilt by the compaction is still in place.
+  const firstEntryId = host.getSessionManager().getEntries()[0].id;
+  await host.applySessionMaintenance(frame('runtime.navigate_tree', 2, 'navigate-command-1', {
+    navigate: {
+      contract_kind: 'command',
+      session_id: 'session-1',
+      operation_id: 'navigate-operation-1',
+      command_id: 'navigate-command-1',
+      idempotency_key: 'navigate-key-1',
+      target_id: firstEntryId,
+      summarize: true,
+      requested_at: NOW,
+    },
+  }, 'navigate-operation-1'));
+
+  const operationIds = sent
+    .filter((item) => item.type === 'model.sample'
+      && ['compact-operation-1', 'navigate-operation-1'].includes(item.payload.request.operation_id))
+    .map((item) => item.payload.request.operation_id);
+  assert.deepEqual(operationIds, ['compact-operation-1', 'navigate-operation-1']);
+  const stateEvents = sent
+    .filter((item) => item.type === 'runtime.session_state')
+    .map((item) => item.payload.session_state);
+  assert.ok(stateEvents.some((event) => event.phase === 'tree_changed'));
   await host.close();
 });

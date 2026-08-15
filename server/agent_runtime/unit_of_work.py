@@ -1616,8 +1616,6 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             idempotency_key=idempotency_key,
             operation_type="runtime.cancel",
             payload=payload,
-            session_status="interrupted",
-            public_event=public_event,
         )
         applied = conn.execute(
             """
@@ -1747,6 +1745,28 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             "UPDATE agent_runtime_operations SET status = 'cancelled', updated_at = ? WHERE session_id = ? AND operation_id = ? AND status = 'accepted'",
             (now, session_id, target_operation_id),
         )
+        # A terminal projection may only be derived after its pending approval
+        # part has been invalidated.  The invariant in
+        # ``_authoritative_projection_source`` deliberately rejects the
+        # intermediate combination (interrupted session + pending part), so
+        # keep both transitions in this UnitOfWork before projecting or
+        # publishing the cancellation.
+        self._write_session_status(session_id, "interrupted")
+        self._fail_after("session_status")
+        sequence = int(command.journal["sequence"])
+        self._write_projection(
+            session_id=session_id,
+            sequence=sequence,
+            state={"status": "interrupted"},
+            public_event=public_event,
+        )
+        self._fail_after("projection")
+        outbox = self._write_outbox(
+            session_id=session_id,
+            sequence=sequence,
+            public_event=public_event,
+        )
+        self._fail_after("outbox")
         cancellation_payload = {
             "status": "interrupted",
             "turn_id": target_turn_id,
@@ -1770,7 +1790,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         return RuntimeWriteResult(
             operation=command.operation,
             journal=journal,
-            outbox=command.outbox,
+            outbox=outbox,
             duplicate=duplicate,
         )
 
