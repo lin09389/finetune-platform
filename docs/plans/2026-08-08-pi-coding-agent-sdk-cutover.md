@@ -40,6 +40,12 @@
 - Tasks 14–15 do not delete the legacy Agent SSE rollback path. Task 16 is the
   acceptance gate; Task 17 atomically clears old Agent state and removes Agent
   SSE. Unrelated Training/evaluation streams are not in scope.
+- Task 15A–15E are complete. New Pi Build sessions already use the Pi
+  Workbench route and the public `agent.client.v2` transport; this does not
+  satisfy Task 16 product acceptance or authorize a state clear.
+- Task 19–20 are a separately deferred TypeScript Agent-control-plane
+  milestone. They are not required to complete the Pi-for-DeepAgents
+  replacement, and must be re-decided only after Tasks 16–18 are accepted.
 - Never use broad staging commands that could capture the untracked `pi/`
   reference checkout or unrelated local review documents.
 - Every task starts with failing tests, uses focused validation, runs precise
@@ -822,7 +828,31 @@ git add client/src/agent/workbench client/src/agent/runtime/piWorkbenchRuntime.t
 git commit -m "feat(agent): rebuild workbench for pi sessions"
 ```
 
-### Task 16: Run SDK parity, recovery, security, and clean-desktop acceptance
+### Task 16A: Static Pi SDK architecture gate — complete
+
+`scripts/check_pi_sdk_architecture.py` and
+`server/tests/test_pi_sdk_architecture.py` are complete as a focused structural
+gate. They detect the documented import, transport, renderer-authority, SDK
+host, and exact-package-pin violations, but are not product acceptance and do
+not establish desktop, recovery, security, failure-injection, or
+backup/restore evidence.
+
+### Task 16B: Stabilize the baseline and synchronize acceptance facts
+
+Repair deterministic Pi regressions before running the product gate, keep the
+projection authority fail-closed, and make plans/matrices/subtree guidance
+match the integrated Task 15 source. Freeze an explicit baseline suite; do not
+use a substring `-k` expression because names such as `api_` accidentally
+select unrelated Cloud AI tests.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_cancellation.py server\tests\test_pi_durable_approval.py server\tests\test_pi_steering_queue.py server\tests\test_agent_client_workbench_projection.py server\tests\test_agent_client_websocket.py server\tests\test_agent_runtime_unit_of_work.py -q
+```
+
+Task 16B does not create the Task 16C acceptance artifacts, change CI, run the
+clean-desktop gate, clear state, remove SSE, or remove DeepAgents.
+
+### Task 16C: Run automated SDK parity, recovery, and security acceptance
 
 **Files:**
 - Create: `docs/acceptance/pi-coding-agent-sdk-cutover.md`
@@ -862,7 +892,7 @@ Runtime Token, or if Pi Build has more than one live client event transport.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest server\tests\test_pi_sdk_acceptance.py server\tests\test_agent_client_v2_acceptance.py -q
-.\.venv\Scripts\python.exe -m pytest server\tests -k "pi_ or agent_client_v2" -q
+.\.venv\Scripts\python.exe -m pytest server\tests\test_pi_cancellation.py server\tests\test_pi_durable_approval.py server\tests\test_pi_steering_queue.py server\tests\test_agent_client_workbench_projection.py server\tests\test_agent_client_websocket.py server\tests\test_agent_runtime_unit_of_work.py -q
 npm run test:desktop
 Set-Location client
 cmd /c npx vitest run
@@ -885,7 +915,24 @@ git add docs/acceptance/pi-coding-agent-sdk-cutover.md server/tests/test_pi_sdk_
 git commit -m "test(agent): accept pi coding agent sdk host"
 ```
 
-### Task 17: Switch new Build sessions to the SDK and clear legacy Agent state
+### Task 16D: Run real Windows desktop, model, and failure-injection acceptance
+
+Run the Task 16 matrix against a real Windows desktop product: configured local
+and disposable hosted model paths, the supervised Worker, two isolated
+sessions, permission restart, cancellation, process crash/restart, public
+transport failure injection, and renderer/log redaction. Record the exact
+runtime versions, test counts, skips, and artifacts. A focused green suite is
+not a substitute for this gate.
+
+### Task 16E: Rehearse backup and restore before destructive cutover
+
+On a disposable production-shaped database, stop Agent writers/listeners and
+prove the Task 17 backup manifest, read-only integrity verification, scoped
+clear/restore, matching-Git rollback, and preservation of unrelated Workspace,
+training, model, dataset, RAG, and user data. This rehearsal is required before
+Task 17 but must not clear real user state.
+
+### Task 17: Finalize the SDK-only cutover, clear legacy Agent state, and remove Agent SSE
 
 **Files:**
 - Modify: `server/agent_session/runtime_contract.py`
@@ -911,11 +958,13 @@ apply. Refuse apply while Agent prompts, runtime connections, client sockets,
 or writer leases are active. Verify the backup by opening it read-only and
 checking its manifest before deleting any row.
 
-**Step 2: Change defaults**
+**Step 2: Finalize SDK-only state and transport**
 
-New Build sessions select Pi Coding Agent. Remove Core-only and DeepAgents
-fallback behavior. Missing SDK/runtime facts fail session creation with a safe
-diagnostic. Keep a Git/database rollback point, not a runtime dual-mode switch.
+New Pi Build routing already selects the Pi Workbench and public
+`agent.client.v2` transport. Remove the remaining legacy Agent runtime and
+transport reachability after the Task 16 gates and backup rehearsal pass.
+Missing SDK/runtime facts fail session creation with a safe diagnostic. Keep a
+Git/database rollback point, not a runtime dual-mode switch.
 
 Atomically make `agent.client.v2` the only Pi Build product transport. Remove
 the Agent Session SSE endpoints and query-token URL path, then remove the
@@ -942,7 +991,16 @@ git add -u client/src/utils/agentSessionStream.ts
 git commit -m "feat(agent): make pi coding agent the build default"
 ```
 
-### Task 18: Remove DeepAgents and duplicate platform runtime slices
+### Task 18A: Inventory and decouple non-Build DeepAgents consumers
+
+Before deleting any DeepAgents dependency or legacy runtime file, produce a
+tracked production reachability inventory. In particular, Cloud Chat currently
+uses `DeepAgentsProjectChatRunner` through `server/api/cloud_chat.py`; this and
+any other non-Pi consumer must be migrated or explicitly retained behind a
+separate supported boundary. Task 18A does not remove packages, LangGraph, or
+Cloud Chat behavior.
+
+### Task 18B: Remove proven-unreachable Agent legacy runtime slices
 
 **Files:**
 - Delete: `server/agent_session/deepagents_runtime.py`
@@ -1004,9 +1062,15 @@ git add pyproject.toml uv.lock server/requirements.txt server/requirements-api.t
 git commit -m "refactor(agent): remove legacy agent runtimes"
 ```
 
-## Milestone 6 — Transfer Agent-store ownership to TypeScript
+## Deferred milestone — reconsider TypeScript Agent-store ownership after Tasks 16–18
 
-### Task 19: Add the TypeScript Agent store behind an exclusive-writer lease
+Tasks 19–20 are intentionally outside the Pi-for-DeepAgents replacement
+critical path. They require durable Python/TypeScript replay parity, an
+exclusive writer lease, and a second irreversible ownership handoff. Re-open
+this milestone only after Tasks 16–18 have complete acceptance evidence and a
+fresh cost/benefit decision.
+
+### Task 19 (deferred): Add the TypeScript Agent store behind an exclusive-writer lease
 
 **Files:**
 - Create: `electron/pi-runtime/store/schema.ts`
@@ -1046,7 +1110,7 @@ git add electron/pi-runtime/store electron/test/pi-agent-store.test.js server/te
 git commit -m "feat(agent): add exclusive typescript agent store"
 ```
 
-### Task 20: Transfer the live Agent host and `agent.client.v2` to TypeScript
+### Task 20 (deferred): Transfer the live Agent host and `agent.client.v2` to TypeScript
 
 **Files:**
 - Modify: `electron/pi-runtime/coding-agent-host.ts`

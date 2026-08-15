@@ -1,10 +1,10 @@
 # server/agent_session AGENTS.md
 
-本文件只覆盖 `server/agent_session/` 子树（Agent Session 领域包）的约定、禁止事项与本地验证命令。项目级概述、命令面与安全边界见根 [`AGENTS.md`](../../AGENTS.md)；目录树详解、设计模式与 API 端点全表见 [`docs/architecture-reference.md`](../../docs/architecture-reference.md)；关键决策见 ADR-0001（Agent Session 唯一运行时）与 ADR-0011（DeepAgents 唯一执行循环），位于 [`docs/adr/`](../../docs/adr/)。
+本文件只覆盖 `server/agent_session/` 子树（Agent Session 领域包）的约定、禁止事项与本地验证命令。项目级概述、命令面与安全边界见根 [`AGENTS.md`](../../AGENTS.md)；目录树详解、设计模式与 API 端点全表见 [`docs/architecture-reference.md`](../../docs/architecture-reference.md)；Pi Build 的现行边界见 ADR-0015、ADR-0017 与 ADR-0019，历史 DeepAgents 决策见 ADR-0011，均位于 [`docs/adr/`](../../docs/adr/)。
 
 ## 子树约定
 
-- **DeepAgents 运行时边界（ADR-0011）**：DeepAgents 是唯一生产 Agent 执行循环；`DeepAgentsSessionRunner`（`deepagents_runtime.py`）是唯一会话执行器，`AgentSessionService`（`service.py`）只是薄产品宿主。`runtime_factory.DeepAgentsRuntimeFactory` 是平台 `AgentRuntimeContract`（`runtime_contract.py`）到 DeepAgents `create_deep_agent` 的唯一桥；后端路由由 `runtime.py` 构建（`/workspace/` 真实文件系统、`/context/`、`/large_tool_results/`、`/conversation_history/` 状态后端），`project_chat_readonly` 模式用虚拟只读 FilesystemBackend。`deepagents_compat.py` 仅做 torch/transformers pytree 兼容补丁，构建前调用。
+- **Pi Build 运行时边界（ADR-0015/0017/0019）**：持久化 `runtime_provider=pi` 的 Build 会话由 Pi runtime 执行；`PI_SESSION_HOST=coding-agent` 时使用 Pi Coding Agent SDK host。Python 保持会话、Provider、Workspace、审批、Gateway、SQLite 与公开 `agent.client.v2` 的权威。Pi Build 不得静默回退到 DeepAgents 或 Agent SSE；私有 `agent.pi.runtime.v1` Worker 通道不属于 renderer。`DeepAgentsSessionRunner`（`deepagents_runtime.py`）和 `runtime_factory.DeepAgentsRuntimeFactory` 仅服务明确的 legacy/rollback 路径，不能由 Pi Build 实例化。`DeepAgentsProjectChatRunner` 是 Cloud Chat 的独立只读消费者，Task 17/18 前不得随 Build legacy 路径一并删除。
 - **会话生命周期**：状态全集与分组以 `status.py` 为单一事实源（EXECUTOR_BOUND 重启即丢失；WAITING 保留 checkpoint；TERMINAL 终态）。所有 status/phase/metadata/latch 转换必须经 `AgentSessionStateMachine`（`session_state_machine.py`）的 `mark_*` 方法，每个转换同步 execution plan 状态。生命周期入口在 `service.py` 门面（委派 `services/` 下 Lifecycle/BackgroundTask/Approval/Recovery/EventBroadcast 服务）；重启恢复走 `RecoveryService.recover_active_sessions_after_restart`。
 - **持久化**：`repository.py` 写主 SQLite（`core.storage.APP_DB_PATH`）的 `agent_sessions` / `agent_parts` / `agent_events` / `agent_subtasks` / `agent_subtask_events` / `agent_training_links` 表，列级迁移用 PRAGMA 补列。
 - **Checkpoint 持久化**：LangGraph checkpoint 用独立 SQLite（默认 app.db 同目录 `langgraph_checkpoints.db`，`LANGGRAPH_CHECKPOINT_DB` 可覆盖），与业务库分离避免争用。`deepagents_checkpoint.get_checkpointer` 是唯一 checkpointer 工厂（AsyncSqliteSaver 单例 + WAL + `LANGGRAPH_SQLITE_BUSY_TIMEOUT` 在此生效，默认 30000ms）。
@@ -12,12 +12,13 @@
 - **训练工具路由**：`training_tools.py` 的会话级工具（propose/submit/resume/cancel/get_training_summary）一律经 `agent_training.service.AgentTrainingService` 走控制面，不直接调训练引擎；变更类工具（`TRAINING_MUTATING_TOOL_NAMES`）强制 DeepAgents HITL + 一次性授权；仅 build agent 且 task_mode ∈ {train, hybrid} 启用。训练进度对账走 `training_run_sync.py`：只读读取 Worker store，绝不把 Agent repository 交给 Worker。
 - **阶段工具投影**：`phase_tool_router.py` 按阶段（inspect/plan/implement/verify/review/deliver）× 工具类别产出 `PhaseToolProjection`（schema `agent.execution.phase_projection.v1`），叠加 Agent manifest tool_policy 白名单与 goal plan file scope hints。
 - **权限与审批**：自治模式（confirm_all / safe_auto / read_only）与文件系统权限档位（build/readonly/deny_all）以 `permission.py` 为准；显式 `metadata.deepagents_interrupt_on` 永远优先于模式默认值；`.env` 等敏感路径文件系统级拒绝。HITL 决策打包用 `approval.py`。失败保护由 `failure_guard.AgentFailureGuard` 观察事件流（连续失败/无进展/无动作阈值触发 `AgentLoopGuardTriggered`）。
-- **事件系统分工**：`events.AgentSessionEventBus` 负责进程内 SSE 扇出（有界队列，终态事件挤占）；`deepagents_events.DeepAgentsEventMapper` 把 DeepAgents 流事件映射为持久化 parts/events 并驱动状态机；`execution_plan_events.apply_execution_event_to_session` 把工具/审批/子任务/恢复事件回放进 metadata 中的 execution plan。
+- **事件系统分工**：Pi Build 的公开实时投影由 `agent.client.v2` 的持久化 Workbench projection/outbox 提供；旧 `events.AgentSessionEventBus` SSE 与 `deepagents_events.DeepAgentsEventMapper` 只保留给明确 legacy/rollback 路径，直到 Task 17。`execution_plan_events.apply_execution_event_to_session` 仅回放历史或非-Pi 控制事实，不得重新激活 Pi 的 Goal/Phase/WorkUnit authority。
 - **API 分工**：HTTP 入口在 `server/api/agent_sessions.py`（另有 `agent_eval.py`、`cloud_chat.py` 复用），API 层只做鉴权（`get_agent_session_user`）、请求模型与 HTTP 语义；业务逻辑全部在本包（见 `server/api/AGENTS.md` 薄路由层约定）。
 
 ## 禁止事项
 
-- 禁止在 DeepAgents 之外新增第二个 Agent 执行循环，或让平台工作流成为第二个 LLM planner（ADR-0011：两个 harness 不得嵌套；替换须实现显式 `AgentRuntimeProvider` 契约）。
+- 禁止为 Pi Build 新增第二个 Agent 执行循环、DeepAgents fallback 或 SSE fallback，也不得让平台工作流成为第二个 LLM planner；Pi 的显式 `AgentRuntimeProvider`/SDK host 边界必须 fail-closed。
+- 禁止把仍存活的 Cloud Chat 等非-Build DeepAgents 消费者误判为 Pi Build legacy 路径；Task 18A 完成可达性盘点并迁移/明确保留前，不得删除其运行时或依赖。
 - 禁止绕过 `AgentSessionStateMachine` 直接写会话 status/phase/latch（会造成 execution plan 与状态漂移）。
 - 禁止绕过 `deepagents_checkpoint.get_checkpointer` 自建 checkpointer，或把 LangGraph checkpoint 写入业务 app.db。
 - 禁止训练工具直接调用 `training_engine/` 或让 Worker 持有 Agent repository（一律走 `AgentTrainingService` 控制面 + `training_run_sync` 只读对账）。
