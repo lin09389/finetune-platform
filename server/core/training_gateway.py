@@ -327,6 +327,7 @@ class WorkerTrainingGateway(TrainingGateway):
 
     def get_status(self) -> dict[str, Any]:
         from services.training.policy import history_authority
+        from services.training.records import _record_from_durable_job
 
         status: dict[str, Any] = self.repo.queue_status()
         job = self.repo.active_job()
@@ -335,6 +336,11 @@ class WorkerTrainingGateway(TrainingGateway):
         status["status"] = map_progress_status(raw, job_status=raw)
         status["job_status"] = raw if job else "idle"
         status["history_authority"] = history_authority()
+        # Align with InProcessTrainingGateway.get_status: the training page polls
+        # /training/status for `progress` and `record.id` to restore UI state
+        # after a page refresh, so worker mode must return both as well.
+        status["progress"] = self._worker_progress(job.job_id if job else None)
+        status["record"] = _record_from_durable_job(job).model_dump() if job else None
         if job:
             status["task_id"] = job.job_id
         return status

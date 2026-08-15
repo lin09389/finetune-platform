@@ -58,3 +58,70 @@ async def test_worker_progress_stream_yields_dict_json(worker_training_gateway):
     payload = json.loads(chunks[0].removeprefix("data: ").strip())
     assert payload["status"] == "training"
     assert "step" in payload
+
+
+def test_get_status_includes_progress_and_record_with_active_job(worker_training_gateway):
+    """Regression: worker-mode get_status must mirror the in_process shape.
+
+    The training page polls /training/status for `progress` and `record.id`
+    to restore UI state after a refresh; previously worker mode omitted both.
+    """
+    gateway = worker_training_gateway
+    repo = gateway.repo
+
+    job = repo.enqueue(
+        job_id="status-job-1",
+        backend="huggingface",
+        priority=1,
+        config={"model_id": "base-model", "dataset_id": "ds-1", "method": "qlora"},
+        model_path="/models/base",
+        dataset_path="/datasets/d1",
+        output_path="/outputs/d1",
+        record={},
+    )
+    repo.claim_next(worker_id="worker-1", lease_seconds=60)
+    repo.mark_running(job.job_id, worker_id="worker-1")
+    repo.append_event(
+        task_id=job.job_id,
+        phase="training",
+        kind="task_step",
+        payload={"status": "running", "step": 3, "total_steps": 10, "loss": 2.0},
+    )
+
+    status = gateway.get_status()
+
+    assert status["is_training"] is True
+    progress = status["progress"]
+    for field in (
+        "epoch",
+        "step",
+        "total_steps",
+        "loss",
+        "lr",
+        "vram_used",
+        "elapsed_time",
+        "eta",
+        "status",
+        "message",
+    ):
+        assert field in progress
+    # job/event status "running" must be normalized to the progress vocabulary
+    assert progress["status"] == "training"
+    assert progress["step"] == 3
+    assert progress["total_steps"] == 10
+
+    record = status["record"]
+    assert record is not None
+    assert record["id"] == job.job_id
+    assert record["status"] == "running"
+    assert record["output_path"] == "/outputs/d1"
+
+
+def test_get_status_progress_idle_and_record_none_without_jobs(worker_training_gateway):
+    gateway = worker_training_gateway
+
+    status = gateway.get_status()
+
+    assert status["is_training"] is False
+    assert status["progress"]["status"] == "idle"
+    assert status["record"] is None

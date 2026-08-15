@@ -32,6 +32,26 @@ from training_engine.training_logger import TrainingLogger
 logger = get_logger(__name__)
 
 
+def _release_training_gpu_lease_safely() -> None:
+    """Safety net: drop the training GPU lease on every terminal exit.
+
+    Pipeline cleanup releases the lease on success/unrecoverable failure but
+    deliberately keeps it across RecoverableError retries; without this net the
+    lease survives retry exhaustion and stop-during-cooldown until lease TTL,
+    blocking inference loads for up to an hour in in-process mode.
+    """
+    try:
+        from core.gpu_coordination import (
+            TRAINING_HOLDER,
+            gpu_owner_identity,
+            release_training_gpu,
+        )
+
+        release_training_gpu(owner=gpu_owner_identity(TRAINING_HOLDER))
+    except Exception as exc:
+        logger.debug("GPU training lease safety-net release skipped: %s", exc)
+
+
 def handle_training_failure(state: TrainingState, record: TrainingRecord, error: Exception, train_logger: TrainingLogger = None):
     """处理训练失败（保留以兼容旧调用）"""
     from training_engine.reporter import build_failure_feedback
@@ -133,7 +153,7 @@ def cleanup_training_resources(model, tokenizer, trainer):
         logger.warning(f"清理资源失败：{e}")
 
 
-def training_thread(
+def _training_thread_loop(
     config: TrainingConfigInput,
     model_path: str,
     dataset_path: str,
@@ -322,3 +342,34 @@ def training_thread(
             handle_training_failure(state, record, e, train_logger)
             cleanup_training_resources(model, tokenizer, trainer)
             return
+
+
+def training_thread(
+    config: TrainingConfigInput,
+    model_path: str,
+    dataset_path: str,
+    state: TrainingState,
+    record: TrainingRecord,
+    event_loop=None,
+    task_id=None,
+):
+    """
+    训练线程入口 - 保证任何退出路径都释放跨进程训练 GPU lease。
+
+    实际执行下沉到 _training_thread_loop；此处 finally 兜底覆盖
+    RecoverableError 重试耗尽与重试冷却期停止等 pipeline cleanup
+    不会释放 lease 的路径（worker 模式另有 TrainingWorker 层兜底，
+    两者按 owner 幂等，重复释放无副作用）。
+    """
+    try:
+        _training_thread_loop(
+            config,
+            model_path,
+            dataset_path,
+            state,
+            record,
+            event_loop=event_loop,
+            task_id=task_id,
+        )
+    finally:
+        _release_training_gpu_lease_safely()
