@@ -194,6 +194,34 @@ No public `agent.client.v2` or private `agent.pi.runtime.v1` protocol, no
 database schema/migration, no SDK version, and no private-host default was
 changed.
 
+### Review findings fixed after the report (2026-08-15)
+
+The post-completion code review of the Task 16C report found two further
+defects in the same seam; both are fixed in follow-up commits on this branch:
+
+4. Sequential maintenance inherited a stale operation id
+   (`electron/pi-runtime/coding-agent-host.ts`): `ensureMaintenanceRunner`
+   returned early while the runner rebuilt by a previous maintenance command
+   was still live, so a second command with no intervening turn (for example
+   `runtime.compact` followed by summarized `runtime.navigate_tree`) tagged
+   its model traffic with the first command's operation id, which the journal
+   would misattribute. Fix: rebuild the adapters whenever the command's
+   operation id differs; reuse only on an idempotent retry of the same
+   command. Red->green evidence: with the early-return variant the new
+   regression observes `['compact-operation-1', 'compact-operation-1']`;
+   with the fix it observes `['compact-operation-1', 'navigate-operation-1']`.
+   The regression is
+   `electron/test/pi-coding-agent-compaction.test.js` ("sequential session
+   maintenance tags each command with its own operation id"); the Node suite
+   re-ran 13/13 green (gate 2 + product 3 + compaction 8) and the Python
+   acceptance re-ran 40 passed under `PI_SESSION_HOST=coding-agent`.
+5. Diagnostic logging leftover (`electron/pi-runtime/coding-agent-host.ts`):
+   the compaction catch path still carried a
+   `console.error("DIAGNOSTIC compaction failure:", ...)` debug line from the
+   defect-1 investigation. Replaced with a stable
+   `coding-agent compaction failed:` prefix that still surfaces the
+   underlying error (the thrown error is intentionally generic).
+
 ## Capabilities that already passed on first run
 
 The public client boundary (ticket scoping, subprotocol/Origin checks,
