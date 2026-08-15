@@ -660,8 +660,18 @@ class PiTransportWorker {
       || frame.type === "tool.result"
       || frame.type === "tool.error"
     ) {
-      const host = this.activeCodingHost(frame);
-      if (!host) return;
+      // Model and tool frames are session-scoped: they must reach the live
+      // host both during an active turn and after the turn settles, while
+      // session maintenance (compact / summarized navigation) still drives
+      // the rebuilt model runner. A frame for any other session stays
+      // rejected fail-closed.
+      const host = this.activeCodingSessionId === null || this.activeCodingSessionId === frame.session_id
+        ? this.codingHosts.get(frame.session_id) ?? null
+        : null;
+      if (!host) {
+        status({ type: "rejected", code: "PI_RUNTIME_SESSION_FRAME_REJECTED", retryable: false });
+        return;
+      }
       const ready = this.activeRestoreReady || Promise.resolve();
       void ready.then(async () => {
         if (!host.handleFrame(frame)) status({ type: "rejected", code: "PI_RUNTIME_SESSION_FRAME_REJECTED", retryable: false });
