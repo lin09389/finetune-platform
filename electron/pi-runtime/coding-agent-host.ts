@@ -774,7 +774,11 @@ export class CodingAgentHost {
    * maintenance command's operation identity.
    */
   private ensureMaintenanceRunner(operationId: string): void {
-    if (this.runner) return;
+    // The runner captures the operation id at construction (model.sample
+    // requests are tagged with it), so a different maintenance command must
+    // rebuild the adapters; an idempotent retry of the same command reuses
+    // the runner it already has.
+    if (this.runner && this.maintenanceTurn?.operationId === operationId) return;
     const settled = this.settledTurn;
     if (!settled || !this.session || !this.store) {
       throw new Error("coding-agent session maintenance runner is unavailable");
