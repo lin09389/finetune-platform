@@ -4,7 +4,7 @@
 
 ## 子树约定
 
-- **Pi Build 运行时边界（ADR-0015/0017/0019）**：持久化 `runtime_provider=pi` 的 Build 会话由 Pi runtime 执行；`PI_SESSION_HOST=coding-agent` 时使用 Pi Coding Agent SDK host。Python 保持会话、Provider、Workspace、审批、Gateway、SQLite 与公开 `agent.client.v2` 的权威。Pi Build 不得静默回退到 DeepAgents 或 Agent SSE；私有 `agent.pi.runtime.v1` Worker 通道不属于 renderer。`DeepAgentsSessionRunner`（`deepagents_runtime.py`）和 `runtime_factory.DeepAgentsRuntimeFactory` 仅服务明确的 legacy/rollback 路径，不能由 Pi Build 实例化。`DeepAgentsProjectChatRunner` 是 Cloud Chat 的独立只读消费者，Task 17/18 前不得随 Build legacy 路径一并删除。
+- **Pi Build 运行时边界（ADR-0015/0017/0019）**：持久化 `runtime_provider=pi` 的 Build 会话由 Pi runtime 执行。当前私有 host 有 `core` 与 `coding-agent` 两种明确选择，`server/agent_runtime/pi_provider.py::_session_host()` 和 `electron/pi-runtime/worker.ts::sessionHostFromEnvironment()` 都在 `PI_SESSION_HOST` 缺失时默认 `core`；仅显式 `PI_SESSION_HOST=coding-agent` 使用 Pi Coding Agent SDK host。Task 15D 只切换 renderer Pi Workbench/public `agent.client.v2` 路由；Task 17 才会把 private host 默认值切到 `coding-agent` 并移除 legacy Agent transport。Python 保持会话、Provider、Workspace、审批、Gateway、SQLite 与公开 `agent.client.v2` 的权威。Pi Build 不得静默回退到 DeepAgents 或 Agent SSE；私有 `agent.pi.runtime.v1` Worker 通道不属于 renderer。`DeepAgentsSessionRunner`（`deepagents_runtime.py`）和 `runtime_factory.DeepAgentsRuntimeFactory` 仅服务明确的 legacy/rollback 路径，不能由 Pi Build 实例化。`DeepAgentsProjectChatRunner` 是 Cloud Chat 的独立只读消费者，Task 17/18 前不得随 Build legacy 路径一并删除。
 - **会话生命周期**：状态全集与分组以 `status.py` 为单一事实源（EXECUTOR_BOUND 重启即丢失；WAITING 保留 checkpoint；TERMINAL 终态）。所有 status/phase/metadata/latch 转换必须经 `AgentSessionStateMachine`（`session_state_machine.py`）的 `mark_*` 方法，每个转换同步 execution plan 状态。生命周期入口在 `service.py` 门面（委派 `services/` 下 Lifecycle/BackgroundTask/Approval/Recovery/EventBroadcast 服务）；重启恢复走 `RecoveryService.recover_active_sessions_after_restart`。
 - **持久化**：`repository.py` 写主 SQLite（`core.storage.APP_DB_PATH`）的 `agent_sessions` / `agent_parts` / `agent_events` / `agent_subtasks` / `agent_subtask_events` / `agent_training_links` 表，列级迁移用 PRAGMA 补列。
 - **Checkpoint 持久化**：LangGraph checkpoint 用独立 SQLite（默认 app.db 同目录 `langgraph_checkpoints.db`，`LANGGRAPH_CHECKPOINT_DB` 可覆盖），与业务库分离避免争用。`deepagents_checkpoint.get_checkpointer` 是唯一 checkpointer 工厂（AsyncSqliteSaver 单例 + WAL + `LANGGRAPH_SQLITE_BUSY_TIMEOUT` 在此生效，默认 30000ms）。
@@ -17,7 +17,7 @@
 
 ## 禁止事项
 
-- 禁止为 Pi Build 新增第二个 Agent 执行循环、DeepAgents fallback 或 SSE fallback，也不得让平台工作流成为第二个 LLM planner；Pi 的显式 `AgentRuntimeProvider`/SDK host 边界必须 fail-closed。
+- 禁止为 Pi Build 新增第二个 Agent 执行循环、DeepAgents fallback 或 SSE fallback，也不得让平台工作流成为第二个 LLM planner；`core`/`coding-agent` 的当前显式双-host 边界和未来 Task 17 SDK-host default 都必须 fail-closed。
 - 禁止把仍存活的 Cloud Chat 等非-Build DeepAgents 消费者误判为 Pi Build legacy 路径；Task 18A 完成可达性盘点并迁移/明确保留前，不得删除其运行时或依赖。
 - 禁止绕过 `AgentSessionStateMachine` 直接写会话 status/phase/latch（会造成 execution plan 与状态漂移）。
 - 禁止绕过 `deepagents_checkpoint.get_checkpointer` 自建 checkpointer，或把 LangGraph checkpoint 写入业务 app.db。

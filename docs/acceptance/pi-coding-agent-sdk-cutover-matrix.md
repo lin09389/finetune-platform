@@ -9,8 +9,9 @@ This document does not authorize the Task 17 state clear or Task 18 removal.
 The required order is:
 
 1. Task 15A–15E are integrated: Pi Build identity, the persisted
-   session-bound permission `part_id`, and the production Pi Workbench route
-   are the current source facts;
+   session-bound permission `part_id`, and the production Pi Workbench/public
+   `agent.client.v2` route are the current source facts; the private
+   `PI_SESSION_HOST` default is still `core`;
 2. complete Task 16B baseline repairs and run the deterministic baseline suite;
 3. run all Task 16C automated parity/security/CI, Task 16D real-desktop/model/
    failure-injection, and Task 16E backup/restore acceptance on the integrated
@@ -31,8 +32,8 @@ records.
 
 | Boundary | Current source facts | Classification / cutover implication |
 |---|---|---|
-| Pi Build selection | `server/agent_session/runtime_contract.py` resolves persisted `runtime_provider`, permits Pi only for Build, removes legacy orchestration controls and subagents; `server/agent_runtime/pi_provider.py` validates the same persisted facts. | Python remains session/provider authority. Pi is explicit and fail-closed; the integrated Pi Build product route selects the Pi Workbench and must never silently fall back to DeepAgents. |
-| Create / execute / restore | `server/agent_runtime/pi_provider.py` journals before private delivery; `electron/pi-runtime/worker.ts` selects one `CodingAgentHost` per session; `coding-agent-host.ts` composes the published `AgentSession`; `platform-session-store.ts` uses in-memory SDK state and normalized platform persistence facts. | The SDK host exists behind the private Worker boundary. Platform SQLite journal/snapshot facts remain authoritative; Pi JSONL is not the product store. |
+| Pi Build selection | `server/agent_session/runtime_contract.py` resolves persisted `runtime_provider`, permits Pi only for Build, removes legacy orchestration controls and subagents; `AgentWorkbenchRoute.tsx` routes an identified Pi Build to Pi Workbench/public `agent.client.v2`. | Task 15D switched the public renderer route, not the private host default. Python remains session/provider authority; Pi is explicit and fail-closed and never silently falls back to DeepAgents. |
+| Create / execute / restore | `server/agent_runtime/pi_provider.py::_session_host()` and `electron/pi-runtime/worker.ts::sessionHostFromEnvironment()` allow `core|coding-agent` and both default to `core`; explicit `PI_SESSION_HOST=coding-agent` selects one `CodingAgentHost` per session, which composes the published `AgentSession`. | The Coding Agent SDK host exists behind the private Worker boundary but is not the current default. Task 16C/16D must run it explicitly and record that fact; Task 17 changes the default. Platform SQLite journal/snapshot facts remain authoritative; Pi JSONL is not the product store. |
 | Public client | `server/api/agent_client.py` issues authenticated, short-lived one-time tickets and accepts `agent.client.v2`; `server/agent_runtime/client_gateway.py` owns public connection/command delivery; `server/apps/routers.py` mounts `api.agent_client`. | Public REST ticket + WebSocket is separate from the Worker protocol. Tickets are sent in the subprotocol, not a URL. |
 | Private Worker | `server/agent_runtime/websocket.py` registers loopback bootstrap and `agent.pi.runtime.v1` WebSocket routes through `_register_internal_runtime_transport` in `server/apps/routers.py`. | Private process-scoped Runtime Token boundary. It must never be imported by public client or renderer code. |
 | Legacy Agent SSE | `server/api/agent_sessions.py` still mounts global and per-session `text/event-stream` endpoints; `client/src/agent/transport/agentTransport.ts` still constructs `EventSource`. | Legacy rollback/legacy-session reachability remains until Task 17. It must not be composed with Pi Build or used as a WebSocket fallback; Training and evaluation SSE are outside this cutover. |
@@ -77,7 +78,7 @@ Task 16C–16E.
 
 | Area | Required acceptance | Existing evidence | Remaining gap / required command | Dependencies | Owner | Blocking |
 |---|---|---|---|---|---|---|
-| SDK package parity | Published SDK exports, exact 0.83.0 parity, compatible Node/Electron, no use of untracked `pi/`. | `electron/test/pi-coding-agent-sdk-gate.test.js`; exact root pins; `PI008`. | Run `npm run build:pi-runtime` and `node --test electron/test/pi-coding-agent-sdk-gate.test.js` on the integrated Task 15 baseline and record versions/counts. | Installed root Node dependencies; supported Node/Electron runtime. | Task 16 product acceptance | Yes |
+| SDK package parity | Published SDK exports, exact 0.83.0 parity, compatible Node/Electron, no use of untracked `pi/`. | `electron/test/pi-coding-agent-sdk-gate.test.js`; exact root pins; `PI008`. | Run `npm run build:pi-runtime` and `node --test electron/test/pi-coding-agent-sdk-gate.test.js`; all SDK-host fixtures/product tests must explicitly set `PI_SESSION_HOST=coding-agent` and record versions/counts. | Installed root Node dependencies; supported Node/Electron runtime. | Task 16 product acceptance | Yes |
 | Model parity and secret boundary | Hosted/local streams use Python broker; no credential reaches Node/renderer/logs. | `test_pi_model_broker.py`, adapter contract tests, `platform-model-runtime.ts`, `PI004`/`PI007`. | Real hosted and local model smoke plus payload/log inspection and failure injection. | Configured local model and one test cloud provider; redacted disposable credentials. | Backend + desktop acceptance | Yes |
 | Prompt/resources/Skills | Trusted context/template/Skill provenance and digest; executable extensions/packages/providers stay disabled. | `test_pi_resource_manifest.py`, `pi-coding-agent-resources.test.js`, `platform-resource-loader.ts`, `PI007`. | Run native product prompts with allowed and malicious Workspace resources; record loaded/ignored facts. | Disposable Workspace and installed SDK. | SDK host acceptance | Yes |
 | Tool parity | No-tool, read, approved write, approved command, result refs, diff/evidence delivery. | `test_pi_no_tool_turn.py`, `test_pi_read_only_build.py`, `test_pi_mutating_tools.py`, `test_pi_managed_execute.py`, `test_pi_result_reference.py`, host/adapter Node tests. | Integrated end-to-end product flows and exact public projection verification. | Python capability services, Worker, disposable Workspace. | Agent product acceptance | Yes |
@@ -92,7 +93,7 @@ Task 16C–16E.
 | Multi-session isolation | No cross-session frames, approvals, commands, reconnect state, or Worker host reuse. | Pi provider/Worker/client gateway focused tests. | Concurrent clean-desktop sessions with injected stale/cross-scope frames. | Two disposable sessions/Workspaces. | Product recovery/security | Yes |
 | Architecture absence | No production legacy runtime/control imports; no private/public crossing; no local/credential/JSONL/executable authority; exact pins. | `scripts/check_pi_sdk_architecture.py` and its 29 focused tests, including bounded renderer import closure and branch-aware composition fixtures. | Task 16A is complete; run the default checker after every relevant integration change. Any finding blocks; do not use `--report-only` for acceptance. The scanner is a targeted structural guard, not a complete TypeScript control-flow analyzer. | Python 3.11 only. | Architecture gate owner | Yes |
 | Electron IPC and utility process | Clean Windows startup/shutdown/restart; validated minimal environment; renderer sees no private authority. | `desktop-ipc.test.js`, `pi-runtime-bootstrap.test.js`, `pi-utility-process-baseline.test.js`, package/runtime policy tests. | `npm run test:desktop`, runtime/package policy, then installed clean-desktop smoke with process/log capture. | Windows, packaged runtime/node modules. | Desktop acceptance | Yes |
-| Clean desktop product smoke | Create Pi Build, prompt, approval, restart, cancel, compact/branch, deliver evidence with no secret/path disclosure. | Component-focused pieces exist; no Task 16 acceptance artifact exists. | Run on a clean Windows user-data root and record exact versions, commands, counts, skips, artifacts, and limitations. | Integrated projection; clean runtime pack and model. | Release acceptance | Yes |
+| Clean desktop product smoke | Create Pi Build, prompt, approval, restart, cancel, compact/branch, deliver evidence with no secret/path disclosure. | Component-focused pieces exist; no Task 16 acceptance artifact exists. | Run with `PI_SESSION_HOST=coding-agent` on a clean Windows user-data root and record exact versions, commands, counts, skips, artifacts, and limitations. | Integrated projection; clean runtime pack and model. | Release acceptance | Yes |
 | Backup / restore | Verified read-only backup, manifest/integrity, restore to matching Git revision; no unrelated Workspace/training/model/dataset/RAG/user loss. | General SQLite backup facilities exist; Task 17 script is not in scope/current baseline. | Before Task 17, rehearse backup/restore on a disposable production-shaped DB; record checksums, row scopes, stop/start ordering, and rollback result. | Quiesced Agent writers/listeners; disposable database copy. | Task 16/17 release owner | Yes |
 
 ## Commands reserved for full Task 16 acceptance
@@ -100,9 +101,14 @@ Task 16C–16E.
 Task 16C–16E use deterministic file lists or dedicated acceptance artifacts;
 do not use a broad `-k` expression because it performs substring matching.
 
+### Task 16C — automated acceptance and CI
+
 ```powershell
+$env:PI_SESSION_HOST = "coding-agent"
+python -m pytest server/tests/test_pi_sdk_acceptance.py server/tests/test_agent_client_v2_acceptance.py -q
 python -m pytest server/tests/test_pi_cancellation.py server/tests/test_pi_durable_approval.py server/tests/test_pi_steering_queue.py server/tests/test_agent_client_workbench_projection.py server/tests/test_agent_client_websocket.py server/tests/test_agent_runtime_unit_of_work.py -q
-npm run test:desktop
+npm run build:pi-runtime
+node --test electron/test/pi-coding-agent-sdk-gate.test.js electron/test/pi-coding-agent-product.test.js
 cd client
 npx vitest run
 npm run typecheck
@@ -111,7 +117,21 @@ cd ..
 python scripts/check_pi_sdk_architecture.py
 ```
 
-The later acceptance record must give exact test counts, failures/skips,
-package/runtime versions, clean-desktop evidence, backup/restore evidence, and
-known limitations. A focused green subset must never be summarized as
-production acceptance.
+Create the two Python acceptance artifacts and the Node product artifact, and
+wire the existing Task 16A checker plus its focused tests into CI. Record exact
+test counts, failures/skips, package/runtime versions, and the explicit SDK-host
+selection.
+
+### Task 16D — real model and clean-desktop evidence
+
+With `PI_SESSION_HOST=coding-agent`, run `npm run test:desktop` and the real
+Windows local/hosted-model, Worker crash/restart, multi-session, public
+transport failure-injection, and clean-user-data-root smoke matrix. Record
+logs, redaction evidence, artifacts, versions, counts, and skips.
+
+### Task 16E — backup and restore rehearsal
+
+On a disposable production-shaped database, record quiesce ordering, backup
+manifest/checksums, read-only integrity verification, scoped restore, matching
+Git rollback, and preservation of unrelated data. A focused green subset must
+never be summarized as production acceptance.
