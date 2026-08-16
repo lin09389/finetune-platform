@@ -37,7 +37,9 @@ from agent_runtime.pi_provider import (
     PiRuntimeSelectionError,
 )
 from agent_runtime.protocol import (
+    FrameType,
     LifecyclePayload,
+    ModelGrantFrame,
     TurnCompletedFrame,
     TurnFailedFrame,
     TurnStartedFrame,
@@ -49,6 +51,7 @@ from agent_session.repository import AgentSessionRepository
 
 NOW = datetime(2026, 8, 12, 0, 0, tzinfo=UTC)
 SDK_VERSION = "0.83.0"
+ACCEPTANCE_GRANT_SECRET = "acceptance-grant-secret"
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +59,27 @@ def _coding_agent_host(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every acceptance composition runs the SDK host explicitly."""
 
     monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
+
+
+class _FakeCloudProviderRepository:
+    """Model-center stand-in: stable non-secret-test credentials only."""
+
+    def get(self, provider_id: str) -> dict[str, object]:
+        return {
+            "api_key": ACCEPTANCE_GRANT_SECRET,
+            "base_url": "http://127.0.0.1:9/v1",
+            "interface_format": "openai",
+        }
+
+
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Grant assembly reads a fake model-center record (no real credential)."""
+
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
 
 
 def _model_fact() -> dict[str, object]:
@@ -85,6 +109,7 @@ class _SdkHostHarness:
         resource_declarations: list[dict[str, object]] | None = None,
         trusted_platform_root: Path | None = None,
         pin_session_runtimes: bool = False,
+        provider: str = "openai",
     ) -> None:
         self.workspace = tmp_path / "workspace"
         self.workspace.mkdir()
@@ -127,7 +152,7 @@ class _SdkHostHarness:
                     "agent_id": "build",
                     "status": "idle",
                     "title": f"SDK acceptance {session_id}",
-                    "provider": "openai",
+                    "provider": provider,
                     "model": "persisted-model",
                     "project_path": str(self.workspace),
                     "metadata": dict(metadata),
@@ -166,8 +191,20 @@ class _SdkHostHarness:
 
     async def start(self, prompt: str, *, session_id: str = "session-1"):
         handle = await self.provider.start_turn(session_id, prompt)
-        self.pop_worker_frame(runtime=self.session_runtimes[session_id])
+        runtime = self.session_runtimes[session_id]
+        # The grant must precede the turn frame on the ordered transport and
+        # is never journaled; keeping it here lets tests assert its hygiene.
+        grant_frame = self.pop_worker_frame(runtime=runtime)
+        assert grant_frame.type is FrameType.MODEL_GRANT
+        self.last_grant: ModelGrantFrame = grant_frame
+        start_frame = self.pop_worker_frame(runtime=runtime)
+        assert start_frame.type is FrameType.RUNTIME_START_TURN
         return handle
+
+    async def start_expect_grant_failure(self, prompt: str, *, session_id: str = "session-1"):
+        with pytest.raises(PiRuntimeSelectionError):
+            await self.provider.start_turn(session_id, prompt)
+        assert self.drain_worker_frames(runtime=self.session_runtimes[session_id]) == []
 
     def pop_worker_frame(self, *, runtime: str = "runtime-1"):
         return decode_frame(self.registry.require(runtime).connection.pop_outbound(0.1))
@@ -335,6 +372,64 @@ def _tool_invoke_frame(
 
 def _harness(tmp_path: Path, **kwargs) -> _SdkHostHarness:
     return _SdkHostHarness(tmp_path, **kwargs)
+
+
+async def test_model_grant_precedes_start_and_stays_out_of_journal(tmp_path: Path) -> None:
+    harness = _harness(tmp_path)
+    handle = await harness.start("grant hygiene probe")
+
+    grant = harness.last_grant.payload.grant
+    assert grant.provider_id == "openai"
+    assert grant.model_id == "persisted-model"
+    assert grant.api == "openai-completions"
+    assert grant.base_url == "http://127.0.0.1:9/v1"
+    assert grant.api_key == ACCEPTANCE_GRANT_SECRET
+
+    # The secret-free adapter facts marker stays the journaled identity.
+    marker = harness.session_repository.get_session("session-1")["metadata"]["pi_adapter_facts"]
+    assert "api_key" not in str(marker)
+    for row in harness.repository.list_journal("session-1"):
+        assert ACCEPTANCE_GRANT_SECRET not in str(row)
+    assert handle.session_host == "coding-agent"
+
+
+async def test_model_grant_fails_closed_without_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _EmptyRepository:
+        def get(self, provider_id: str) -> dict[str, object]:
+            return {}
+
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _EmptyRepository(),
+    )
+    harness = _harness(tmp_path)
+    await harness.start_expect_grant_failure("no credentials configured")
+    # Journal-first: the start command row may exist, but no grant and no
+    # credential may ever be journaled, and the transport stays silent.
+    for row in harness.repository.list_journal("session-1"):
+        assert "model.grant" not in str(row.get("operation_type", ""))
+        assert "api_key" not in str(row)
+
+
+async def test_model_grant_local_provider_uses_inference_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "inference_execution_mode", "service")
+    monkeypatch.setattr(settings, "inference_service_url", "http://127.0.0.1:8020")
+    monkeypatch.setattr(settings, "inference_internal_api_key", "local-inference-test-key")
+    harness = _harness(tmp_path, provider="local")
+    await harness.start("local model turn")
+    grant = harness.last_grant.payload.grant
+    assert grant.provider_id == "local"
+    assert grant.base_url == "http://127.0.0.1:8020/v1"
+    assert grant.api_key == "local-inference-test-key"
+    assert grant.api == "openai-completions"
 
 
 async def _suspend_write(harness: _SdkHostHarness, *, session_id: str = "session-1"):
@@ -858,13 +953,18 @@ async def test_worker_reconnect_restores_pending_approval_exactly(tmp_path: Path
     prepared = harness.provider.prepare_approval(part_id, approved=True)
     await harness.provider.resume_approval(part_id, prepared)
 
-    frames = harness.pop_worker_frames(3, runtime="runtime-2")
+    frames = harness.pop_worker_frames(4, runtime="runtime-2")
     assert [frame.type.value for frame in frames] == [
+        "model.grant",
         "runtime.restore",
         "runtime.resolve_approval",
         "tool.result",
     ]
-    restore_state = frames[0].payload.restore_state
+    # The reconnect re-issues the in-memory grant before any restore frame.
+    assert frames[0].payload.grant.api_key == ACCEPTANCE_GRANT_SECRET
+    journal_rows = harness.repository.list_journal("session-1")
+    assert all("acceptance-grant-secret" not in str(row) for row in journal_rows)
+    restore_state = frames[1].payload.restore_state
     assert restore_state.pending_invocation.invocation_id == invocation.invocation_id
     assert restore_state.messages[-1]["role"] == "assistant"
     assert (harness.workspace / "approved.txt").read_text(encoding="utf-8") == (

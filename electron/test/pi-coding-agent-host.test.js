@@ -13,6 +13,7 @@ const { WebSocketServer } = require('ws');
 const { CodingAgentHost, PI_RUNTIME_ADAPTER_FACTS_KEY } = require('../pi-runtime/dist/coding-agent-host');
 const { MAX_INLINE_TEXT_BYTES, decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
 const { computePlatformManifestDigest } = require('../pi-runtime/dist/platform-resource-loader');
+const { nativeHostHarness, startFakeOpenAIProvider, grantFrameFor } = require('./pi-native-model-helpers');
 
 const workerPath = path.join(__dirname, '..', 'pi-runtime', 'dist', 'worker.js');
 
@@ -315,21 +316,17 @@ test('coding-agent host uses one published AgentSession and disposes its platfor
   const sent = [];
   const journal = [];
   let finished = 0;
-  let host;
-  host = new CodingAgentHost(
-    (outbound) => {
-      sent.push(outbound);
-      if (outbound.type === 'model.sample') {
-        assert.equal(outbound.payload.request.model_ref, 'server-authoritative-model');
-        host.handleFrame(completionFor(outbound.payload.request));
-      }
-    },
+  const harness = nativeHostHarness(MODEL_FACT, () => ({ text: 'broker response' }));
+  const host = new CodingAgentHost(
+    (outbound) => { sent.push(outbound); },
     () => { finished += 1; },
+    harness.options,
   );
 
   await host.start(startFrame());
   assert.equal(finished, 1);
-  assert.equal(sent.filter((item) => item.type === 'model.sample').length, 1);
+  assert.equal(harness.requests.length, 1);
+  assert.equal(sent.filter((item) => item.type === 'model.sample').length, 0);
   assert.equal(sent.filter((item) => item.type === 'turn.started').length, 1);
   assert.equal(sent.filter((item) => item.type === 'turn.completed').length, 1);
   assert.equal(host.getActiveToolNames().length, 0);
@@ -353,34 +350,28 @@ test('coding-agent host uses one published AgentSession and disposes its platfor
 test('coding-agent session reuses one AgentSession and store across turns while isolating sessions', async () => {
   const sentA = [];
   const sentB = [];
-  let hostA;
-  let hostB;
-  hostA = new CodingAgentHost((outbound) => {
+  const harnessA = nativeHostHarness(MODEL_FACT, (call) => ({ text: call === 1 ? 'session-a-response' : 'session-a-second-response' }));
+  const hostA = new CodingAgentHost((outbound) => {
     sentA.push(outbound);
-    if (outbound.type === 'model.sample') {
-      hostA.handleFrame(completionFor(outbound.payload.request, 'session-a-response'));
-    }
-  }, () => {});
+  }, () => {}, harnessA.options);
   await hostA.start(startFrameValue({ promptText: 'session-a-first' }));
   const managerA = hostA.getSessionManager();
   assert.deepEqual(hostA.getDisposeCounts(), { agentSession: 0, platformStore: 0 });
 
   await hostA.start(startFrameValue({ operationId: 'operation-2', turnId: 'turn-2', promptText: 'session-a-second' }));
   assert.equal(hostA.getSessionManager(), managerA);
-  const secondRequest = sentA.filter((item) => item.type === 'model.sample').at(-1).payload.request;
+  const secondRequest = harnessA.requests.at(-1).context;
   assert.ok(JSON.stringify(secondRequest.messages).includes('session-a-first'));
   assert.ok(JSON.stringify(secondRequest.messages).includes('session-a-response'));
   assert.ok(JSON.stringify(secondRequest.messages).includes('session-a-second'));
 
-  hostB = new CodingAgentHost((outbound) => {
+  const harnessB = nativeHostHarness(MODEL_FACT, () => ({ text: 'session-b-response' }));
+  const hostB = new CodingAgentHost((outbound) => {
     sentB.push(outbound);
-    if (outbound.type === 'model.sample') {
-      hostB.handleFrame(completionFor(outbound.payload.request, 'session-b-response'));
-    }
-  }, () => {});
+  }, () => {}, harnessB.options);
   await hostB.start(startFrameValue({ sessionId: 'session-2', operationId: 'operation-b', turnId: 'turn-b', promptText: 'session-b-first' }));
   assert.notEqual(hostB.getSessionManager(), managerA);
-  const firstRequestB = sentB.find((item) => item.type === 'model.sample').payload.request;
+  const firstRequestB = harnessB.requests[0].context;
   assert.ok(JSON.stringify(firstRequestB.messages).includes('session-b-first'));
   assert.ok(!JSON.stringify(firstRequestB.messages).includes('session-a-first'));
   assert.ok(!JSON.stringify(firstRequestB.messages).includes('session-a-response'));
@@ -391,15 +382,8 @@ test('coding-agent session reuses one AgentSession and store across turns while 
 });
 
 test('coding-agent host permits individually legal historical messages whose aggregate exceeds the inline budget', async () => {
-  const requests = [];
-  let host;
-  let responseNumber = 0;
-  host = new CodingAgentHost((outbound) => {
-    if (outbound.type !== 'model.sample') return;
-    requests.push(outbound.payload.request);
-    responseNumber += 1;
-    host.handleFrame(completionFor(outbound.payload.request, `history-response-${responseNumber}`));
-  }, () => {});
+  const harness = nativeHostHarness(MODEL_FACT, (call) => ({ text: `history-response-${call}` }));
+  const host = new CodingAgentHost((outbound) => {}, () => {}, harness.options);
 
   try {
     for (let index = 0; index < 4; index += 1) {
@@ -410,13 +394,13 @@ test('coding-agent host permits individually legal historical messages whose agg
       }));
     }
 
-    const request = requests.at(-1);
+    const request = harness.requests.at(-1).context;
     assert.ok(request);
     assert.ok(Buffer.byteLength(JSON.stringify(request.messages), 'utf8') > MAX_INLINE_TEXT_BYTES);
     assert.ok(request.messages.every((message) => (
       Buffer.byteLength(JSON.stringify(message), 'utf8') <= MAX_INLINE_TEXT_BYTES
     )));
-    assert.equal(requests.length, 4);
+    assert.equal(harness.requests.length, 4);
   } finally {
     await host.close();
   }
@@ -451,14 +435,13 @@ test('coding-agent host composes trusted resources into the native model request
       platformRoot: root,
     });
     const sent = [];
-    let host;
-    host = new CodingAgentHost((outbound) => {
+    const harness = nativeHostHarness(MODEL_FACT, () => ({ text: 'resource response' }));
+    const host = new CodingAgentHost((outbound) => {
       sent.push(outbound);
-      if (outbound.type === 'model.sample') host.handleFrame(completionFor(outbound.payload.request, 'resource response'));
-    }, () => {});
+    }, () => {}, harness.options);
 
     await host.start(startFrameValue({ promptText: '/review reviewer', resourceFacts: makeFacts() }));
-    const request = sent.find((item) => item.type === 'model.sample').payload.request;
+    const request = harness.requests[0].context;
     const serialized = JSON.stringify(request.messages);
     assert.match(serialized, /trusted host context/);
     assert.match(serialized, /trusted host append/);
@@ -495,19 +478,16 @@ test('coding-agent host rejects a multi-resource UTF-8 message over the frozen w
     await writeFile(path.join(root, 'secret.txt'), secret, 'utf8');
     const manifest = resourceManifest(resources);
     const sent = [];
-    let host;
-    host = new CodingAgentHost((outbound) => {
+    const harness = nativeHostHarness(MODEL_FACT, () => ({ text: 'unexpected response' }));
+    const host = new CodingAgentHost((outbound) => {
       sent.push(outbound);
-      if (outbound.type === 'model.sample') {
-        host.handleFrame(completionFor(outbound.payload.request, 'unexpected response'));
-      }
-    }, () => {});
+    }, () => {}, harness.options);
 
     await assert.rejects(
       host.start(startFrameValue({ promptText: 'resource budget probe', resourceFacts: { ...manifest, workspaceRoot: root } })),
       /coding-agent host failed/,
     );
-    assert.equal(sent.some((item) => item.type === 'model.sample'), false);
+    assert.equal(harness.requests.length, 0);
     const serialized = JSON.stringify(sent);
     assert.equal(serialized.includes(secret), false);
     assert.equal(serialized.includes(root), false);
@@ -526,16 +506,13 @@ test('coding-agent session-scoped custom tools use the current turn operation af
   };
   const sent = [];
   const invocations = [];
-  let host;
-  let samples = 0;
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(MODEL_FACT, (call) => (
+    call === 1 || call === 3
+      ? { toolCalls: [{ id: 'call-read-1', name: 'workspace.read_file', arguments: {} }] }
+      : { text: `response-${call}` }
+  ));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type === 'model.sample') {
-      samples += 1;
-      host.handleFrame(samples === 1 || samples === 3
-        ? completionWithTool(outbound.payload.request)
-        : completionFor(outbound.payload.request, `response-${samples}`));
-    }
     if (outbound.type === 'tool.invoke') {
       const invocation = outbound.payload.invocation;
       invocations.push(invocation);
@@ -547,13 +524,13 @@ test('coding-agent session-scoped custom tools use the current turn operation af
         },
       }, invocation.operation_id));
     }
-  }, () => {});
+  }, () => {}, harness.options);
 
   await host.start(startFrameValue({ tools: [tool] }));
   await host.start(startFrameValue({ operationId: 'operation-2', turnId: 'turn-2', tools: [tool], promptText: 'second read' }));
-  assert.equal(samples, 4);
+  assert.equal(harness.requests.length, 4);
   assert.deepEqual(invocations.map((invocation) => invocation.operation_id), ['operation-1', 'operation-2']);
-  const secondRequest = sent.filter((item) => item.type === 'model.sample')[2].payload.request;
+  const secondRequest = harness.requests[2].context;
   assert.ok(JSON.stringify(secondRequest.messages).includes('read-operation-1'));
   await host.close();
   assert.deepEqual(host.getDisposeCounts(), { agentSession: 1, platformStore: 1 });
@@ -561,19 +538,17 @@ test('coding-agent session-scoped custom tools use the current turn operation af
 
 test('coding-agent host uses native steering/follow-up with durable queue identity and accepted-before-consumed ordering', async () => {
   const sent = [];
-  let host;
-  let firstRequest;
-  let modelSamples = 0;
-  host = new CodingAgentHost((outbound) => {
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const harness = nativeHostHarness(MODEL_FACT, (call) => (
+    call === 1 ? { gate: firstGate, text: 'broker response' } : { text: `response-${call}` }
+  ));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type !== 'model.sample') return;
-    modelSamples += 1;
-    if (modelSamples === 1) firstRequest = outbound.payload.request;
-    else host.handleFrame(completionFor(outbound.payload.request, `response-${modelSamples}`));
-  }, () => {});
+  }, () => {}, harness.options);
 
   const startRun = host.start(startFrame());
-  await waitFor(() => firstRequest !== undefined);
+  await waitFor(() => harness.requests.length >= 1);
   const steering = frame('runtime.enqueue_steering', 1, 'queue-1', {
     steering: {
       contract_kind: 'command',
@@ -616,7 +591,7 @@ test('coding-agent host uses native steering/follow-up with durable queue identi
     },
   }, 'queue-operation-1')), /identity conflict/);
   await host.enqueue(followup);
-  host.handleFrame(completionFor(firstRequest));
+  releaseFirst();
   await startRun;
 
   const queueEvents = sent.filter((item) => item.type === 'queue.accepted' || item.type === 'queue.consumed');
@@ -633,14 +608,12 @@ test('coding-agent host uses native steering/follow-up with durable queue identi
 
 test('coding-agent host cancellation validates exact correlation and emits one failed terminal frame', async () => {
   const sent = [];
-  let host;
-  let sampled = false;
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(MODEL_FACT, () => ({ hold: true }));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type === 'model.sample') sampled = true;
-  }, () => {});
+  }, () => {}, harness.options);
   const startRun = host.start(startFrame());
-  await waitFor(() => sampled);
+  await waitFor(() => harness.requests.length >= 1);
   assert.throws(() => host.cancel(cancelFrameValue({ correlationId: 'stale-turn' })), /correlation/);
   assert.throws(() => host.cancel(cancelFrameValue({ targetOperationId: 'stale-operation' })), /target/);
   host.cancel(cancelFrameValue());
@@ -655,7 +628,8 @@ test('coding-agent host cancellation validates exact correlation and emits one f
 test('coding-agent restore cancellation closes deterministically and rejects stale exact result', async () => {
   const sent = [];
   let finished = 0;
-  const host = new CodingAgentHost((outbound) => { sent.push(outbound); }, () => { finished += 1; });
+  const harness = nativeHostHarness(MODEL_FACT, () => ({ hold: true }));
+  const host = new CodingAgentHost((outbound) => { sent.push(outbound); }, () => { finished += 1; }, harness.options);
   const restored = restoreStateFor();
   const restoreRun = host.restore(frame('runtime.restore', 0, restored.invocation.invocation_id, {
     restore_sequence: 1,
@@ -722,12 +696,11 @@ test('coding-agent exact restore preserves inline, structured, result_ref, and e
 
   for (const [index, testCase] of cases.entries()) {
     const sent = [];
-    let host;
     let finished = 0;
-    host = new CodingAgentHost((outbound) => {
+    const harness = nativeHostHarness(MODEL_FACT, () => ({ text: `restored-${index}` }));
+    const host = new CodingAgentHost((outbound) => {
       sent.push(outbound);
-      if (outbound.type === 'model.sample') host.handleFrame(completionFor(outbound.payload.request, `restored-${index}`));
-    }, () => { finished += 1; });
+    }, () => { finished += 1; }, harness.options);
     const restored = restoreStateFor();
     await host.restore(frame('runtime.restore', 0, restored.invocation.invocation_id, {
       restore_sequence: 1,
@@ -746,8 +719,8 @@ test('coding-agent exact restore preserves inline, structured, result_ref, and e
     };
     assert.equal(host.handleFrame(frame(testCase.type, 2, restored.invocation.invocation_id, { result })), true);
     await waitFor(() => finished === 1);
-    const sample = sent.find((item) => item.type === 'model.sample');
-    const message = sample.payload.request.messages.at(-1);
+    const context = harness.requests[0].context;
+    const message = context.messages.at(-1);
     assert.equal(message.toolCallId, restored.invocation.tool_call_id);
     assert.equal(message.toolName, restored.invocation.canonical_tool_name);
     assert.deepEqual(message.details, testCase.expectedDetails);
@@ -784,12 +757,11 @@ test('coding-agent exact restore replays every persisted result with a stable co
 
   const replay = async (testCase) => {
     const sent = [];
-    let host;
     let finished = 0;
-    host = new CodingAgentHost((outbound) => {
+    const harness = nativeHostHarness(MODEL_FACT, () => ({ text: 'broker response' }));
+    const host = new CodingAgentHost((outbound) => {
       sent.push(outbound);
-      if (outbound.type === 'model.sample') host.handleFrame(completionFor(outbound.payload.request));
-    }, () => { finished += 1; });
+    }, () => { finished += 1; }, harness.options);
     const restored = restoreStateFor();
     await host.restore(frame('runtime.restore', 0, restored.invocation.invocation_id, {
       restore_sequence: 1,
@@ -826,19 +798,18 @@ test('coding-agent exact restore replays every persisted result with a stable co
 
 test('coding-agent host projects only the persisted Gateway tool and preserves result_ref on exact restore', async () => {
   const sent = [];
-  let host;
-  let sampleCount = 0;
   const tool = {
     name: 'workspace.read_file',
     description: 'Read an approved file',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
   };
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(MODEL_FACT, (call) => (
+    call === 1
+      ? { toolCalls: [{ id: 'call-read-1', name: 'workspace.read_file', arguments: {} }] }
+      : { text: 'broker response' }
+  ));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type === 'model.sample') {
-      sampleCount += 1;
-      host.handleFrame(sampleCount === 1 ? completionWithTool(outbound.payload.request) : completionFor(outbound.payload.request));
-    }
     if (outbound.type === 'tool.invoke') {
       const invocation = outbound.payload.invocation;
       host.handleFrame(frame('tool.result', 3, invocation.invocation_id, {
@@ -856,16 +827,17 @@ test('coding-agent host projects only the persisted Gateway tool and preserves r
         },
       }));
     }
-  }, () => {});
+  }, () => {}, harness.options);
 
   await host.start(startFrame([tool]));
   assert.deepEqual(host.getActiveToolNames(), ['workspace.read_file']);
   assert.equal(sent.filter((item) => item.type === 'tool.invoke').length, 1);
-  assert.equal(sampleCount, 2);
-  const modelSamplesBeforeRestore = sent.filter((item) => item.type === 'model.sample').length;
+  assert.equal(harness.requests.length, 2);
+  const nativeRequestsBeforeRestore = harness.requests.length;
   const toolInvokesBeforeRestore = sent.filter((item) => item.type === 'tool.invoke').length;
 
-  const restored = new CodingAgentHost((outbound) => { sent.push(outbound); }, () => {});
+  const restoredHarness = nativeHostHarness(MODEL_FACT, () => ({ text: 'restored response' }));
+  const restored = new CodingAgentHost((outbound) => { sent.push(outbound); }, () => {}, restoredHarness.options);
   const pending = {
     contract_kind: 'request',
     invocation_id: 'invocation-1',
@@ -947,10 +919,11 @@ test('coding-agent host projects only the persisted Gateway tool and preserves r
     },
   })), true);
   await new Promise((resolve) => setImmediate(resolve));
-  const restoredSamples = sent.filter((item) => item.type === 'model.sample').slice(modelSamplesBeforeRestore);
-  assert.equal(restoredSamples.length, 1, 'restore should continue once after the exact tool result');
-  assert.equal(restoredSamples[0].payload.request.messages.at(-1).role, 'toolResult');
-  assert.equal(restoredSamples[0].payload.request.messages.at(-1).details.result_ref.ref_id, 'artifact-1');
+  const restoredRequests = restoredHarness.requests;
+  assert.equal(restoredRequests.length, 1, 'restore should continue once after the exact tool result');
+  assert.equal(restoredRequests[0].context.messages.at(-1).role, 'toolResult');
+  assert.equal(restoredRequests[0].context.messages.at(-1).details.result_ref.ref_id, 'artifact-1');
+  assert.equal(nativeRequestsBeforeRestore, harness.requests.length, 'restore must not touch the original host');
   assert.equal(sent.filter((item) => item.type === 'tool.invoke').length, toolInvokesBeforeRestore, 'restore must not regenerate the tool call');
   restored.dispose();
   host.dispose();
@@ -979,18 +952,18 @@ test('explicit coding-agent selection fails closed without invoking Core when ad
 
 test('explicit coding-agent worker runs the real AgentSession composition for a no-tool Build turn', async (t) => {
   let completed = false;
-  let modelSamples = 0;
   let coreLikeToolInvokes = 0;
+  const provider = await startFakeOpenAIProvider({ replyFor: () => ({ text: 'broker response' }) });
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   server.on('connection', (socket) => {
     socket.on('message', (raw) => {
       const value = JSON.parse(raw.toString());
       if (value.type === 'runtime.handshake') {
         socket.send(JSON.stringify(handshakeAccepted()));
-        setTimeout(() => socket.send(JSON.stringify(startFrame())), 10);
-      } else if (value.type === 'model.sample') {
-        modelSamples += 1;
-        socket.send(JSON.stringify(completionFor(value.payload.request)));
+        setTimeout(() => {
+          socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+          socket.send(JSON.stringify(startFrame()));
+        }, 10);
       } else if (value.type === 'tool.invoke') {
         coreLikeToolInvokes += 1;
       } else if (value.type === 'turn.completed') {
@@ -1003,7 +976,7 @@ test('explicit coding-agent worker runs the real AgentSession composition for a 
   const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
     PI_SESSION_HOST: 'coding-agent',
   });
-  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); provider.server.close(); });
   await child.waitStatus((value) => value.type === 'ready');
   await new Promise((resolve, reject) => {
     const deadline = Date.now() + 4_000;
@@ -1014,7 +987,8 @@ test('explicit coding-agent worker runs the real AgentSession composition for a 
     };
     poll();
   });
-  assert.equal(modelSamples, 1);
+  assert.equal(provider.requests.length, 1, 'exactly one native provider request');
+  assert.equal(provider.requests[0].authorization, 'Bearer boundary-grant-secret');
   assert.equal(coreLikeToolInvokes, 0);
   child.stdin.write('{"type":"close"}\n');
   await once(child, 'exit');
@@ -1022,37 +996,43 @@ test('explicit coding-agent worker runs the real AgentSession composition for a 
 
 test('coding-agent worker reuses one session host across turns and rejects cross-session close/frame races', async (t) => {
   let completed = 0;
-  let secondRequest;
   let sentCrossSessionFrame = false;
+  let boundary;
+  const provider = await startFakeOpenAIProvider({
+    replyFor: () => {
+      if (!sentCrossSessionFrame) {
+        sentCrossSessionFrame = true;
+        boundary?.(startFrameValue({ sessionId: 'session-2', operationId: 'operation-other', turnId: 'turn-other', promptText: 'must not run' }));
+      }
+      return { text: 'first response' };
+    },
+  });
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   server.on('connection', (socket) => {
+    const send = (value) => socket.send(JSON.stringify(value));
+    boundary = send;
     socket.on('message', (raw) => {
       const value = JSON.parse(raw.toString());
       if (value.type === 'runtime.handshake') {
-        socket.send(JSON.stringify(handshakeAccepted()));
-        setTimeout(() => socket.send(JSON.stringify(startFrameValue({ promptText: 'first session prompt' }))), 10);
-      } else if (value.type === 'model.sample') {
-        if (value.payload.request.operation_id === 'operation-1' && !sentCrossSessionFrame) {
-          sentCrossSessionFrame = true;
-          socket.send(JSON.stringify(startFrameValue({ sessionId: 'session-2', operationId: 'operation-other', turnId: 'turn-other', promptText: 'must not run' })));
-        } else {
-          secondRequest = value.payload.request;
-        }
-        socket.send(JSON.stringify(completionFor(value.payload.request, 'first response')));
+        send(handshakeAccepted());
+        setTimeout(() => {
+          send(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`));
+          send(startFrameValue({ promptText: 'first session prompt' }));
+        }, 10);
       } else if (value.type === 'turn.completed') {
         completed += 1;
         if (completed === 1) {
-          socket.send(JSON.stringify(startFrameValue({ operationId: 'operation-2', turnId: 'turn-2', promptText: 'second session prompt' })));
+          send(startFrameValue({ operationId: 'operation-2', turnId: 'turn-2', promptText: 'second session prompt' }));
         } else if (completed === 2) {
-          socket.send(JSON.stringify(frameForSession('session-2', 'tool.result', 2, 'stale-invocation', {
+          send(frameForSession('session-2', 'tool.result', 2, 'stale-invocation', {
             result: {
               contract_kind: 'result', invocation_id: 'stale-invocation', tool_call_id: 'stale-call',
               operation_id: 'stale-operation', session_id: 'session-2', status: 'success',
               inline_text: 'stale', output: null, result_ref: null, completed_at: NOW,
             },
-          }, 'stale-operation')));
-          socket.send(JSON.stringify(frame('runtime.close_session', 3, 'turn-2', { reason: 'closed' }, 'close-operation')));
-          socket.send(JSON.stringify(frame('runtime.close_session', 4, 'session-1', { reason: 'closed' }, 'close-operation')));
+          }, 'stale-operation'));
+          send(frame('runtime.close_session', 3, 'turn-2', { reason: 'closed' }, 'close-operation'));
+          send(frame('runtime.close_session', 4, 'session-1', { reason: 'closed' }, 'close-operation'));
         }
       }
     });
@@ -1062,7 +1042,7 @@ test('coding-agent worker reuses one session host across turns and rejects cross
   const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
     PI_SESSION_HOST: 'coding-agent',
   });
-  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); provider.server.close(); });
   await child.waitStatus((value) => value.type === 'ready');
   await child.waitStatus((value) => value.type === 'rejected' && value.code === 'PI_RUNTIME_TURN_BUSY');
   await child.waitStatus((value) => value.type === 'rejected' && value.code === 'PI_RUNTIME_SESSION_FRAME_REJECTED');
@@ -1070,10 +1050,11 @@ test('coding-agent worker reuses one session host across turns and rejects cross
   child.stdin.write('{"type":"close"}\n');
   await child.waitStatus((value) => value.type === 'stopped');
   assert.equal(completed, 2);
-  assert.ok(secondRequest);
-  assert.ok(JSON.stringify(secondRequest.messages).includes('first session prompt'));
-  assert.ok(JSON.stringify(secondRequest.messages).includes('first response'));
-  assert.ok(JSON.stringify(secondRequest.messages).includes('second session prompt'));
+  assert.equal(provider.requests.length, 2);
+  const secondRequestBody = provider.requests[1].body;
+  assert.ok(secondRequestBody.includes('first session prompt'));
+  assert.ok(secondRequestBody.includes('first response'));
+  assert.ok(secondRequestBody.includes('second session prompt'));
   await once(child, 'exit');
 });
 
@@ -1081,7 +1062,9 @@ test('coding-agent worker disposes session hosts on disconnect before reconnecti
   let connections = 0;
   let firstCompleted = false;
   let secondCompleted = false;
-  let secondRequest;
+  const provider = await startFakeOpenAIProvider({
+    replyFor: (call) => ({ text: call <= 1 ? 'first response' : 'second response' }),
+  });
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   server.on('connection', (socket) => {
     connections += 1;
@@ -1090,14 +1073,14 @@ test('coding-agent worker disposes session hosts on disconnect before reconnecti
       const value = JSON.parse(raw.toString());
       if (value.type === 'runtime.handshake') {
         socket.send(JSON.stringify(handshakeAccepted()));
-        if (connection === 1) {
-          setTimeout(() => socket.send(JSON.stringify(startFrameValue({ promptText: 'before disconnect' }))), 10);
-        } else {
-          setTimeout(() => socket.send(JSON.stringify(startFrameValue({ operationId: 'operation-after-disconnect', turnId: 'turn-after-disconnect', promptText: 'after disconnect' }))), 60);
-        }
-      } else if (value.type === 'model.sample') {
-        if (connection === 2) secondRequest = value.payload.request;
-        socket.send(JSON.stringify(completionFor(value.payload.request, connection === 1 ? 'first response' : 'second response')));
+        setTimeout(() => {
+          socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+          if (connection === 1) {
+            socket.send(JSON.stringify(startFrameValue({ promptText: 'before disconnect' })));
+          } else {
+            socket.send(JSON.stringify(startFrameValue({ operationId: 'operation-after-disconnect', turnId: 'turn-after-disconnect', promptText: 'after disconnect' })));
+          }
+        }, connection === 1 ? 10 : 60);
       } else if (value.type === 'turn.completed') {
         if (connection === 1) {
           firstCompleted = true;
@@ -1113,36 +1096,44 @@ test('coding-agent worker disposes session hosts on disconnect before reconnecti
   const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
     PI_SESSION_HOST: 'coding-agent',
   });
-  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); provider.server.close(); });
   await child.waitStatus((value) => value.type === 'ready');
   await waitFor(() => firstCompleted && secondCompleted, 6_000);
-  assert.ok(secondRequest);
-  assert.ok(!JSON.stringify(secondRequest.messages).includes('before disconnect'));
-  assert.ok(JSON.stringify(secondRequest.messages).includes('after disconnect'));
+  assert.equal(provider.requests.length, 2);
+  assert.ok(!provider.requests[1].body.includes('before disconnect'));
+  assert.ok(provider.requests[1].body.includes('after disconnect'));
   child.stdin.write('{"type":"close"}\n');
   await child.waitStatus((value) => value.type === 'stopped');
   await once(child, 'exit');
 });
 
 test('coding-agent worker cancellation emits one failed terminal frame without completion', async (t) => {
-  let sampled = false;
   let failed = false;
   let completed = false;
+  let boundary;
+  const provider = await startFakeOpenAIProvider({
+    replyFor: () => {
+      boundary?.(frame('runtime.cancel', 1, 'turn-1', {
+        cancel: {
+          contract_kind: 'command', operation_id: 'cancel-operation-1', session_id: 'session-1',
+          target_operation_id: 'operation-1', reason: 'user', idempotency_key: 'cancel:cancel-operation-1', requested_at: NOW,
+        },
+      }, 'cancel-operation-1'));
+      return { hold: true };
+    },
+  });
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   server.on('connection', (socket) => {
+    const send = (value) => socket.send(JSON.stringify(value));
+    boundary = send;
     socket.on('message', (raw) => {
       const value = JSON.parse(raw.toString());
       if (value.type === 'runtime.handshake') {
-        socket.send(JSON.stringify(handshakeAccepted()));
-        setTimeout(() => socket.send(JSON.stringify(startFrame())), 10);
-      } else if (value.type === 'model.sample' && !sampled) {
-        sampled = true;
-        socket.send(JSON.stringify(frame('runtime.cancel', 1, 'turn-1', {
-          cancel: {
-            contract_kind: 'command', operation_id: 'cancel-operation-1', session_id: 'session-1',
-            target_operation_id: 'operation-1', reason: 'user', idempotency_key: 'cancel:cancel-operation-1', requested_at: NOW,
-          },
-        }, 'cancel-operation-1')));
+        send(handshakeAccepted());
+        setTimeout(() => {
+          send(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`));
+          send(startFrame());
+        }, 10);
       } else if (value.type === 'turn.failed') {
         failed = true;
       } else if (value.type === 'turn.completed') {
@@ -1155,10 +1146,10 @@ test('coding-agent worker cancellation emits one failed terminal frame without c
   const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
     PI_SESSION_HOST: 'coding-agent',
   });
-  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); provider.server.close(); });
   await child.waitStatus((value) => value.type === 'ready');
   await waitFor(() => failed, 4_000);
-  assert.equal(sampled, true);
+  assert.equal(provider.requests.length, 1);
   assert.equal(completed, false);
   child.stdin.write('{"type":"close"}\n');
   await child.waitStatus((value) => value.type === 'stopped');
@@ -1172,18 +1163,24 @@ test('coding-agent worker executes one live projected Gateway read through the P
     parameters: { type: 'object', properties: {}, additionalProperties: false },
   };
   let completed = false;
-  let modelSamples = 0;
   const invocations = [];
+  const provider = await startFakeOpenAIProvider({
+    replyFor: (call) => (
+      call === 1
+        ? { toolCalls: [{ id: 'call-read-1', name: 'workspace.read_file', arguments: {} }] }
+        : { text: 'live read complete' }
+    ),
+  });
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   server.on('connection', (socket) => {
     socket.on('message', (raw) => {
       const value = JSON.parse(raw.toString());
       if (value.type === 'runtime.handshake') {
         socket.send(JSON.stringify(handshakeAccepted()));
-        setTimeout(() => socket.send(JSON.stringify(startFrame([tool]))), 10);
-      } else if (value.type === 'model.sample') {
-        modelSamples += 1;
-        socket.send(JSON.stringify(modelSamples === 1 ? completionWithTool(value.payload.request) : completionFor(value.payload.request, 'live read complete')));
+        setTimeout(() => {
+          socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+          socket.send(JSON.stringify(startFrame([tool])));
+        }, 10);
       } else if (value.type === 'tool.invoke') {
         const invocation = value.payload.invocation;
         invocations.push(invocation);
@@ -1211,10 +1208,10 @@ test('coding-agent worker executes one live projected Gateway read through the P
   const child = spawnHostWorker(`ws://127.0.0.1:${address.port}/internal/agent-runtime/ws/runtime-coding-agent-test/process-coding-agent-test`, {
     PI_SESSION_HOST: 'coding-agent',
   });
-  t.after(() => { if (!child.killed) child.kill(); server.close(); });
+  t.after(() => { if (!child.killed) child.kill(); server.close(); provider.server.close(); });
   await child.waitStatus((value) => value.type === 'ready');
   await waitFor(() => completed, 4_000);
-  assert.equal(modelSamples, 2);
+  assert.equal(provider.requests.length, 2);
   assert.equal(invocations.length, 1);
   assert.equal(invocations[0].canonical_tool_name, 'workspace.read_file');
   child.stdin.write('{"type":"close"}\n');
@@ -1222,12 +1219,10 @@ test('coding-agent worker executes one live projected Gateway read through the P
 });
 
 test('coding-agent host close is idempotent for disconnect-style shutdown', async () => {
-  let sampled = false;
-  const host = new CodingAgentHost((outbound) => {
-    if (outbound.type === 'model.sample') sampled = true;
-  }, () => {});
+  const harness = nativeHostHarness(MODEL_FACT, () => ({ hold: true }));
+  const host = new CodingAgentHost((outbound) => {}, () => {}, harness.options);
   const startRun = host.start(startFrame());
-  await waitFor(() => sampled);
+  await waitFor(() => harness.requests.length >= 1);
   await Promise.all([host.close(), host.close()]);
   await assert.rejects(startRun);
   host.dispose();
@@ -1236,19 +1231,20 @@ test('coding-agent host close is idempotent for disconnect-style shutdown', asyn
 
 test('coding-agent host surfaces outbound transport rejection and never reports completed', async () => {
   const sent = [];
-  let sampled = false;
+  let modelFrameEmitted = false;
+  const harness = nativeHostHarness(MODEL_FACT, () => ({ hold: true }));
   const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type === 'model.sample') {
-      sampled = true;
-      return Promise.reject(new Error('transport unavailable'));
-    }
-    return undefined;
-  }, () => {});
+    if (outbound.type === 'model.sample') modelFrameEmitted = true;
+    // Every emitted frame (turn lifecycle, session state) rejects like a
+    // dead transport; the turn must still fail closed without completing.
+    return Promise.reject(new Error('transport unavailable'));
+  }, () => {}, harness.options);
   const startRun = host.start(startFrame());
   const startFailure = assert.rejects(startRun);
-  await waitFor(() => sampled);
   await startFailure;
+  assert.equal(harness.requests.length, 0);
+  assert.equal(modelFrameEmitted, false);
   assert.equal(sent.some((item) => item.type === 'turn.completed'), false);
   assert.equal(sent.filter((item) => item.type === 'turn.failed').length, 1);
   await host.close();

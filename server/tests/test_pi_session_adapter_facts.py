@@ -4,6 +4,25 @@ import json
 from pathlib import Path
 
 import pytest
+
+
+class _FakeCloudProviderRepository:
+    """Grant assembly source: stable non-secret test credentials only."""
+
+    def get(self, provider_id: str) -> dict[str, object]:
+        return {
+            "api_key": "facts-test-grant-secret",
+            "base_url": "http://127.0.0.1:9/v1",
+            "interface_format": "openai",
+        }
+
+
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
 from agent_runtime.contracts import RuntimeCapabilities, RuntimeIdentity
 from agent_runtime.pi_provider import PiRuntimeProvider, PiRuntimeSelectionError
 from agent_runtime.protocol import decode_frame
@@ -133,6 +152,8 @@ async def test_create_session_compiles_facts_and_provider_accepts_coding_agent_t
 
     repository, registry, provider = _provider(service)
     handle = await provider.start_turn(session.id, "read the workspace")
+    grant_frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    assert grant_frame.type.value == "model.grant"
     frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     marker = next(
         tool["__pi_runtime_adapter_facts__"]

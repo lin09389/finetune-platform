@@ -726,7 +726,7 @@ def test_golden_fixture_covers_all_frame_types() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     accepted_types = {frame["type"] for frame in fixture["accepted_frames"]}
     assert accepted_types == FRAME_TYPES
-    assert len(fixture["accepted_frames"]) == 29
+    assert len(fixture["accepted_frames"]) == 30
 
 
 def test_nan_text_in_prompt_is_accepted() -> None:

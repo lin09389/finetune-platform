@@ -4,6 +4,25 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+
+
+class _FakeCloudProviderRepository:
+    """Grant assembly source: stable non-secret test credentials only."""
+
+    def get(self, provider_id: str) -> dict[str, object]:
+        return {
+            "api_key": "recovery-test-grant-secret",
+            "base_url": "http://127.0.0.1:9/v1",
+            "interface_format": "openai",
+        }
+
+
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
 from agent_runtime.contracts import (
     PiSessionStateEvent,
     PlatformSessionState,
@@ -479,6 +498,7 @@ async def test_recovery_rebuilds_nonempty_workspace_manifest_for_private_restore
     )
     handle = await provider_a.start_turn("session-1", "Read the trusted context.")
     registry_a.require("runtime-a").connection.pop_outbound(0.1)
+    registry_a.require("runtime-a").connection.pop_outbound(0.1)
     persisted_session = sessions.get_session("session-1")
     assert persisted_session is not None
     manifest = build_trusted_resource_manifest(persisted_session)
@@ -512,10 +532,12 @@ async def test_recovery_rebuilds_nonempty_workspace_manifest_for_private_restore
         repository.list_journal("session-1"),
         repository.list_snapshots("session-1"),
     )
+    grant_raw = registry_b.require("runtime-b").connection.pop_outbound(0.1)
     restored = registry_b.require("runtime-b").connection.pop_outbound(0.1)
     assert restored is not None
     from agent_runtime.protocol import decode_frame
 
+    assert decode_frame(grant_raw).type.value == "model.grant"
     frame = decode_frame(restored)
     adapter_facts = frame.payload.adapter_facts
     assert adapter_facts is not None
@@ -559,6 +581,7 @@ async def test_workspace_manifest_drift_needs_manual_review_without_runtime_rest
         session_repository=sessions,
     )
     handle = await provider_a.start_turn("session-1", "Read the trusted context.")
+    registry_a.require("runtime-a").connection.pop_outbound(0.1)
     registry_a.require("runtime-a").connection.pop_outbound(0.1)
     persisted_session = sessions.get_session("session-1")
     assert persisted_session is not None

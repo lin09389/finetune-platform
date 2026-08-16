@@ -8,9 +8,56 @@ const { spawn } = require('node:child_process');
 const test = require('node:test');
 const { WebSocketServer } = require('ws');
 
+const { PI_RUNTIME_ADAPTER_FACTS_KEY } = require('../pi-runtime/dist/coding-agent-host');
+const { grantFrameFor, startFakeOpenAIProvider } = require('./pi-native-model-helpers');
+
 const repoRoot = path.resolve(__dirname, '..', '..');
 const workerPath = path.join(repoRoot, 'electron', 'pi-runtime', 'dist', 'worker.js');
 const TOKEN = 'pi-worker-test-process-token';
+
+const MODEL_FACT = {
+  schemaVersion: 'platform.model.v1',
+  provider: 'python-provider',
+  modelId: 'persisted-model',
+  api: 'openai-completions',
+  name: 'Persisted model',
+  reasoning: false,
+  input: ['text'],
+  contextWindow: 4096,
+  maxTokens: 512,
+};
+
+/** Adapter-facts marker tool matching the model.grant fixture identity. */
+function codingAgentFactsTool() {
+  return {
+    [PI_RUNTIME_ADAPTER_FACTS_KEY]: {
+      schemaVersion: 'platform.agent-session-facts.v1',
+      host: 'coding-agent',
+      model: MODEL_FACT,
+      workspace: { workspaceId: 'workspace-1' },
+      approval: { policyVersion: 'approval.v1' },
+      resources: { schemaVersion: 'platform.resource-manifest.v1', resources: [] },
+    },
+  };
+}
+
+function acceptedHandshake() {
+  return {
+    type: 'runtime.handshake.accepted',
+    schema_version: 'agent.pi.runtime.handshake.v1',
+    runtime_instance_id: 'runtime-worker-test',
+    process_binding_id: 'process-worker-test',
+    protocol_version: 'agent.pi.runtime.v1',
+    capabilities: {
+      protocol_version: 'agent.pi.runtime.v1',
+      tool_execution: 'sequential',
+      supports_steering: true,
+      supports_followup: true,
+      supports_approval_resume: true,
+      supports_snapshots: true,
+    },
+  };
+}
 
 function minimalEnvironment(url, extra = {}) {
   return {
@@ -135,35 +182,6 @@ function heartbeatMessage(sequence = 0) {
   };
 }
 
-function modelSampleMessage() {
-  return {
-    schema_version: 'agent.pi.runtime.v1',
-    frame_id: 'sample-frame-1',
-    correlation_id: 'request-1',
-    session_id: 'session-1',
-    operation_id: 'operation-1',
-    sequence: 0,
-    type: 'model.sample',
-    sent_at: '2026-08-02T04:00:00Z',
-    payload: {
-      request: {
-        contract_kind: 'request',
-        request_id: 'request-1',
-        operation_id: 'operation-1',
-        session_id: 'session-1',
-        turn_id: 'turn-1',
-        model_ref: 'pi-model-ref-is-not-authority',
-        messages: [{ role: 'user', content: 'hello' }],
-        tools: [],
-        idempotency_key: 'idempotency-1',
-        sequence: 0,
-        attempt: 1,
-        requested_at: '2026-08-02T04:00:00Z',
-      },
-    },
-  };
-}
-
 test('compiled Pi worker registers, heartbeats, reconnects, and closes without token leakage', async (t) => {
   let connectionCount = 0;
   let heartbeatCount = 0;
@@ -222,86 +240,53 @@ test('compiled Pi worker registers, heartbeats, reconnects, and closes without t
   assert.doesNotMatch(output.errorOutput, new RegExp(TOKEN));
 });
 
-test('compiled worker runs a real no-tool Pi Build turn through the model broker', async (t) => {
+test('compiled worker runs a real no-tool Pi Build turn through the native model grant', async (t) => {
   let handshakeAccepted = false;
-  let modelSample;
   let completed = false;
   let toolInvokeCount = 0;
+  let modelSampleSeen = false;
   const lifecycleTypes = [];
+  const provider = await startFakeOpenAIProvider({ replyFor: () => ({ text: 'hello from broker' }) });
   const { server, url } = await localServer((socket) => {
     socket.on('message', (message) => {
       const value = JSON.parse(message.toString());
       if (value.type === 'runtime.handshake') {
         handshakeAccepted = true;
-        socket.send(JSON.stringify({
-          type: 'runtime.handshake.accepted',
-          schema_version: 'agent.pi.runtime.handshake.v1',
-          runtime_instance_id: 'runtime-worker-test',
-          process_binding_id: 'process-worker-test',
-          protocol_version: 'agent.pi.runtime.v1',
-          capabilities: {
-            protocol_version: 'agent.pi.runtime.v1',
-            tool_execution: 'sequential',
-            supports_steering: true,
-            supports_followup: true,
-            supports_approval_resume: true,
-            supports_snapshots: true,
-          },
-        }));
-        setTimeout(() => socket.send(JSON.stringify({
-          schema_version: 'agent.pi.runtime.v1',
-          frame_id: 'start-frame-1',
-          correlation_id: 'operation-1',
-          session_id: 'session-1',
-          operation_id: 'operation-1',
-          sequence: 0,
-          type: 'runtime.start_turn',
-          sent_at: '2026-08-02T04:00:00Z',
-          payload: {
-            turn: {
-              contract_kind: 'command',
-              operation_id: 'operation-1',
-              session_id: 'session-1',
-              turn_id: 'turn-1',
-              idempotency_key: 'idempotency-1',
-              prompt_text: 'respond briefly',
-              sequence: 0,
-              attempt: 1,
-              requested_at: '2026-08-02T04:00:00Z',
-              model_ref: 'server-authoritative-model',
-              system_prompt: 'You are a bounded Build agent.',
-              tools: [],
+        socket.send(JSON.stringify(acceptedHandshake()));
+        setTimeout(() => {
+          // The session-scoped model grant must precede runtime.start_turn so
+          // the coding-agent host can correlate it with the adapter facts.
+          socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+          socket.send(JSON.stringify({
+            schema_version: 'agent.pi.runtime.v1',
+            frame_id: 'start-frame-1',
+            correlation_id: 'operation-1',
+            session_id: 'session-1',
+            operation_id: 'operation-1',
+            sequence: 0,
+            type: 'runtime.start_turn',
+            sent_at: '2026-08-02T04:00:00Z',
+            payload: {
+              turn: {
+                contract_kind: 'command',
+                operation_id: 'operation-1',
+                session_id: 'session-1',
+                turn_id: 'turn-1',
+                idempotency_key: 'idempotency-1',
+                prompt_text: 'respond briefly',
+                sequence: 0,
+                attempt: 1,
+                requested_at: '2026-08-02T04:00:00Z',
+                model_ref: 'server-authoritative-model',
+                system_prompt: 'You are a bounded Build agent.',
+                tools: [codingAgentFactsTool()],
+              },
             },
-          },
-        })), 10);
+          }));
+        }, 10);
         return;
       }
-      if (value.type === 'model.sample') {
-        modelSample = value;
-        const request = value.payload.request;
-        socket.send(JSON.stringify({
-          schema_version: 'agent.pi.runtime.v1',
-          frame_id: 'broker-completion-1',
-          correlation_id: request.request_id,
-          session_id: request.session_id,
-          operation_id: request.operation_id,
-          sequence: 1,
-          type: 'model.completion',
-          sent_at: '2026-08-02T04:00:01Z',
-          payload: {
-            completion: {
-              contract_kind: 'result',
-              request_id: request.request_id,
-              operation_id: request.operation_id,
-              session_id: request.session_id,
-              stop_reason: 'stop',
-              assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'hello from broker' }] },
-              completed_at: '2026-08-02T04:00:01Z',
-            },
-          },
-        }));
-        return;
-      }
+      if (value.type === 'model.sample') modelSampleSeen = true;
       if (value.type === 'tool.invoke') toolInvokeCount += 1;
       if (value.type === 'message.started' || value.type === 'message.completed' || value.type === 'turn.completed') {
         lifecycleTypes.push(value.type);
@@ -309,8 +294,8 @@ test('compiled worker runs a real no-tool Pi Build turn through the model broker
       if (value.type === 'turn.completed') completed = true;
     });
   });
-  t.after(() => server.close());
-  const child = spawnWorker(url);
+  t.after(() => { server.close(); provider.server.close(); });
+  const child = spawnWorker(url, { PI_SESSION_HOST: 'coding-agent' });
   t.after(() => { if (!child.killed) child.kill(); });
   await child.__status((status) => status.type === 'ready');
 
@@ -322,7 +307,7 @@ test('compiled worker runs a real no-tool Pi Build turn through the model broker
         return;
       }
       if (Date.now() >= deadline) {
-        reject(new Error(`Pi turn timeout handshake=${handshakeAccepted} sample=${JSON.stringify(modelSample)} statuses=${JSON.stringify(child.__output().statuses)} stderr=${child.__output().errorOutput}`));
+        reject(new Error(`Pi turn timeout handshake=${handshakeAccepted} providerRequests=${provider.requests.length} statuses=${JSON.stringify(child.__output().statuses)} stderr=${child.__output().errorOutput}`));
         return;
       }
       setTimeout(poll, 10);
@@ -330,7 +315,11 @@ test('compiled worker runs a real no-tool Pi Build turn through the model broker
     poll();
   });
   assert.equal(handshakeAccepted, true);
-  assert.equal(modelSample.payload.request.tools.length, 0);
+  assert.equal(modelSampleSeen, false, 'the native model path must never emit model.sample frames');
+  assert.equal(provider.requests.length, 1);
+  assert.equal(provider.requests[0].authorization, 'Bearer boundary-grant-secret');
+  const requestBody = JSON.parse(provider.requests[0].body);
+  assert.equal((requestBody.tools || []).length, 0, 'the no-tool turn carries no tool surface to the provider');
   assert.equal(toolInvokeCount, 0);
   assert.ok(lifecycleTypes.indexOf('message.completed') >= 0);
   assert.ok(lifecycleTypes.indexOf('message.completed') < lifecycleTypes.indexOf('turn.completed'));
@@ -339,121 +328,66 @@ test('compiled worker runs a real no-tool Pi Build turn through the model broker
 });
 
 test('real Pi Agent routes a projected read tool through the Python RPC boundary', async (t) => {
-  let sampleCount = 0;
   let invocation;
   let completed = false;
+  let modelSampleSeen = false;
+  const provider = await startFakeOpenAIProvider({
+    replyFor: (call) => (
+      call === 1
+        ? { toolCalls: [{ id: 'read-call-1', name: 'workspace.read_file', arguments: { file_path: '/workspace/README.md' } }] }
+        : { text: 'README summary' }
+    ),
+  });
   const { server, url } = await localServer((socket) => {
     socket.on('message', (message) => {
       const value = JSON.parse(message.toString());
       if (value.type === 'runtime.handshake') {
-        socket.send(JSON.stringify({
-          type: 'runtime.handshake.accepted',
-          schema_version: 'agent.pi.runtime.handshake.v1',
-          runtime_instance_id: 'runtime-worker-test',
-          process_binding_id: 'process-worker-test',
-          protocol_version: 'agent.pi.runtime.v1',
-          capabilities: {
-            protocol_version: 'agent.pi.runtime.v1',
-            tool_execution: 'sequential',
-            supports_steering: true,
-            supports_followup: true,
-            supports_approval_resume: true,
-            supports_snapshots: true,
-          },
-        }));
-        setTimeout(() => socket.send(JSON.stringify({
-          schema_version: 'agent.pi.runtime.v1',
-          frame_id: 'start-read-frame',
-          correlation_id: 'read-operation',
-          session_id: 'read-session',
-          operation_id: 'read-operation',
-          sequence: 0,
-          type: 'runtime.start_turn',
-          sent_at: '2026-08-02T04:00:00Z',
-          payload: {
-            turn: {
-              contract_kind: 'command',
-              operation_id: 'read-operation',
-              session_id: 'read-session',
-              turn_id: 'read-turn',
-              idempotency_key: 'read-start-key',
-              prompt_text: 'Read the README and summarize it.',
-              sequence: 0,
-              attempt: 1,
-              requested_at: '2026-08-02T04:00:00Z',
-              model_ref: 'server-authoritative-model',
-              system_prompt: 'Use only the projected canonical read tool.',
-              tools: [{
-                name: 'workspace.read_file',
-                description: 'Read one workspace file.',
-                parameters: {
-                  type: 'object',
-                  properties: { file_path: { type: 'string' } },
-                  required: ['file_path'],
-                  additionalProperties: false,
-                },
-              }],
+        socket.send(JSON.stringify(acceptedHandshake()));
+        setTimeout(() => {
+          socket.send(JSON.stringify(grantFrameFor('read-session', `http://127.0.0.1:${provider.port}/v1`)));
+          socket.send(JSON.stringify({
+            schema_version: 'agent.pi.runtime.v1',
+            frame_id: 'start-read-frame',
+            correlation_id: 'read-operation',
+            session_id: 'read-session',
+            operation_id: 'read-operation',
+            sequence: 0,
+            type: 'runtime.start_turn',
+            sent_at: '2026-08-02T04:00:00Z',
+            payload: {
+              turn: {
+                contract_kind: 'command',
+                operation_id: 'read-operation',
+                session_id: 'read-session',
+                turn_id: 'read-turn',
+                idempotency_key: 'read-start-key',
+                prompt_text: 'Read the README and summarize it.',
+                sequence: 0,
+                attempt: 1,
+                requested_at: '2026-08-02T04:00:00Z',
+                model_ref: 'server-authoritative-model',
+                system_prompt: 'Use only the projected canonical read tool.',
+                tools: [
+                  codingAgentFactsTool(),
+                  {
+                    name: 'workspace.read_file',
+                    description: 'Read one workspace file.',
+                    parameters: {
+                      type: 'object',
+                      properties: { file_path: { type: 'string' } },
+                      required: ['file_path'],
+                      additionalProperties: false,
+                    },
+                  },
+                ],
+              },
             },
-          },
-        })), 10);
+          }));
+        }, 10);
         return;
       }
       if (value.type === 'model.sample') {
-        sampleCount += 1;
-        const request = value.payload.request;
-        if (sampleCount === 1) {
-          socket.send(JSON.stringify({
-            schema_version: 'agent.pi.runtime.v1',
-            frame_id: 'read-tool-call-completion',
-            correlation_id: request.request_id,
-            session_id: request.session_id,
-            operation_id: request.operation_id,
-            sequence: 1,
-            type: 'model.completion',
-            sent_at: '2026-08-02T04:00:01Z',
-            payload: {
-              completion: {
-                contract_kind: 'result',
-                request_id: request.request_id,
-                operation_id: request.operation_id,
-                session_id: request.session_id,
-                stop_reason: 'toolUse',
-                assistant_message: {
-                  role: 'assistant',
-                  content: [{
-                    type: 'toolCall',
-                    id: 'read-call-1',
-                    name: 'workspace.read_file',
-                    arguments: { file_path: '/workspace/README.md' },
-                  }],
-                },
-                completed_at: '2026-08-02T04:00:01Z',
-              },
-            },
-          }));
-        } else {
-          socket.send(JSON.stringify({
-            schema_version: 'agent.pi.runtime.v1',
-            frame_id: 'read-final-completion',
-            correlation_id: request.request_id,
-            session_id: request.session_id,
-            operation_id: request.operation_id,
-            sequence: 1,
-            type: 'model.completion',
-            sent_at: '2026-08-02T04:00:02Z',
-            payload: {
-              completion: {
-                contract_kind: 'result',
-                request_id: request.request_id,
-                operation_id: request.operation_id,
-                session_id: request.session_id,
-                stop_reason: 'stop',
-                assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'README summary' }] },
-                completed_at: '2026-08-02T04:00:02Z',
-              },
-            },
-          }));
-        }
+        modelSampleSeen = true;
         return;
       }
       if (value.type === 'tool.invoke') {
@@ -489,8 +423,8 @@ test('real Pi Agent routes a projected read tool through the Python RPC boundary
       if (value.type === 'turn.completed') completed = true;
     });
   });
-  t.after(() => server.close());
-  const child = spawnWorker(url);
+  t.after(() => { server.close(); provider.server.close(); });
+  const child = spawnWorker(url, { PI_SESSION_HOST: 'coding-agent' });
   t.after(() => { if (!child.killed) child.kill(); });
   await child.__status((status) => status.type === 'ready');
   await new Promise((resolve, reject) => {
@@ -501,14 +435,16 @@ test('real Pi Agent routes a projected read tool through the Python RPC boundary
         return;
       }
       if (Date.now() >= deadline) {
-        reject(new Error(`read tool turn timeout samples=${sampleCount} invocation=${JSON.stringify(invocation)}`));
+        reject(new Error(`read tool turn timeout providerRequests=${provider.requests.length} invocation=${JSON.stringify(invocation)}`));
         return;
       }
       setTimeout(poll, 10);
     };
     poll();
   });
-  assert.equal(sampleCount, 2);
+  assert.equal(modelSampleSeen, false, 'the native model path must never emit model.sample frames');
+  assert.equal(provider.requests.length, 2);
+  assert.equal(provider.requests[0].authorization, 'Bearer boundary-grant-secret');
   assert.equal(invocation.canonical_tool_name, 'workspace.read_file');
   assert.equal(invocation.arguments.file_path, '/workspace/README.md');
   assert.doesNotMatch(JSON.stringify(invocation), /[A-Za-z]:[\\/]|\\\\|provider-secret|authorization/i);
@@ -517,11 +453,11 @@ test('real Pi Agent routes a projected read tool through the Python RPC boundary
 });
 
 test('worker restores an approved mutation exactly and continues without regenerating the tool call', async (t) => {
-  let sampleCount = 0;
   let toolInvokeCount = 0;
   let completed = false;
-  let restoredRequest;
+  let modelSampleSeen = false;
   const now = '2026-08-02T04:00:00Z';
+  const provider = await startFakeOpenAIProvider({ replyFor: () => ({ text: 'approved write completed' }) });
   const invocation = {
     contract_kind: 'request',
     invocation_id: 'restore-invocation-1',
@@ -576,7 +512,7 @@ test('worker restores an approved mutation exactly and continues without regener
             }],
           },
         ],
-        tools: [tool],
+        tools: [codingAgentFactsTool(), tool],
         pending_invocation: invocation,
       },
     },
@@ -635,24 +571,13 @@ test('worker restores an approved mutation exactly and continues without regener
     socket.on('message', (message) => {
       const value = JSON.parse(message.toString());
       if (value.type === 'runtime.handshake') {
-        socket.send(JSON.stringify({
-          type: 'runtime.handshake.accepted',
-          schema_version: 'agent.pi.runtime.handshake.v1',
-          runtime_instance_id: 'runtime-worker-test',
-          process_binding_id: 'process-worker-test',
-          protocol_version: 'agent.pi.runtime.v1',
-          capabilities: {
-            protocol_version: 'agent.pi.runtime.v1',
-            tool_execution: 'sequential',
-            supports_steering: true,
-            supports_followup: true,
-            supports_approval_resume: true,
-            supports_snapshots: true,
-          },
-        }));
+        socket.send(JSON.stringify(acceptedHandshake()));
         // Deliberately send all commands back-to-back. The worker must not
-        // drop the result while the asynchronous Pi host is restoring.
+        // drop the result while the asynchronous Pi host is restoring. The
+        // grant must lead the batch: the restored session initializes the
+        // native model runtime from it.
         setTimeout(() => {
+          socket.send(JSON.stringify(grantFrameFor('restore-session', `http://127.0.0.1:${provider.port}/v1`)));
           socket.send(JSON.stringify(restore));
           socket.send(JSON.stringify(resolution));
           socket.send(JSON.stringify(result));
@@ -664,39 +589,14 @@ test('worker restores an approved mutation exactly and continues without regener
         return;
       }
       if (value.type === 'model.sample') {
-        sampleCount += 1;
-        restoredRequest = value.payload.request;
-        socket.send(JSON.stringify({
-          schema_version: 'agent.pi.runtime.v1',
-          frame_id: 'restored-final-completion',
-          correlation_id: restoredRequest.request_id,
-          session_id: restoredRequest.session_id,
-          operation_id: restoredRequest.operation_id,
-          sequence: 13,
-          type: 'model.completion',
-          sent_at: now,
-          payload: {
-            completion: {
-              contract_kind: 'result',
-              request_id: restoredRequest.request_id,
-              operation_id: restoredRequest.operation_id,
-              session_id: restoredRequest.session_id,
-              stop_reason: 'stop',
-              assistant_message: {
-                role: 'assistant',
-                content: [{ type: 'text', text: 'approved write completed' }],
-              },
-              completed_at: now,
-            },
-          },
-        }));
+        modelSampleSeen = true;
         return;
       }
       if (value.type === 'turn.completed') completed = true;
     });
   });
-  t.after(() => server.close());
-  const child = spawnWorker(url);
+  t.after(() => { server.close(); provider.server.close(); });
+  const child = spawnWorker(url, { PI_SESSION_HOST: 'coding-agent' });
   t.after(() => { if (!child.killed) child.kill(); });
   await child.__status((status) => status.type === 'ready');
   await new Promise((resolve, reject) => {
@@ -704,17 +604,20 @@ test('worker restores an approved mutation exactly and continues without regener
     const poll = () => {
       if (completed) return resolve();
       if (Date.now() >= deadline) {
-        return reject(new Error(`restore timeout samples=${sampleCount} request=${JSON.stringify(restoredRequest)} statuses=${JSON.stringify(child.__output().statuses)} stderr=${child.__output().errorOutput}`));
+        return reject(new Error(`restore timeout providerRequests=${provider.requests.length} statuses=${JSON.stringify(child.__output().statuses)} stderr=${child.__output().errorOutput}`));
       }
       setTimeout(poll, 10);
     };
     poll();
   });
-  assert.equal(sampleCount, 1);
+  assert.equal(modelSampleSeen, false, 'the native model path must never emit model.sample frames');
+  assert.equal(provider.requests.length, 1);
+  assert.equal(provider.requests[0].authorization, 'Bearer boundary-grant-secret');
   assert.equal(toolInvokeCount, 0);
-  assert.ok(restoredRequest.messages.some((message) => (
-    message.role === 'toolResult' && message.toolCallId === invocation.tool_call_id
-  )));
+  const restoredMessages = JSON.parse(provider.requests[0].body).messages;
+  assert.ok(restoredMessages.some((message) => (
+    message.role === 'tool' && message.tool_call_id === invocation.tool_call_id
+  )), 'the continuation must replay the exact persisted tool result');
   child.stdin.write('{"type":"close"}\n');
   await once(child, 'exit');
 });

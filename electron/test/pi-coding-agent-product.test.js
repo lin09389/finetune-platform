@@ -1,16 +1,17 @@
 'use strict';
 
 /**
- * Task 16C Node product acceptance for the Pi Coding Agent SDK host.
+ * Task 16C/16F Node product acceptance for the Pi Coding Agent SDK host.
  *
  * These compositions drive the real compiled utility worker with
- * PI_SESSION_HOST=coding-agent against a scripted fake Python boundary.
- * They prove the published SDK product composition (one AgentSession per
- * active Build session, model stream through the Python broker, tools
- * through the Canonical Tool Gateway, trusted resource provenance, durable
- * steering/cancel, native compaction and tree maintenance, approval pause
- * across a utility-process restart, and credential minimality) without any
- * real model, GUI, or network egress.
+ * PI_SESSION_HOST=coding-agent against a scripted fake Python boundary plus a
+ * local OpenAI-compatible SSE provider. They prove the published SDK product
+ * composition (one AgentSession per active Build session, native model calls
+ * through the session-scoped model grant, tools through the Canonical Tool
+ * Gateway, trusted resource provenance, durable steering/cancel, native
+ * compaction and tree maintenance, approval pause across a utility-process
+ * restart, and credential minimality) without any real model, GUI, or network
+ * egress.
  */
 
 const assert = require('node:assert/strict');
@@ -25,6 +26,7 @@ const { WebSocketServer } = require('ws');
 
 const { PI_RUNTIME_ADAPTER_FACTS_KEY } = require('../pi-runtime/dist/coding-agent-host');
 const { computePlatformManifestDigest } = require('../pi-runtime/dist/platform-resource-loader');
+const { grantFrameFor, startFakeOpenAIProvider } = require('./pi-native-model-helpers');
 
 const repoRoot = path.resolve(__dirname, '..', '..');
 const workerPath = path.join(repoRoot, 'electron', 'pi-runtime', 'dist', 'worker.js');
@@ -112,50 +114,12 @@ function frame(type, { sequence, correlationId, sessionId = 'session-1', operati
   };
 }
 
-function completionFrame(request, content, stopReason = 'stop') {
-  return {
-    schema_version: 'agent.pi.runtime.v1',
-    frame_id: `broker-completion-${request.request_id}`,
-    correlation_id: request.request_id,
-    session_id: request.session_id,
-    operation_id: request.operation_id,
-    sequence: request.sequence + 1,
-    type: 'model.completion',
-    sent_at: NOW,
-    payload: {
-      completion: {
-        contract_kind: 'result',
-        request_id: request.request_id,
-        operation_id: request.operation_id,
-        session_id: request.session_id,
-        stop_reason: stopReason,
-        assistant_message: { role: 'assistant', content },
-        usage: {
-          prompt_tokens: 1,
-          completion_tokens: 2,
-          total_tokens: 3,
-          cache_read_tokens: 0,
-          cache_write_tokens: 0,
-          reasoning_tokens: 0,
-        },
-        completed_at: NOW,
-      },
-    },
-  };
-}
-
-function toolCallContent(toolCallId, name, args) {
-  return [{ type: 'toolCall', id: toolCallId, name, arguments: args }];
-}
-
-function textContent(text) {
-  return [{ type: 'text', text }];
-}
-
 /**
  * Scripted fake Python capability boundary: REST-less WebSocket broker that
- * owns handshake, model completions, Gateway tool results, and durable
- * commands exactly like the private transport driver would.
+ * owns handshake, Gateway tool results, and durable commands exactly like the
+ * private transport driver would. Model calls bypass this boundary entirely:
+ * the worker performs real provider HTTP against the fake OpenAI endpoint
+ * using the session-scoped model grant.
  */
 class FakePythonBoundary {
   constructor() {
@@ -358,17 +322,46 @@ test('product composition: one SDK session across turns with gateway tools, prov
   };
   const largePrompt = `Summarize this durable Build context:\n${'context '.repeat(2_000)}`;
   let turnCount = 0;
-  let turn2ToolCallSent = false;
-  let steeringAccepted = false;
+  let steeringReleased = false;
   let compactCommandSent = false;
   let navigateCommandSent = false;
   let cancelSent = false;
   let firstUserEntryId = null;
-  let heldTurn3Request = null;
   let turn1Facts = adapterFacts();
+  // The native model runtime performs real provider HTTP against this local
+  // OpenAI-compatible endpoint; replies are scripted per durable content key.
+  // The projected read tool stays the only model-visible tool surface.
+  const provider = await startFakeOpenAIProvider({
+    replyFor: (call, body) => {
+      if (body.includes('Cancel this turn quickly.')) {
+        // Cancel turn: the response is deliberately never sent.
+        return { hold: true };
+      }
+      if (body.includes('Additional focus: summarize the durable branch')) {
+        return { text: 'compaction summary' };
+      }
+      if (body.includes('Plan the next change.') && !body.includes('steer toward tests')) {
+        // Steering turn: hold the response until the queue accepted the
+        // durable steering command, then the continuation settles the turn.
+        return { hold: true, text: 'steered response' };
+      }
+      if (body.includes('steer toward tests')) {
+        return { text: 'steered final response' };
+      }
+      if (body.includes('Read the workspace README.') && !body.includes('call-read-1')) {
+        // The first turn-2 request asks for the Gateway read; the
+        // continuation that carries the toolResult message settles with text.
+        return { toolCalls: [{ id: 'call-read-1', name: 'workspace.read_file', arguments: { file_path: '/workspace/README.md' } }] };
+      }
+      if (body.includes('call-read-1')) {
+        return { text: 'read acknowledged' };
+      }
+      return { text: 'first durable response' };
+    },
+  });
   const boundary = new FakePythonBoundary();
   const { server, url } = await boundary.start();
-  t.after(() => { boundary.close(); });
+  t.after(() => { boundary.close(); provider.server.close(); });
 
   const startTurn = (operationId, turnId, promptText, tools) =>
     frame('runtime.start_turn', {
@@ -383,49 +376,12 @@ test('product composition: one SDK session across turns with gateway tools, prov
       socket.send(JSON.stringify(boundary.acceptedHandshake()));
       if (connection === 1 && turnCount === 0) {
         turnCount += 1;
-        setTimeout(() => boundary.send(connection, startTurn('operation-1', 'turn-1', largePrompt, [readTool])), 10);
-      }
-      return;
-    }
-    if (value.type === 'model.sample') {
-      const request = value.payload.request;
-      if (request.operation_id === 'operation-1') {
-        socket.send(JSON.stringify(completionFrame(request, textContent('first durable response'))));
-        return;
-      }
-      if (request.operation_id === 'operation-2') {
-        // The projected read tool is the only model-visible tool surface. The
-        // first sample requests the Gateway read; the continuation sample that
-        // carries the toolResult message settles the turn with plain text.
-        if (!turn2ToolCallSent) {
-          turn2ToolCallSent = true;
-          socket.send(JSON.stringify(completionFrame(
-            request,
-            toolCallContent('call-read-1', 'workspace.read_file', { file_path: '/workspace/README.md' }),
-            'tool_use',
-          )));
-          return;
-        }
-        socket.send(JSON.stringify(completionFrame(request, textContent('read acknowledged'))));
-        return;
-      }
-      if (request.operation_id === 'operation-3') {
-        // Steering turn: hold the first sample until the queue accepted the
-        // durable steering command, then let the continuation samples settle.
-        if (!steeringAccepted) {
-          heldTurn3Request = request;
-          return;
-        }
-        socket.send(JSON.stringify(completionFrame(request, textContent('steered response'))));
-        return;
-      }
-      if (request.operation_id === 'operation-4') {
-        // Cancel turn: the sample is deliberately never answered.
-        return;
-      }
-      if (request.operation_id === 'compact-operation-1') {
-        socket.send(JSON.stringify(completionFrame(request, textContent('compaction summary'))));
-        return;
+        setTimeout(() => {
+          // The session-scoped model grant must precede the first start_turn:
+          // the coding-agent host correlates it with the adapter facts.
+          boundary.send(connection, grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`));
+          boundary.send(connection, startTurn('operation-1', 'turn-1', largePrompt, [readTool]));
+        }, 10);
       }
       return;
     }
@@ -508,11 +464,12 @@ test('product composition: one SDK session across turns with gateway tools, prov
       return;
     }
     if (value.type === 'queue.accepted') {
-      steeringAccepted = true;
-      if (heldTurn3Request) {
-        const held = heldTurn3Request;
-        heldTurn3Request = null;
-        socket.send(JSON.stringify(completionFrame(held, textContent('steered response'))));
+      // The steering command is durably admitted while turn 3's model response
+      // is still held by the provider; release it exactly now, like the old
+      // broker scripting did.
+      if (!steeringReleased) {
+        steeringReleased = true;
+        provider.releaseHeld();
       }
       return;
     }
@@ -602,11 +559,11 @@ test('product composition: one SDK session across turns with gateway tools, prov
 
   await boundary.waitForFrame((item) => item.type === 'turn.completed' && item.operation_id === 'operation-2', 8_000);
 
-  // Steering: issue the durable queue command while turn 3's first sample is held.
-  await boundary.waitForFrame(
-    (item) => item.type === 'model.sample' && item.payload.request.operation_id === 'operation-3',
-    8_000,
-  );
+  // Steering: issue the durable queue command while turn 3's first native
+  // model request is held by the provider.
+  await waitFor(() => provider.requests.some(
+    (item) => item.body.includes('Plan the next change.') && !item.body.includes('steer toward tests'),
+  ), 8_000);
   boundary.send(1, frame('runtime.enqueue_steering', {
     sequence: 70,
     correlationId: 'queue-3',
@@ -639,9 +596,9 @@ test('product composition: one SDK session across turns with gateway tools, prov
     8_000,
   );
 
-  // Cancellation: turn 4's sample is withheld; cancel must produce exactly one
-  // failed terminal frame and no completion.
-  await boundary.waitForFrame((item) => item.type === 'model.sample' && item.payload.request.operation_id === 'operation-4', 8_000);
+  // Cancellation: turn 4's provider response is withheld; cancel must produce
+  // exactly one failed terminal frame and no completion.
+  await waitFor(() => provider.requests.some((item) => item.body.includes('Cancel this turn quickly.')), 8_000);
   boundary.send(1, frame('runtime.cancel', {
     sequence: 80,
     correlationId: 'turn-4',
@@ -661,39 +618,38 @@ test('product composition: one SDK session across turns with gateway tools, prov
   await boundary.waitForFrame((item) => item.type === 'turn.failed' && item.payload.detail === 'cancelled', 8_000);
 
   const frames = boundary.frames;
-  const samples = frames.filter((item) => item.type === 'model.sample');
-  // One AgentSession: every sample after turn 1 still carries turn 1 history.
-  const turn2Request = samples.find((item) => item.payload.request.operation_id === 'operation-2').payload.request;
-  const turn2History = JSON.stringify(turn2Request.messages);
-  assert.ok(turn2History.includes('first durable response'), 'turn 2 must reuse the turn 1 AgentSession history');
-  // Model stream stays on the Python broker: no tool surface beyond the projection.
-  for (const sample of samples) {
-    const names = (sample.payload.request.tools || []).map((tool) => tool.name || tool.function?.name).filter(Boolean);
+  // The native model runtime never emits broker model.sample frames.
+  assert.equal(frames.some((item) => item.type === 'model.sample'), false, 'model calls must go through the native grant, never the broker frames');
+  // Deterministic native request script: two turn-1/2 model calls, the turn-2
+  // continuation, turn 3's held + steered requests, one compaction summary,
+  // and the cancelled turn-4 request (held, aborted by cancel).
+  assert.equal(provider.requests.length, 7);
+  assert.ok(provider.requests.every((item) => item.authorization === 'Bearer boundary-grant-secret'), 'every provider call must carry the grant credential');
+  const providerBodies = provider.requests.map((item) => item.body);
+  // One AgentSession: every request after turn 1 still carries turn 1 history.
+  assert.ok(providerBodies[1].includes('first durable response'), 'turn 2 must reuse the turn 1 AgentSession history');
+  // Model stream stays on the native grant: no tool surface beyond the projection.
+  for (const body of providerBodies) {
+    const names = (JSON.parse(body).tools || []).map((tool) => tool.function?.name || tool.name).filter(Boolean);
     for (const name of names) assert.equal(name, 'workspace.read_file');
   }
   // Trusted provenance composes into the prompt; secrets and roots never do.
-  const turn1Request = samples.find((item) => item.payload.request.operation_id === 'operation-1').payload.request;
-  const turn1Prompt = JSON.stringify(turn1Request.messages);
+  const turn1Prompt = providerBodies[0];
   assert.match(turn1Prompt, /product acceptance context/);
   assert.match(turn1Prompt, /product-review/);
   assert.equal(turn1Prompt.includes(workspaceRoot), false);
   assert.equal(turn1Prompt.includes('node_modules'), false);
   assert.equal(turn1Prompt.includes(EVIL_SECRET), false);
   assert.equal(turn1Prompt.includes('evil-pkg'), false);
-  // The Gateway large result travels by reference into the model context.
-  const turn2SecondSample = samples.filter((item) => item.payload.request.operation_id === 'operation-2').at(-1).payload.request;
-  const toolResultMessage = turn2SecondSample.messages.at(-1);
-  assert.equal(toolResultMessage.role, 'toolResult');
-  assert.equal(toolResultMessage.toolCallId, 'call-read-1');
-  assert.deepEqual(toolResultMessage.details, {
-    result_ref: {
-      ref_id: 'artifact-read-1',
-      artifact_kind: 'tool_output',
-      byte_length: 131_072,
-      content_type: 'text/plain',
-      digest_sha256: null,
-    },
-  });
+  // The Gateway large result stays by reference: the provider wire carries the
+  // placeholder (never the 128 KiB payload), while the reference identity is
+  // journaled in the durable session state that feeds the model context.
+  const turn2ContinuationMessage = JSON.parse(providerBodies[2]).messages.at(-1);
+  assert.equal(turn2ContinuationMessage.role, 'tool');
+  assert.equal(turn2ContinuationMessage.tool_call_id, 'call-read-1');
+  assert.equal(turn2ContinuationMessage.content, '(no tool output)');
+  assert.ok(frames.some((item) => item.type === 'runtime.session_state'
+    && JSON.stringify(item).includes('artifact-read-1')), 'the by-reference gateway result must be journaled into the session state');
   // Exactly one gateway invocation, routed through tool.invoke.
   assert.equal(frames.filter((item) => item.type === 'tool.invoke').length, 1);
   // Durable queue ordering.
@@ -709,6 +665,7 @@ test('product composition: one SDK session across turns with gateway tools, prov
     const serialized = JSON.stringify(observed);
     assert.equal(serialized.includes(TOKEN), false, 'runtime token must never appear in a runtime frame');
     assert.equal(serialized.includes(workspaceRoot), false, 'private workspace roots must never appear in a runtime frame');
+    assert.equal(serialized.includes('boundary-grant-secret'), false, 'the grant api key must never appear in a runtime frame');
   }
   assert.ok(boundary.authorizationHeaders.every((header) => header === `Bearer ${TOKEN}`));
   assert.ok(boundary.urls.every((item) => !item.includes(TOKEN)));
@@ -738,9 +695,16 @@ test('product composition: approval pause survives utility-process restart throu
       additionalProperties: false,
     },
   };
+  const provider = await startFakeOpenAIProvider({
+    replyFor: (call) => (
+      call === 1
+        ? { toolCalls: [{ id: 'call-write-1', name: 'workspace.write_file', arguments: { file_path: '/workspace/approved.md', content: 'approved' } }] }
+        : { text: 'write acknowledged after restart' }
+    ),
+  });
   const boundary = new FakePythonBoundary();
   const { server, url } = await boundary.start();
-  t.after(() => { boundary.close(); });
+  t.after(() => { boundary.close(); provider.server.close(); });
   let invocation = null;
   let workerBHandshake = false;
 
@@ -748,24 +712,31 @@ test('product composition: approval pause survives utility-process restart throu
     if (value.type === 'runtime.handshake') {
       socket.send(JSON.stringify(boundary.acceptedHandshake()));
       if (connection === 1) {
-        setTimeout(() => boundary.send(connection, frame('runtime.start_turn', {
-          sequence: 0,
-          correlationId: 'turn-write-1',
-          operationId: 'operation-write-1',
-          sessionId: 'session-write-1',
-          payload: turnPayload({
+        setTimeout(() => {
+          boundary.send(connection, grantFrameFor('session-write-1', `http://127.0.0.1:${provider.port}/v1`));
+          boundary.send(connection, frame('runtime.start_turn', {
+            sequence: 0,
+            correlationId: 'turn-write-1',
             operationId: 'operation-write-1',
-            turnId: 'turn-write-1',
             sessionId: 'session-write-1',
-            promptText: 'Write the approved file.',
-            tools: [writeTool],
-          }),
-        })), 10);
+            payload: turnPayload({
+              operationId: 'operation-write-1',
+              turnId: 'turn-write-1',
+              sessionId: 'session-write-1',
+              promptText: 'Write the approved file.',
+              tools: [writeTool],
+            }),
+          }));
+        }, 10);
       }
       if (connection === 2) {
         workerBHandshake = true;
         setTimeout(() => {
           assert.ok(invocation, 'worker A must have recorded the pending gateway invocation');
+          // The restarted worker process has an empty in-memory grant store:
+          // Python must re-deliver the session-scoped model grant over the new
+          // transport before the restore frame can rebuild the native runtime.
+          boundary.send(connection, grantFrameFor('session-write-1', `http://127.0.0.1:${provider.port}/v1`));
           // Exact durable restore: rebuild the AgentSession at the paused
           // tool call before resolving the approval and replaying the
           // persisted result. Without this frame worker B has no session to
@@ -845,21 +816,6 @@ test('product composition: approval pause survives utility-process restart throu
       }
       return;
     }
-    if (value.type === 'model.sample' && connection === 2) {
-      // Worker B only ever continues the restored turn: the exact persisted
-      // tool result is already in history, so the continuation settles with
-      // plain text instead of regenerating the approved tool call.
-      socket.send(JSON.stringify(completionFrame(value.payload.request, textContent('write acknowledged after restart'))));
-      return;
-    }
-    if (value.type === 'model.sample' && value.payload.request.operation_id === 'operation-write-1') {
-      socket.send(JSON.stringify(completionFrame(
-        value.payload.request,
-        toolCallContent('call-write-1', 'workspace.write_file', { file_path: '/workspace/approved.md', content: 'approved' }),
-        'tool_use',
-      )));
-      return;
-    }
     if (value.type === 'tool.invoke') {
       // Approval stays pending at the Python Gateway: the result is withheld.
       invocation = value.payload.invocation;
@@ -882,20 +838,30 @@ test('product composition: approval pause survives utility-process restart throu
   await waitFor(() => workerBHandshake);
   // The exact restore state mirrors what Python durably recorded.
   await boundary.waitForFrame((item) => item.type === 'turn.started' && item.session_id === 'session-write-1', 8_000);
-  const continuation = await boundary.waitForFrame(
-    (item) => item.type === 'model.sample' && item.payload.request.messages.some((message) => message.role === 'toolResult'),
-    8_000,
-  );
+  // Worker B's continuation is the second native provider request; it must
+  // already carry the exact persisted tool result in history.
+  await waitFor(() => provider.requests.length >= 2, 8_000);
   await boundary.waitForFrame((item) => item.type === 'turn.completed' && item.session_id === 'session-write-1', 8_000);
 
-  const request = continuation.payload.request;
-  const serialized = JSON.stringify(request.messages);
-  assert.ok(serialized.includes('Write the approved file.'), 'restored AgentSession must replay the original user prompt');
-  assert.ok(serialized.includes('approved write committed'), 'the exact persisted tool result must drive the continuation');
-  const last = request.messages.at(-1);
-  assert.equal(last.role, 'toolResult');
-  assert.equal(last.toolCallId, 'call-write-1');
-  assert.deepEqual(last.details, { file_path: '/workspace/approved.md' });
+  const continuationBody = provider.requests[1].body;
+  assert.ok(continuationBody.includes('Write the approved file.'), 'restored AgentSession must replay the original user prompt');
+  assert.ok(continuationBody.includes('approved write committed'), 'the exact persisted tool result must drive the continuation');
+  const last = JSON.parse(continuationBody).messages.at(-1);
+  assert.equal(last.role, 'tool');
+  assert.equal(last.tool_call_id, 'call-write-1');
+  assert.equal(last.content, 'approved write committed');
+  // The structured result details (workspace path) live in the journaled
+  // session state, never in the provider wire beyond the inline text.
+  assert.ok(boundary.frames.some((item) => item.type === 'runtime.session_state'
+    && JSON.stringify(item).includes('/workspace/approved.md')), 'the structured persisted result must be journaled into the session state');
+  // Grant re-delivery: both workers authenticated to the provider with the
+  // same session-scoped grant credential.
+  assert.deepEqual(provider.requests.map((item) => item.authorization), [
+    'Bearer boundary-grant-secret',
+    'Bearer boundary-grant-secret',
+  ]);
+  assert.equal(boundary.frames.some((item) => item.type === 'model.sample'), false, 'the native model path must never emit model.sample frames');
+  assert.equal(boundary.frames.some((item) => JSON.stringify(item).includes('boundary-grant-secret')), false, 'the grant api key must never appear in a runtime frame');
   // The exact restore never re-executes the gateway tool.
   assert.equal(boundary.frames.filter((item) => item.type === 'tool.invoke').length, 1);
   // Both workers shared the same broker authority; only worker B completed.

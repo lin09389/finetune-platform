@@ -17,6 +17,25 @@ from agent_runtime.repository import AgentRuntimeRepository
 from agent_runtime.worker_registry import WorkerRegistry
 from agent_session.repository import AgentSessionRepository
 
+
+class _FakeCloudProviderRepository:
+    """Grant assembly source: stable non-secret test credentials only."""
+
+    def get(self, provider_id: str) -> dict[str, object]:
+        return {
+            "api_key": "host-test-grant-secret",
+            "base_url": "http://127.0.0.1:9/v1",
+            "interface_format": "openai",
+        }
+
+
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
+
 NOW = datetime(2026, 8, 9, 0, 0, tzinfo=UTC)
 
 
@@ -116,6 +135,8 @@ async def test_coding_agent_host_requires_complete_facts_and_persists_safe_marke
     monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
     repository, registry, provider = _runtime(tmp_path, adapter_facts=True)
     handle = await provider.start_turn("session-1", "read the file")
+    grant_frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    assert grant_frame.type.value == "model.grant"
     frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     marker = next(tool["__pi_runtime_adapter_facts__"] for tool in frame.payload.turn.tools if "__pi_runtime_adapter_facts__" in tool)
     assert marker["host"] == "coding-agent"
@@ -148,6 +169,8 @@ async def test_coding_agent_host_compiles_nonempty_resources_and_redacts_private
     )
 
     handle = await provider.start_turn("session-1", "read the file")
+    grant_frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    assert grant_frame.type.value == "model.grant"
     outbound = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     marker = next(
         tool["__pi_runtime_adapter_facts__"]
@@ -234,6 +257,8 @@ async def test_coding_agent_explicit_python_trusted_platform_root_allows_platfor
     )
 
     handle = await provider.start_turn("session-1", "read the file")
+    grant_frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    assert grant_frame.type.value == "model.grant"
     outbound = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     marker = next(
         tool["__pi_runtime_adapter_facts__"]
@@ -278,6 +303,7 @@ async def test_coding_agent_inbound_domains_are_journaled_in_arrival_order_not_d
     monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
     repository, registry, provider = _runtime(tmp_path, adapter_facts=True)
     handle = await provider.start_turn("session-1", "read the file")
+    registry.require("runtime-1").connection.pop_outbound(0.1)
     registry.require("runtime-1").connection.pop_outbound(0.1)
 
     await provider.handle_frame(

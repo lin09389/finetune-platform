@@ -11,6 +11,7 @@ const { CodingAgentHost, PI_RUNTIME_ADAPTER_FACTS_KEY } = require('../pi-runtime
 const { createPlatformSessionStore, platformSessionStateDigest } = require('../pi-runtime/dist/platform-session-store');
 const { computePlatformManifestDigest } = require('../pi-runtime/dist/platform-resource-loader');
 const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
+const { nativeHostHarness } = require('./pi-native-model-helpers');
 
 const NOW = '2026-08-09T00:00:00.000Z';
 const DIGEST = 'a'.repeat(64);
@@ -167,27 +168,13 @@ function resourceFacts(root, content) {
   };
 }
 
-function completionHost() {
+function completionHost(replyText = 'resource restore response') {
   const sent = [];
-  let host;
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(state().model, () => ({ text: replyText }));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type !== 'model.sample') return;
-    const request = outbound.payload.request;
-    host.handleFrame(frame('model.completion', request.sequence + 1, request.request_id, {
-      completion: {
-        contract_kind: 'result',
-        request_id: request.request_id,
-        operation_id: request.operation_id,
-        session_id: request.session_id,
-        stop_reason: 'stop',
-        assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'resource restore response' }] },
-        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
-        completed_at: NOW,
-      },
-    }));
-  }, () => {});
-  return { host, sent };
+  }, () => {}, harness.options);
+  return { host, sent, requests: harness.requests };
 }
 
 test('platform store rejects oversized persisted content until a backing ResultStore seam exists', async () => {
@@ -239,31 +226,10 @@ test('platform store rejects oversized persisted content until a backing ResultS
 
 test('real Coding Agent Host restores an in-memory tree and emits native compaction state', async () => {
   const sent = [];
-  let host;
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(state().model, () => ({ text: 'compact summary' }));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type !== 'model.sample') return;
-    const request = outbound.payload.request;
-    host.handleFrame(frame('model.completion', request.sequence + 1, request.request_id, {
-      completion: {
-        contract_kind: 'result',
-        request_id: request.request_id,
-        operation_id: request.operation_id,
-        session_id: request.session_id,
-        stop_reason: 'stop',
-        assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'compact summary' }] },
-        usage: {
-          prompt_tokens: 1,
-          completion_tokens: 2,
-          total_tokens: 3,
-          cache_read_tokens: 0,
-          cache_write_tokens: 0,
-          reasoning_tokens: 0,
-        },
-        completed_at: NOW,
-      },
-    }));
-  }, () => {});
+  }, () => {}, harness.options);
 
   const restored = state();
   restored.session_id = 'session-1';
@@ -336,7 +302,7 @@ test('real Coding Agent Host restores a rebuilt nonempty manifest through privat
     const { manifest, facts } = resourceFacts(root, content);
     const restored = state();
     restored.resource_manifest_digest = manifest.manifestDigest;
-    const { host, sent } = completionHost();
+    const { host, sent, requests } = completionHost();
     await host.restore(frame('runtime.restore', 0, 'turn-1', {
       restore_sequence: 0,
       snapshot_ref: null,
@@ -360,9 +326,9 @@ test('real Coding Agent Host restores a rebuilt nonempty manifest through privat
         turn_id: 'turn-1',
       },
     }, 'queue-operation-restore'));
-    const request = sent.find((item) => item.type === 'model.sample').payload.request;
-    assert.match(JSON.stringify(request.messages), /trusted restart context/);
-    assert.equal(JSON.stringify(request.messages).includes(root), false);
+    const request = requests[0];
+    assert.match(JSON.stringify(request.context.messages), /trusted restart context/);
+    assert.equal(JSON.stringify(request.context.messages).includes(root), false);
     await host.close();
 
     await writeFile(join(root, 'AGENTS.md'), '# drifted restart context\n', 'utf8');
@@ -381,7 +347,7 @@ test('real Coding Agent Host restores a rebuilt nonempty manifest through privat
       }, 'restore-operation')),
       /coding-agent restore failed/,
     );
-    assert.equal(failed.sent.some((item) => item.type === 'model.sample'), false);
+    assert.equal(failed.requests.length, 0);
     await failed.host.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -404,18 +370,13 @@ test('Python and TypeScript canonical session-state digest agrees for Unicode st
 
 test('real Coding Agent Host bounds native retry and persists exhaustion', async () => {
   const sent = [];
-  let samples = 0;
-  let host;
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(state().model, () => ({ error: 'rate limit' }));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type === 'model.sample') {
-      samples += 1;
-      host.handleFrame(modelError(outbound.payload.request));
-    }
-  }, () => {});
+  }, () => {}, harness.options);
 
   await assert.rejects(host.start(startFrame()), /coding-agent host failed/);
-  assert.equal(samples, 3);
+  assert.equal(harness.requests.length, 3);
   const stateEvents = sent
     .filter((item) => item.type === 'runtime.session_state')
     .map((item) => item.payload.session_state);
@@ -426,12 +387,10 @@ test('real Coding Agent Host bounds native retry and persists exhaustion', async
 
 test('cancel during native compaction persists an aborted boundary and fails closed', async () => {
   const sent = [];
-  let host;
-  let modelRequested = false;
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(state().model, () => ({ hold: true }));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type === 'model.sample') modelRequested = true;
-  }, () => {});
+  }, () => {}, harness.options);
 
   const restored = compactionState();
   await host.restore(frame('runtime.restore', 0, 'turn-1', {
@@ -442,10 +401,10 @@ test('cancel during native compaction persists an aborted boundary and fails clo
     session_state: restored,
   }));
   const compactRun = host.compact('cancel compaction');
-  for (let index = 0; index < 100 && !modelRequested; index += 1) {
+  for (let index = 0; index < 100 && harness.requests.length < 1; index += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  assert.equal(modelRequested, true);
+  assert.equal(harness.requests.length, 1);
   host.cancel(frame('runtime.cancel', 0, 'turn-1', {
     cancel: {
       contract_kind: 'command',
@@ -470,28 +429,14 @@ test('cancel during native compaction persists an aborted boundary and fails clo
 
 test('coding-agent host serves durable compaction after the turn settles', async () => {
   // The Python driver issues runtime.compact only after a turn commits its
-  // terminal frame (see provider.compact_session). finishTurnOnce drops the
-  // turn runner, so session maintenance must rebuild one from the settled
-  // turn or the compaction model request fails closed.
+  // terminal frame (see provider.compact_session). With the native model
+  // runtime the model calls stay in-process, so post-settle maintenance must
+  // drive the same persistent runtime and must never emit model.sample frames.
   const sent = [];
-  let host;
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(state().model, () => ({ text: 'settled compaction summary' }));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type !== 'model.sample') return;
-    const request = outbound.payload.request;
-    host.handleFrame(frame('model.completion', request.sequence + 1, request.request_id, {
-      completion: {
-        contract_kind: 'result',
-        request_id: request.request_id,
-        operation_id: request.operation_id,
-        session_id: request.session_id,
-        stop_reason: 'stop',
-        assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'settled compaction summary' }] },
-        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
-        completed_at: NOW,
-      },
-    }, request.operation_id));
-  }, () => {});
+  }, () => {}, harness.options);
 
   // Two durable turns on one AgentSession. Turn 2's prompt alone exceeds the
   // host-pinned compaction budget (keepRecentTokens 2048, ~8192 chars), so the
@@ -506,8 +451,7 @@ test('coding-agent host serves durable compaction after the turn settles', async
   }));
   assert.ok(sent.some((item) => item.type === 'turn.completed' && item.operation_id === 'operation-2'));
 
-  try {
-    await host.applySessionMaintenance(frame('runtime.compact', 1, 'compact-command-1', {
+  await host.applySessionMaintenance(frame('runtime.compact', 1, 'compact-command-1', {
     compact: {
       contract_kind: 'command',
       session_id: 'session-1',
@@ -518,15 +462,11 @@ test('coding-agent host serves durable compaction after the turn settles', async
       requested_at: NOW,
     },
   }, 'compact-operation-1'));
-  } catch (error) {
-    process.stderr.write(`MAINTENANCE-ERROR ${error && error.stack}\n`);
-    process.stderr.write(`MAINTENANCE-FRAMES ${JSON.stringify(sent.map((item) => item.type))}\n`);
-    throw error;
-  }
 
-  const compactSamples = sent.filter((item) => item.type === 'model.sample'
-    && item.payload.request.operation_id === 'compact-operation-1');
-  assert.equal(compactSamples.length, 1);
+  // Two turn prompts plus the compaction summary, all through the native
+  // provider; the broker frame path stays dormant.
+  assert.equal(harness.requests.length, 3);
+  assert.equal(sent.some((item) => item.type === 'model.sample'), false);
   const stateEvents = sent
     .filter((item) => item.type === 'runtime.session_state')
     .map((item) => item.payload.session_state);
@@ -537,29 +477,14 @@ test('coding-agent host serves durable compaction after the turn settles', async
 
 test('sequential session maintenance tags each command with its own operation id', async () => {
   // A second maintenance command on one settled host, with no intervening
-  // turn, must not inherit the first command's operation identity: the runner
-  // tags model.sample requests with the operation id captured at
-  // construction, so the adapters are rebuilt per command or the journal
-  // would misattribute the second command's model traffic.
+  // turn, must still succeed: with the native model runtime both commands
+  // drive the same in-process provider and the broker frame path stays
+  // dormant. The emitted journal frames carry each command's operation id.
   const sent = [];
-  let host;
-  host = new CodingAgentHost((outbound) => {
+  const harness = nativeHostHarness(state().model, () => ({ text: 'sequential maintenance summary' }));
+  const host = new CodingAgentHost((outbound) => {
     sent.push(outbound);
-    if (outbound.type !== 'model.sample') return;
-    const request = outbound.payload.request;
-    host.handleFrame(frame('model.completion', request.sequence + 1, request.request_id, {
-      completion: {
-        contract_kind: 'result',
-        request_id: request.request_id,
-        operation_id: request.operation_id,
-        session_id: request.session_id,
-        stop_reason: 'stop',
-        assistant_message: { role: 'assistant', content: [{ type: 'text', text: 'sequential maintenance summary' }] },
-        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
-        completed_at: NOW,
-      },
-    }, request.operation_id));
-  }, () => {});
+  }, () => {}, harness.options);
 
   await host.start(startFrame({ promptText: `durable context\n${'context '.repeat(2_000)}` }));
   await host.start(startFrame({
@@ -579,8 +504,8 @@ test('sequential session maintenance tags each command with its own operation id
     },
   }, 'compact-operation-1'));
 
-  // The summarized navigation still drives the model broker, and it arrives
-  // while the runner rebuilt by the compaction is still in place.
+  // The summarized navigation still drives the model, and it arrives while
+  // the runtime built at initialize is still in place.
   const firstEntryId = host.getSessionManager().getEntries()[0].id;
   await host.applySessionMaintenance(frame('runtime.navigate_tree', 2, 'navigate-command-1', {
     navigate: {
@@ -595,11 +520,9 @@ test('sequential session maintenance tags each command with its own operation id
     },
   }, 'navigate-operation-1'));
 
-  const operationIds = sent
-    .filter((item) => item.type === 'model.sample'
-      && ['compact-operation-1', 'navigate-operation-1'].includes(item.payload.request.operation_id))
-    .map((item) => item.payload.request.operation_id);
-  assert.deepEqual(operationIds, ['compact-operation-1', 'navigate-operation-1']);
+  // Two turn prompts, one compaction summary, one summarized navigation.
+  assert.equal(harness.requests.length, 4);
+  assert.equal(sent.some((item) => item.type === 'model.sample'), false);
   const stateEvents = sent
     .filter((item) => item.type === 'runtime.session_state')
     .map((item) => item.payload.session_state);
