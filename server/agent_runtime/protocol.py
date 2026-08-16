@@ -284,7 +284,9 @@ class ModelGrantData(BaseModel):
     api: Literal["openai-completions", "anthropic-messages"]
     # Optional: a provider id known to the worker's builtin catalog falls
     # back to its canonical endpoint; custom providers must send one.
-    base_url: Annotated[str | None, Field(min_length=8, max_length=2048)] = None
+    # The field is nullable but still required on the wire so Python matches
+    # the TypeScript exact-key guard (builtin providers use an explicit null).
+    base_url: Annotated[str | None, Field(min_length=8, max_length=2048)]
     api_key: Annotated[str, Field(min_length=1, max_length=4096)]
     name: NonEmptyId
     reasoning: bool

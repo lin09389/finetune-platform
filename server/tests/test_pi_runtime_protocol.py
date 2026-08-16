@@ -482,6 +482,17 @@ def test_value_domain_parity_cases_match_python_contract() -> None:
                 assert _get_json_path(normalized, case["path"]) == case["expected_value"], case["name"]
 
 
+def test_model_grant_requires_explicit_nullable_base_url_on_wire() -> None:
+    """The Python decoder must match TypeScript's exact grant shape guard."""
+
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    grant = next(frame for frame in fixture["accepted_frames"] if frame["type"] == FrameType.MODEL_GRANT.value)
+    grant["payload"]["grant"].pop("base_url")
+
+    with pytest.raises(ProtocolError):
+        decode_frame(json.dumps(grant, separators=(",", ":")).encode("utf-8"))
+
+
 @pytest.mark.parametrize(
     ("value", "accepted"),
     [
