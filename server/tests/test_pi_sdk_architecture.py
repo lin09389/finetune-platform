@@ -372,6 +372,51 @@ def test_pi_host_real_sensitive_file_and_loader_calls_remain_blocked(
     assert "PI007" in _ids(root)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "runtime.registerProvider('acme', config);\n",
+    ],
+)
+def test_blocks_provider_registration_outside_the_native_grant_module(
+    tmp_path: Path, source: str
+) -> None:
+    root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/coding-agent-host.ts", source)
+
+    assert "PI007" in _ids(root)
+
+
+def test_allows_data_form_provider_registration_only_in_native_grant_module(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/native-model-runtime.ts",
+        "runtime.registerProvider(grant.providerId, { baseUrl: grant.baseUrl, apiKey: grant.apiKey });\n",
+    )
+
+    assert scan_repository(root) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "console.error('grant', grant.apiKey);\n",
+        "writeFileSync('grant.json', JSON.stringify(grant));\n",
+        "import { readFile } from 'node:fs';\n",
+    ],
+)
+def test_native_grant_module_never_logs_or_persists_the_grant(
+    tmp_path: Path, source: str
+) -> None:
+    root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/native-model-runtime.ts", source)
+
+    assert "PI007" in _ids(root)
+
+
 def test_root_discovery_uses_markers_and_accepts_windows_style_start(
     tmp_path: Path,
 ) -> None:

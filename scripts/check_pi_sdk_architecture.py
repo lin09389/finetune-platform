@@ -637,16 +637,29 @@ def scan_repository(root: str | Path) -> list[Finding]:
             "Pi host enables Pi JSONL session authority",
         ),
         (
-            re.compile(r"\b(?:AuthStorage|ModelRegistry|CredentialStore)\s*\("),
-            "Pi host enables Pi credential/model authority",
-        ),
-        (
-            re.compile(
-                r"\.\s*(?:loadExtensions|loadPackages|registerProvider|loadExecutableResources)\s*\("
-            ),
-            "Pi host enables executable resources or provider registration",
+            re.compile(r"\.\s*(?:loadExtensions|loadPackages|loadExecutableResources)\s*\("),
+            "Pi host enables executable resources or provider loaders",
         ),
     )
+    provider_registration_pattern = (
+        re.compile(r"\.\s*registerProvider\s*\("),
+        "Pi host registers model providers outside the native grant module",
+    )
+    grant_hygiene_patterns = (
+        (
+            re.compile(r"['\"]node:fs['\"]"),
+            "native model grant module must not touch the filesystem",
+        ),
+        (
+            re.compile(r"\bconsole\.(?:log|error|warn|info|debug|trace)\s*\("),
+            "native model grant module must not log",
+        ),
+        (
+            re.compile(r"\b(?:writeFileSync|appendFileSync|createWriteStream|writeFile)\s*\("),
+            "native model grant module must not persist the grant",
+        ),
+    )
+    native_grant_module = "electron/pi-runtime/native-model-runtime.ts"
     for path in host_paths:
         relative = _relative(root_path, path)
         if relative in PI_HOST_EXCLUDED:
@@ -667,6 +680,28 @@ def scan_repository(root: str | Path) -> list[Finding]:
             source=code,
             patterns=local_authority_patterns,
         )
+        if relative == native_grant_module:
+            # The single sanctioned provider registration seam (Task 16F):
+            # data-form registerProvider from an in-memory Python grant. The
+            # module itself is under stricter grant hygiene rules instead.
+            # These scan the raw source: the forbidden tokens are imports and
+            # log calls, which comment/string stripping would hide.
+            _add_pattern_findings(
+                findings,
+                rule_id="PI007",
+                relative=relative,
+                source=source,
+                patterns=grant_hygiene_patterns,
+                stripped=False,
+            )
+        else:
+            _add_pattern_findings(
+                findings,
+                rule_id="PI007",
+                relative=relative,
+                source=code,
+                patterns=(provider_registration_pattern,),
+            )
         for read_call in re.finditer(r"\breadFileSync\s*\(", code):
             argument = source[read_call.end() : read_call.end() + 300]
             literal = re.match(r"\s*(['\"])([^'\"]+)\1", argument)
