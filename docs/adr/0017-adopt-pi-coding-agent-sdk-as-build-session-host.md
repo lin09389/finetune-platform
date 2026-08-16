@@ -4,6 +4,12 @@
 
 Proposed
 
+> Partially superseded by [ADR-0020](0020-use-native-pi-model-providers-with-python-granted-credentials.md)
+> (2026-08-16): the model-broker clauses — provider/model sampling through the
+> Python Model Broker and credentials never crossing into the Pi worker — are
+> replaced by native model providers with Python-granted session credentials.
+> Session, journal, tool, and approval authority decisions stand.
+
 ## Context
 
 Tasks 1–8 of the Pi rewrite proved a secure, durable Pi Core integration with

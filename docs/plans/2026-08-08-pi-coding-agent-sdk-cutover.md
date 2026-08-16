@@ -1,5 +1,16 @@
 # Pi Coding Agent SDK Cutover Implementation Plan
 
+> **Amended by [ADR-0020](../adr/0020-use-native-pi-model-providers-with-python-granted-credentials.md)
+> (2026-08-16, Task 16F):** the model-execution clauses below — provider/model
+> sampling through the Python broker and credentials never crossing into the
+> Pi worker — are superseded by native Pi model providers with Python-granted
+> session credentials (`model.grant` over the private transport, in-memory
+> only). The Task 8.5 / Task 9 broker gates are historical records of the
+> broker era, kept for the dormant rollback path. All non-model clauses
+> (tools, approvals, Workspace, persistence, journal authority, disabled
+> executable resources) stand unchanged.
+
+
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
 
 **Goal:** Replace the post-Task-8 Pi Core-only Build host, DeepAgents, and duplicated platform planning/session behavior with a secure Pi Coding Agent SDK host while preserving platform-owned model, tool, approval, Workspace, persistence, and ML capabilities.

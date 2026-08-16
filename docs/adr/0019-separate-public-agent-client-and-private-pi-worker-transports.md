@@ -4,6 +4,12 @@
 
 Accepted
 
+> Narrowed by [ADR-0020](0020-use-native-pi-model-providers-with-python-granted-credentials.md)
+> (2026-08-16): the private transport still carries model frames, but the
+> model.sample/delta/completion path is dormant — native model calls execute
+> in the worker and only the session-scoped `model.grant` credential frame
+> crosses the boundary.
+
 **Date:** 2026-08-10
 
 ## Context
