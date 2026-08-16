@@ -113,8 +113,8 @@ test('TypeScript agent.pi.runtime.v1 decoder executes with Python golden parity'
     assert.equal(protocol.SCHEMA_VERSION, golden.schema_version);
     assert.equal(protocol.SCHEMA_VERSION, 'agent.pi.runtime.v1');
     assert.deepEqual([...protocol.FRAME_TYPES].sort(), [...golden.frame_types].sort());
-    assert.equal(protocol.FRAME_TYPES.length, 29);
-    assert.equal(golden.accepted_frames.length, 29);
+    assert.equal(protocol.FRAME_TYPES.length, 30);
+    assert.equal(golden.accepted_frames.length, 30);
     assert.equal(protocol.MAX_CONTROL_FRAME_BYTES, 1_048_576);
 
     const acceptedTypes = new Set(golden.accepted_frames.map((frame) => frame.type));

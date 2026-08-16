@@ -1559,7 +1559,11 @@ export function encodeFrame(frame: RuntimeFrame | Record<string, unknown>): Buff
     sent_at: validated.sent_at,
     payload: validated.payload,
   });
-  assertNoForbiddenSecretFields(normalized, "envelope");
+  // Keep the model.grant exemption symmetric for encode/decode.  The grant is
+  // validated above and is the only private frame permitted to carry api_key.
+  if (validated.type !== "model.grant") {
+    assertNoForbiddenSecretFields(normalized, "envelope");
+  }
   const encoded = Buffer.from(JSON.stringify(normalized), "utf8");
   if (encoded.byteLength > MAX_CONTROL_FRAME_BYTES) {
     throw new ProtocolError("encoded control frame exceeds 1 MiB");
