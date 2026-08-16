@@ -11,10 +11,21 @@ import secrets
 from enum import StrEnum
 from typing import Annotated, Any, Final, Literal
 
-from pydantic import Field, TypeAdapter, ValidationError, field_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from .contracts import (
     FORBIDDEN_SECRET_FIELD_NAMES,
+    MAX_SAFE_WIRE_INTEGER,
     SCHEMA_VERSION,
     ApprovalResolutionRef,
     CancellationRequest,
@@ -98,6 +109,7 @@ class FrameType(StrEnum):
     RUNTIME_RESOLVE_APPROVAL = "runtime.resolve_approval"
     RUNTIME_RESTORE = "runtime.restore"
     RUNTIME_CLOSE_SESSION = "runtime.close_session"
+    MODEL_GRANT = "model.grant"
     MODEL_DELTA = "model.delta"
     MODEL_COMPLETION = "model.completion"
     MODEL_ERROR = "model.error"
@@ -241,6 +253,71 @@ class SessionStatePayload(RuntimeDomainModel):
     session_state: PiSessionStateEvent
 
 
+def _coerce_input_modalities(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(value)
+    return value
+
+
+class ModelGrantData(BaseModel):
+    """Python-issued provider credential for the native Pi model runtime.
+
+    The single narrow exemption to the secret-free runtime contract
+    (Task 16F): this is the only DTO on the transport allowed to carry an
+    ``api_key``, so it is a plain BaseModel rather than a RuntimeDomainModel
+    (whose validator rejects credential keys on every other payload). The
+    grant is never journaled, never replayed from the outbox, and never
+    surfaces in public frames or diagnostics.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        validate_default=True,
+        str_strip_whitespace=False,
+    )
+
+    session_id: NonEmptyId
+    provider_id: NonEmptyId
+    model_id: NonEmptyId
+    api: Literal["openai-completions", "anthropic-messages"]
+    # Optional: a provider id known to the worker's builtin catalog falls
+    # back to its canonical endpoint; custom providers must send one.
+    base_url: Annotated[str | None, Field(min_length=8, max_length=2048)] = None
+    api_key: Annotated[str, Field(min_length=1, max_length=4096)]
+    name: NonEmptyId
+    reasoning: bool
+    input: Annotated[
+        tuple[Literal["text", "image"], ...],
+        BeforeValidator(_coerce_input_modalities),
+        Field(min_length=1),
+    ]
+    context_window: Annotated[int, Field(ge=1, le=MAX_SAFE_WIRE_INTEGER)]
+    max_tokens: Annotated[int, Field(ge=1, le=MAX_SAFE_WIRE_INTEGER)]
+
+    @field_validator("base_url")
+    @classmethod
+    def require_http_base_url(cls, value: str | None) -> str | None:
+        if value is not None and not value.startswith(("http://", "https://")):
+            raise ValueError("model grant base_url must be an http(s) URL")
+        return value
+
+    @model_validator(mode="after")
+    def require_consistent_token_budget(self) -> "ModelGrantData":
+        if self.max_tokens > self.context_window:
+            raise ValueError("model grant max_tokens must fit within context_window")
+        return self
+
+
+class ModelGrantPayload(BaseModel):
+    """Single-field envelope so the credential sits in exactly one position."""
+
+    model_config = ModelGrantData.model_config
+
+    grant: ModelGrantData
+
+
 class HeartbeatPayload(RuntimeDomainModel):
     heartbeat: Heartbeat
 
@@ -320,6 +397,11 @@ class RestoreFrame(_FrameBase):
 class CloseSessionFrame(_FrameBase):
     type: Literal[FrameType.RUNTIME_CLOSE_SESSION] = FrameType.RUNTIME_CLOSE_SESSION
     payload: CloseSessionPayload
+
+
+class ModelGrantFrame(_FrameBase):
+    type: Literal[FrameType.MODEL_GRANT] = FrameType.MODEL_GRANT
+    payload: ModelGrantPayload
 
 
 class ModelDeltaFrame(_FrameBase):
@@ -439,6 +521,7 @@ RuntimeFrame = Annotated[
     | ResolveApprovalFrame
     | RestoreFrame
     | CloseSessionFrame
+    | ModelGrantFrame
     | ModelDeltaFrame
     | ModelCompletionFrame
     | ModelErrorFrame
@@ -478,7 +561,12 @@ def encode_frame(frame: RuntimeFrame) -> bytes:
 
     assert_envelope_correlation(frame)
     payload = _normalize_json(json.loads(frame.model_dump_json()))
-    _assert_no_forbidden_secret_fields(payload)
+    if frame.type is FrameType.MODEL_GRANT:
+        # The grant is the single narrow exemption to the secret-free wire
+        # invariant; the shape check keeps its credential in exactly one field.
+        _assert_model_grant_payload_shape(payload.get("payload"))
+    else:
+        _assert_no_forbidden_secret_fields(payload)
     text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     raw = text.encode("utf-8")
     if len(raw) > MAX_CONTROL_FRAME_BYTES:
@@ -544,6 +632,19 @@ def _assert_no_forbidden_secret_fields(value: Any, *, path: str = "$") -> None:
     elif isinstance(value, list):
         for index, nested in enumerate(value):
             _assert_no_forbidden_secret_fields(nested, path=f"{path}[{index}]")
+
+
+_MODEL_GRANT_SHAPE_KEYS: Final[frozenset[str]] = frozenset(ModelGrantData.model_fields)
+
+
+def _assert_model_grant_payload_shape(payload: Any) -> None:
+    """Encode-time guard: the credential key appears in exactly one position."""
+
+    if not isinstance(payload, dict) or set(payload) != {"grant"}:
+        raise ProtocolError("model.grant payload must contain exactly the grant object")
+    grant = payload["grant"]
+    if not isinstance(grant, dict) or set(grant) != _MODEL_GRANT_SHAPE_KEYS:
+        raise ProtocolError("model.grant payload shape is invalid")
 
 
 def assert_wire_required_fields(parsed: dict[str, Any]) -> None:

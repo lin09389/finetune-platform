@@ -35,6 +35,7 @@ export const FRAME_TYPES = [
   "runtime.resolve_approval",
   "runtime.restore",
   "runtime.close_session",
+  "model.grant",
   "model.delta",
   "model.completion",
   "model.error",
@@ -1237,13 +1238,82 @@ function requireLifecycle(value: unknown, path: string): JsonObject {
   });
 }
 
+const MODEL_GRANT_APIS = new Set(["openai-completions", "anthropic-messages"]);
+
+const MODEL_GRANT_KEYS = new Set([
+  "session_id",
+  "provider_id",
+  "model_id",
+  "api",
+  "base_url",
+  "api_key",
+  "name",
+  "reasoning",
+  "input",
+  "context_window",
+  "max_tokens",
+]);
+
+function requireModelGrant(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) {
+    throw new ProtocolError(`${path} must be an object`);
+  }
+  assertExactKeys(value, MODEL_GRANT_KEYS, path);
+  const api = requireString(value.api, `${path}.api`, 64);
+  if (!MODEL_GRANT_APIS.has(api)) {
+    throw new ProtocolError(`${path}.api is unsupported`);
+  }
+  // base_url is optional: a provider id known to the SDK's builtin catalog
+  // falls back to its canonical endpoint; custom providers must send one.
+  const baseUrl = value.base_url === null || value.base_url === undefined
+    ? null
+    : requireString(value.base_url, `${path}.base_url`, 2048);
+  if (baseUrl !== null && !/^https?:\/\//u.test(baseUrl)) {
+    throw new ProtocolError(`${path}.base_url must be an http(s) URL`);
+  }
+  if (
+    !Array.isArray(value.input)
+    || value.input.length === 0
+    || value.input.some((item) => item !== "text" && item !== "image")
+  ) {
+    throw new ProtocolError(`${path}.input is invalid`);
+  }
+  if (typeof value.reasoning !== "boolean") {
+    throw new ProtocolError(`${path}.reasoning must be a boolean`);
+  }
+  const contextWindow = requireWireInteger(value.context_window, `${path}.context_window`, 1);
+  const maxTokens = requireWireInteger(value.max_tokens, `${path}.max_tokens`, 1);
+  if (maxTokens > contextWindow) {
+    throw new ProtocolError(`${path}.max_tokens must fit within ${path}.context_window`);
+  }
+  return {
+    session_id: requireString(value.session_id, `${path}.session_id`, 100),
+    provider_id: requireString(value.provider_id, `${path}.provider_id`),
+    model_id: requireString(value.model_id, `${path}.model_id`),
+    api,
+    base_url: baseUrl,
+    // The only credential field legal anywhere on the runtime wire.
+    api_key: requireString(value.api_key, `${path}.api_key`, 4096),
+    name: requireString(value.name, `${path}.name`),
+    reasoning: value.reasoning,
+    input: [...value.input],
+    context_window: contextWindow,
+    max_tokens: maxTokens,
+  };
+}
+
 function validatePayload(type: FrameType, payload: unknown): JsonObject {
   if (!isObject(payload)) {
     throw new ProtocolError("payload must be an object");
   }
-  assertNoForbiddenSecretFields(payload, "payload");
+  if (type !== "model.grant") {
+    assertNoForbiddenSecretFields(payload, "payload");
+  }
 
   switch (type) {
+    case "model.grant":
+      assertExactKeys(payload, new Set(["grant"]), "payload");
+      return asJsonObject({ grant: requireModelGrant(payload.grant, "payload.grant") });
     case "runtime.start_turn":
       assertExactKeys(payload, new Set(["turn"]), "payload");
       return asJsonObject({ turn: requireTurn(payload.turn, "payload.turn") });
@@ -1384,7 +1454,12 @@ export function validateRuntimeFrame(value: unknown): RuntimeFrame {
   }
   assertSafeJsonNumbers(value, "envelope");
   assertExactKeys(value, ENVELOPE_KEYS, "envelope");
-  assertNoForbiddenSecretFields(value, "envelope");
+  // model.grant is the single narrow exemption to the secret-free frame
+  // invariant: it is the only frame allowed to carry one api_key, and only
+  // inside the strictly validated payload.grant envelope below.
+  if (value.type !== "model.grant") {
+    assertNoForbiddenSecretFields(value, "envelope");
+  }
   if (value.schema_version !== SCHEMA_VERSION) {
     throw new ProtocolError(`unknown schema_version: ${String(value.schema_version)}`);
   }

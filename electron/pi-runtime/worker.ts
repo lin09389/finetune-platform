@@ -17,6 +17,7 @@ import {
   SCHEMA_VERSION,
 } from "./protocol";
 import { CodingAgentHost } from "./coding-agent-host";
+import { modelGrantFromPayload, type ModelGrant } from "./native-model-runtime";
 import { PiTurnHost } from "./turn-host";
 
 const HANDSHAKE_SCHEMA_VERSION = "agent.pi.runtime.handshake.v1" as const;
@@ -55,6 +56,8 @@ const PYTHON_TO_PI_TYPES = new Set([
   "runtime.resolve_approval",
   "runtime.restore",
   "runtime.close_session",
+  // Session-scoped provider credential push (Task 16F); transport-only.
+  "model.grant",
   "model.delta",
   "model.completion",
   "model.error",
@@ -252,6 +255,7 @@ class PiTransportWorker {
   private activeTurnHost: PiTurnHost | null = null;
   private readonly codingHosts = new Map<string, CodingAgentHost>();
   private activeCodingSessionId: string | null = null;
+  private readonly modelGrants = new Map<string, ModelGrant>();
   private codingHostTeardown: Promise<void> | null = null;
   private readonly sessionHost: SessionHostName;
   private activeRestoreReady: Promise<void> | null = null;
@@ -555,6 +559,19 @@ class PiTransportWorker {
       status({ type: "rejected", code: "PI_RUNTIME_SESSION_TEARDOWN", retryable: false });
       return;
     }
+    if (frame.type === "model.grant") {
+      // In-memory only. The validated grant is stored per session and never
+      // echoed, logged, or journaled; the host consumes it through getGrant.
+      this.modelGrants.set(frame.session_id, modelGrantFromPayload(frame.payload.grant));
+      status({
+        type: "frame",
+        frame_type: frame.type,
+        frame_id: frame.frame_id,
+        session_id: frame.session_id,
+        operation_id: frame.operation_id,
+      });
+      return;
+    }
     if (frame.type === "runtime.start_turn") {
       if (this.activeCodingSessionId) {
         status({ type: "rejected", code: "PI_RUNTIME_TURN_BUSY", retryable: false });
@@ -613,6 +630,7 @@ class PiTransportWorker {
         status({ type: "rejected", code: "PI_RUNTIME_CLOSE_REJECTED", retryable: false });
         return;
       }
+      this.modelGrants.delete(frame.session_id);
       void host.close().then(() => this.removeCodingHost(frame.session_id, host));
       return;
     }
@@ -710,6 +728,10 @@ class PiTransportWorker {
         this.activeCodingSessionId = null;
         this.activeRestoreReady = null;
       }
+    }, {
+      // Session-scoped provider credential issued by Python over this
+      // private transport. Kept in memory only; never logged or persisted.
+      getGrant: () => this.modelGrants.get(sessionId) ?? null,
     });
     this.codingHosts.set(sessionId, host);
     return host;

@@ -57,6 +57,9 @@ RUNTIME_COMMAND_TYPES: Final[frozenset[FrameType]] = frozenset(
 PYTHON_TO_PI_FRAME_TYPES: Final[frozenset[FrameType]] = frozenset(
     {
         *RUNTIME_COMMAND_TYPES,
+        # Session-scoped provider credential push (Task 16F): not a journaled
+        # runtime command, so it must never enter RUNTIME_COMMAND_TYPES.
+        FrameType.MODEL_GRANT,
         FrameType.MODEL_DELTA,
         FrameType.MODEL_COMPLETION,
         FrameType.MODEL_ERROR,

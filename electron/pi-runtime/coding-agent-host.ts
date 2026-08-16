@@ -12,16 +12,19 @@
 import type {
   AgentSession,
   AgentSessionEvent,
+  ModelRuntime,
   SessionManager,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Context, Message, ToolResultMessage } from "@earendil-works/pi-ai";
-import type { PlatformModelFact, PlatformModelRuntime } from "./platform-model-runtime";
+import type { Api, Context, Message, Model, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { PlatformModelFact } from "./platform-model-runtime";
+import { PLATFORM_MODEL_SCHEMA_VERSION } from "./platform-model-runtime";
 import {
-  createPlatformModelRuntime,
-  PLATFORM_MODEL_SCHEMA_VERSION,
-} from "./platform-model-runtime";
+  createNativeModelRuntime,
+  type ModelGrant,
+  type NativeModelRuntimeHandle,
+} from "./native-model-runtime";
 import {
   PlatformToolOperations,
   PLATFORM_TOOL_PROJECTION_SCHEMA_VERSION,
@@ -58,6 +61,13 @@ export const PI_RUNTIME_ADAPTER_FACTS_SCHEMA = "platform.agent-session-facts.v1"
 
 type SendFrame = (frame: RuntimeFrame) => void | Promise<void>;
 type Finished = () => void;
+
+export interface CodingAgentHostOptions {
+  /** Current session-scoped model grant, or null before Python issues one. */
+  readonly getGrant?: () => ModelGrant | null;
+  /** Test seam: build the native runtime from the grant (fake stream). */
+  readonly createModelRuntime?: (grant: ModelGrant) => Promise<NativeModelRuntimeHandle>;
+}
 
 interface AdapterFacts {
   readonly schemaVersion: typeof PI_RUNTIME_ADAPTER_FACTS_SCHEMA;
@@ -645,7 +655,8 @@ export class CodingAgentHost {
   private store: PlatformSessionStore | null = null;
   private toolOperations: PlatformToolOperations | null = null;
   private runner: PiSessionRunner | null = null;
-  private modelRuntime: PlatformModelRuntime | null = null;
+  private modelRuntime: ModelRuntime | null = null;
+  private model: Model<Api> | null = null;
   private sessionToolDefinitions: readonly ToolDefinition[] | null = null;
   private unsubscribe: (() => void) | undefined;
   private pendingRestore: PendingRestoredInvocation | null = null;
@@ -670,12 +681,21 @@ export class CodingAgentHost {
   private settledTurn: TurnRecord | null = null;
   private maintenanceTurn: TurnRecord | null = null;
 
-  constructor(sendFrame: SendFrame, onFinished: Finished) {
+  private readonly options: CodingAgentHostOptions;
+
+  constructor(sendFrame: SendFrame, onFinished: Finished, options: CodingAgentHostOptions = {}) {
     if (typeof sendFrame !== "function" || typeof onFinished !== "function") {
       throw new Error("coding-agent host configuration is incomplete");
     }
+    if (options.getGrant !== undefined && typeof options.getGrant !== "function") {
+      throw new Error("coding-agent host grant accessor is invalid");
+    }
+    if (options.createModelRuntime !== undefined && typeof options.createModelRuntime !== "function") {
+      throw new Error("coding-agent host model runtime factory is invalid");
+    }
     this.sendFrame = sendFrame;
     this.onFinished = onFinished;
+    this.options = options;
   }
 
   getSessionManager(): SessionManager {
@@ -990,6 +1010,7 @@ export class CodingAgentHost {
     this.toolOperations = null;
     this.runner = null;
     this.modelRuntime = null;
+    this.model = null;
     this.sessionToolDefinitions = null;
     this.maintenanceTurn = null;
   }
@@ -1081,20 +1102,7 @@ export class CodingAgentHost {
       approval: turn.facts.approval,
       sendFrame: (frame) => this.emitFrame(frame),
     });
-    if (!this.modelRuntime) {
-      this.modelRuntime = createPlatformModelRuntime({
-        fact: turn.facts.model,
-        streamFn: (model, context, options) => {
-          try {
-            if (!this.runner) throw new Error("coding-agent model runner is unavailable");
-            return this.runner.streamFn(model, contextForBroker(context), options);
-          } catch (error) {
-            this.modelBoundaryError = new Error("coding-agent model request was rejected");
-            throw error;
-          }
-        },
-      });
-    }
+    if (!this.modelRuntime || !this.model) throw new Error("coding-agent native model runtime is unavailable");
     const customTools = this.toolOperations.getToolDefinitions();
     if (customTools.length !== turn.tools.length) throw new Error("coding-agent tool projection failed closed");
     if (!this.sessionToolDefinitions) {
@@ -1126,6 +1134,37 @@ export class CodingAgentHost {
   ): Promise<void> {
     if (this.session || this.store) throw new Error("coding-agent session was initialized twice");
     const sdk = await loadPiCodingAgent();
+    // Python grants the provider credential for this session over the private
+    // transport. The native runtime holds it in memory only; the secret-free
+    // adapter facts remain the journaled model identity, so both must agree.
+    const grant = this.options.getGrant?.() ?? null;
+    if (!grant) throw new Error("coding-agent model grant is unavailable");
+    if (
+      grant.providerId !== turn.facts.model.provider
+      || grant.modelId !== turn.facts.model.modelId
+      || grant.api !== turn.facts.model.api
+    ) throw new Error("coding-agent model grant correlation conflict");
+    const handle = await (this.options.createModelRuntime ?? createNativeModelRuntime)(grant);
+    // Path hygiene applies to every model request leaving this process for a
+    // hosted provider: strip host paths and enforce the frozen inline budget.
+    // Both dispatch entries (stream / streamSimple) must be covered — the SDK
+    // Agent uses streamSimple while session-level flows may call stream. The
+    // SDK treats a thrown stream boundary as non-fatal, so the failure must
+    // also land on modelBoundaryError to fail the turn closed.
+    const hygiene = <A extends unknown[]>(fn: (...args: A) => unknown): ((...args: A) => unknown) =>
+      (...args: A) => {
+        try {
+          args[1] = contextForBroker(args[1] as Context);
+        } catch (error) {
+          this.modelBoundaryError = new Error("coding-agent model request was rejected");
+          throw error;
+        }
+        return fn(...args);
+      };
+    handle.runtime.streamSimple = hygiene(handle.runtime.streamSimple.bind(handle.runtime)) as typeof handle.runtime.streamSimple;
+    handle.runtime.stream = hygiene(handle.runtime.stream.bind(handle.runtime)) as typeof handle.runtime.stream;
+    this.modelRuntime = handle.runtime;
+    this.model = handle.model;
     const root = turn.facts.resources.workspaceRoot || process.cwd();
     const platformRoot = turn.facts.resources.platformRoot;
     if (turn.facts.resources.resources.length > 0 && !turn.facts.resources.workspaceRoot) {
@@ -1177,12 +1216,12 @@ export class CodingAgentHost {
         manifestDigest: turn.facts.resources.manifestDigest,
       },
     });
-    if (!this.sessionToolDefinitions || !this.modelRuntime) throw new Error("coding-agent adapters are unavailable");
+    if (!this.sessionToolDefinitions || !this.modelRuntime || !this.model) throw new Error("coding-agent adapters are unavailable");
     const result = await sdk.createAgentSessionFromServices({
       services: {
         cwd: VIRTUAL_WORKSPACE_ROOT,
         agentDir: VIRTUAL_AGENT_ROOT,
-        modelRuntime: this.modelRuntime as unknown as import("@earendil-works/pi-coding-agent").ModelRuntime,
+        modelRuntime: this.modelRuntime,
         settingsManager: sdk.SettingsManager.inMemory({
           defaultThinkingLevel: (restoreState?.thinking_level || (turn.facts.model.reasoning ? "medium" : "off")) as ThinkingLevel,
           compaction: {
@@ -1200,7 +1239,7 @@ export class CodingAgentHost {
         diagnostics: [],
       },
       sessionManager: this.store.sessionManager,
-      model: this.modelRuntime.model,
+      model: this.model,
       thinkingLevel: (restoreState?.thinking_level || (turn.facts.model.reasoning ? "medium" : "off")) as ThinkingLevel,
         noTools: "all",
       tools: turn.tools.map((tool) => text(asRecord(tool)?.name, "tool name")),

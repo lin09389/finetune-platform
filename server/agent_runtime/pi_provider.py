@@ -21,6 +21,10 @@ from typing import Any
 
 from agent_session.repository import AgentSessionRepository
 from agent_session.runtime_contract import PI_BUILD_PROMPT, resolve_runtime_provider
+from cloud_models import CloudProviderRepository
+
+from core.config import settings
+from security.encryption import secure_storage
 
 from .approval_resume import (
     PiApprovalResolution,
@@ -45,6 +49,9 @@ from .protocol import (
     CompactPayload,
     FrameType,
     LifecyclePayload,
+    ModelGrantData,
+    ModelGrantFrame,
+    ModelGrantPayload,
     NavigateTreeFrame,
     NavigateTreePayload,
     ResolveApprovalFrame,
@@ -144,6 +151,131 @@ def _session_host() -> str:
     if value not in _PI_SESSION_HOSTS:
         raise PiRuntimeSelectionError("Pi session host selection is invalid")
     return value
+
+
+# Task 16F native-provider grant assembly. Python stays the credential
+# authority; the worker receives one in-memory, session-scoped grant.
+_MODEL_GRANT_API_OPENAI = "openai-completions"
+_MODEL_GRANT_API_ANTHROPIC = "anthropic-messages"
+_MODEL_GRANT_CONTEXT_WINDOW_BASELINE = 4_096
+_MODEL_GRANT_MAX_TOKENS_BASELINE = 512
+_LOCAL_INFERENCE_PROVIDERS = frozenset({"local", "ollama"})
+
+_cloud_provider_repository_instance: CloudProviderRepository | None = None
+
+
+def _cloud_provider_repository() -> CloudProviderRepository:
+    """Lazy singleton over the encrypted model-center provider store."""
+
+    global _cloud_provider_repository_instance
+    if _cloud_provider_repository_instance is None:
+        _cloud_provider_repository_instance = CloudProviderRepository(secure_storage)
+    return _cloud_provider_repository_instance
+
+
+def _model_grant_capabilities(provider: str, model: str) -> dict[str, Any]:
+    """Conservative capability resolution mirroring the lifecycle fact path."""
+
+    baseline: dict[str, Any] = {
+        "reasoning": False,
+        "input": ("text",),
+        "context_window": _MODEL_GRANT_CONTEXT_WINDOW_BASELINE,
+        "max_tokens": _MODEL_GRANT_MAX_TOKENS_BASELINE,
+    }
+    try:
+        config = _cloud_provider_repository().get(provider)
+    except Exception:  # noqa: BLE001 - unknown providers keep the baseline
+        return baseline
+    if not isinstance(config, Mapping):
+        return baseline
+    records = config.get("model_capabilities")
+    if not isinstance(records, Mapping):
+        return baseline
+    override = records.get(model)
+    if not isinstance(override, Mapping):
+        return baseline
+    reasoning = override.get("reasoning")
+    modalities = override.get("input")
+    context_window = override.get("context_window")
+    max_tokens = override.get("max_tokens")
+    if not isinstance(reasoning, bool):
+        return baseline
+    if (
+        not isinstance(modalities, (list, tuple))
+        or not modalities
+        or any(item not in {"text", "image"} for item in modalities)
+    ):
+        return baseline
+    if (
+        not isinstance(context_window, int)
+        or isinstance(context_window, bool)
+        or not 1 <= context_window <= 1_000_000_000
+    ):
+        return baseline
+    if (
+        not isinstance(max_tokens, int)
+        or isinstance(max_tokens, bool)
+        or not 1 <= max_tokens <= context_window
+    ):
+        return baseline
+    return {
+        "reasoning": reasoning,
+        "input": tuple(modalities),
+        "context_window": context_window,
+        "max_tokens": max_tokens,
+    }
+
+
+def _assemble_model_grant(session: Mapping[str, Any]) -> "ModelGrantData":
+    """Build the session-scoped provider grant from persisted authority."""
+
+    provider = str(session.get("provider") or "").strip()
+    model = str(session.get("model") or "").strip()
+    session_id = str(session.get("id") or session.get("session_id") or "").strip()
+    if not provider or not model or not session_id:
+        raise PiRuntimeSelectionError("Pi session model selection is incomplete")
+
+    if provider in _LOCAL_INFERENCE_PROVIDERS:
+        if settings.inference_execution_mode != "service":
+            raise PiRuntimeSelectionError(
+                "Pi native providers require the local inference service execution mode"
+            )
+        base_url = f"{settings.inference_service_url.rstrip('/')}/v1"
+        api_key = settings.inference_internal_api_key
+        api = _MODEL_GRANT_API_OPENAI
+    else:
+        try:
+            config = _cloud_provider_repository().get(provider)
+        except Exception as exc:  # noqa: BLE001 - fail closed, never fall back
+            raise PiRuntimeSelectionError("Pi model provider is not configured") from exc
+        if not isinstance(config, Mapping):
+            raise PiRuntimeSelectionError("Pi model provider is not configured")
+        api_key = str(config.get("api_key") or "").strip()
+        if not api_key:
+            raise PiRuntimeSelectionError("Pi model provider credentials are not configured")
+        raw_base_url = str(config.get("base_url") or "").strip().rstrip("/")
+        base_url = raw_base_url or None
+        interface = str(config.get("interface_format") or "").strip().lower()
+        api = (
+            _MODEL_GRANT_API_ANTHROPIC
+            if provider.strip().lower() == "anthropic" or interface == "anthropic-messages"
+            else _MODEL_GRANT_API_OPENAI
+        )
+
+    capabilities = _model_grant_capabilities(provider, model)
+    return ModelGrantData(
+        session_id=session_id,
+        provider_id=provider,
+        model_id=model,
+        api=api,
+        base_url=base_url,
+        api_key=api_key,
+        name=model,
+        reasoning=capabilities["reasoning"],
+        input=capabilities["input"],
+        context_window=capabilities["context_window"],
+        max_tokens=capabilities["max_tokens"],
+    )
 
 
 def _mapping(value: object, message: str) -> Mapping[str, Any]:
@@ -480,6 +612,26 @@ class PiRuntimeProvider:
         # Fan-out failure leaves the committed row for the normal outbox retry
         # path; it must never retry the provider turn.
 
+    def _send_model_grant(self, session: Mapping[str, Any], instance_id: str) -> None:
+        """Push the session-scoped provider credential to the worker.
+
+        Transport-only frame: never journaled, never replayed from the
+        outbox, and idempotent from the worker's perspective (a re-sent
+        grant simply replaces the in-memory entry).
+        """
+
+        grant = _assemble_model_grant(session)
+        frame = ModelGrantFrame(
+            frame_id=_new_id("pi-grant"),
+            correlation_id=f"grant-{grant.session_id}",
+            session_id=grant.session_id,
+            operation_id=f"grant-{grant.session_id}",
+            sequence=0,
+            sent_at=datetime.now(UTC),
+            payload=ModelGrantPayload(grant=grant),
+        )
+        self.registry.enqueue_outbound(instance_id, frame)
+
     async def start_turn(
         self,
         session_id: str,
@@ -581,6 +733,10 @@ class PiRuntimeProvider:
                 public_event=public_event,
             )
             self._publish_committed(session_id)
+            # The grant must precede the first turn frame on the same ordered
+            # transport so the native model runtime can be built at initialize.
+            if session_host == "coding-agent":
+                self._send_model_grant(session, worker.identity.instance_id)
             # ``send_command`` verifies the exact committed journal/operation
             # fact again immediately before queueing the frame.
             self.registry.send_command(worker.identity.instance_id, start)
@@ -675,6 +831,8 @@ class PiRuntimeProvider:
                 summary["duplicate"] += 1
                 continue
             try:
+                if host == "coding-agent":
+                    self._send_model_grant(self._session(dispatch.session_id), runtime_instance_id)
                 # WorkerRegistry verifies the exact committed runtime.restore
                 # operation immediately before putting the frame on the wire.
                 self.registry.send_command(runtime_instance_id, dispatch.frame)
@@ -1908,6 +2066,8 @@ class PiRuntimeProvider:
                 payload=restore_payload,
             )
             if not restore_write.duplicate:
+                if _session_host() == "coding-agent":
+                    self._send_model_grant(self._session(invocation.session_id), worker.identity.instance_id)
                 self.registry.send_command(worker.identity.instance_id, restore)
 
         resolution_frame = ResolveApprovalFrame(

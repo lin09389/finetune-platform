@@ -4,6 +4,7 @@
     "message.completed",
     "message.started",
     "model.completion",
+    "model.grant",
     "model.delta",
     "model.error",
     "model.sample",
@@ -221,6 +222,33 @@
       "sequence": 0,
       "session_id": "sess-1",
       "type": "runtime.close_session"
+    },
+    {
+      "schema_version": "agent.pi.runtime.v1",
+      "frame_id": "golden-model-grant",
+      "correlation_id": "grant-session-1",
+      "session_id": "session-1",
+      "operation_id": "grant-session-1",
+      "sequence": 0,
+      "type": "model.grant",
+      "sent_at": "2026-08-09T00:00:00.000Z",
+      "payload": {
+        "grant": {
+          "session_id": "session-1",
+          "provider_id": "deepseek",
+          "model_id": "deepseek-chat",
+          "api": "openai-completions",
+          "base_url": "https://api.deepseek.com/v1",
+          "api_key": "golden-fixture-grant-key",
+          "name": "deepseek-chat",
+          "reasoning": false,
+          "input": [
+            "text"
+          ],
+          "context_window": 4096,
+          "max_tokens": 512
+        }
+      }
     },
     {
       "correlation_id": "corr-1",
