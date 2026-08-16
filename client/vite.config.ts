@@ -38,6 +38,11 @@ export default defineConfig({
           if (id.includes('antd') || id.includes('@ant-design') || id.includes('/rc-')) return 'vendor-ui'
           if (id.includes('echarts') || id.includes('recharts')) return 'vendor-charts'
           if (id.includes('react-markdown') || id.includes('remark-gfm')) return 'vendor-markdown'
+          // KaTeX is used by both the chat renderer and the dormant legacy
+          // markdown renderer. Keep its large font/table payload out of the
+          // ChatNew route chunk when the legacy renderer is removed from the
+          // production Agent route.
+          if (id.includes('/katex/') || id.includes('\\katex\\')) return 'vendor-katex'
           if (id.includes('zustand')) return 'vendor-store'
 
           return undefined
