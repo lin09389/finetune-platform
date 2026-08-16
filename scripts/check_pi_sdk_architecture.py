@@ -2,8 +2,9 @@
 """Non-blocking-ready static inventory for the Pi SDK cutover boundary.
 
 The checker deliberately inspects a small set of production entrypoints. Tests,
-documentation, generated dependencies, and the dormant legacy transports are
-classified outside the blocking surface. CI wiring is intentionally deferred.
+documentation, generated dependencies, and dormant rollback-only renderer
+modules are classified outside the blocking surface. CI wiring is intentionally
+deferred.
 """
 
 from __future__ import annotations
@@ -743,7 +744,7 @@ def architecture_inventory(root: str | Path) -> list[tuple[str, str, str]]:
         (
             "legacy rollback",
             "server/api/agent_sessions.py",
-            "Agent SSE remains available before Task 17",
+            "Agent SSE removed; historical/rollback code is not a Pi production owner",
         ),
         (
             "renderer route",

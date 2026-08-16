@@ -110,9 +110,11 @@ function requiredEnv(name: string): string {
 }
 
 function sessionHostFromEnvironment(): SessionHostName {
-  const value = (runtimeProcess.PI_SESSION_HOST || "core").trim().toLowerCase();
-  if (value === "core" || value === "coding-agent") return value;
-  throw Object.assign(new Error("invalid Pi session host"), { code: "PI_SESSION_HOST_INVALID" });
+  const value = (runtimeProcess.PI_SESSION_HOST || "coding-agent").trim().toLowerCase();
+  if (value === "coding-agent") return value;
+  throw Object.assign(new Error("Pi session host selection is invalid; only Coding Agent SDK is supported"), {
+    code: "PI_SESSION_HOST_INVALID",
+  });
 }
 
 function providerCredentialKey(key: string): boolean {

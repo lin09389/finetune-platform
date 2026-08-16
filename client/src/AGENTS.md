@@ -6,9 +6,9 @@
 
 - **能力分层对齐**：`capability/tiers.ts`（`ROUTE_CAPABILITY` 路径 → capability id）+ `ExperimentalRouteGuard.tsx` + Sidebar 徽章。运行时权威是后端 `/api/info` 的 `capability_tiers` / `experimental_enabled`。
 - **API 客户端收敛（阶段 4）**：REST 请求统一走 `services/*`（`api.ts` 主 Axios 或领域 `*Api.ts`）。`API_BASE_URL` 解析顺序：Electron → `import.meta.env.VITE_API_URL` → `http://{hostname}:8010`。
-- **流式/SSE 例外**：允许通过 `API_BASE_URL` + `EventSource` / `StreamManager` / `utils/agentSessionStream.ts` 拼 URL（非 REST CRUD）。Agent SSE 连接逻辑集中在 `utils/agentSessionStream.ts`，断线退避重连由其统一负责。
+- **Agent 流式边界**：Pi Build 只使用 `agent.client.v2` 的单条认证 WebSocket；页面、组件和领域服务不得创建 Agent `EventSource` 或拼接 `/agent-sessions/*/events/stream` URL。Training/evaluation 等非-Agent SSE 仍按各自领域约定维护。
 - **错误信息**：优先 `extractApiErrorMessage` / `getApiErrorMessage`；非 2xx 由 Axios 拦截抛错。
-- **Agent Workbench**：`agent/` + `/agent` 路由是唯一生产 Agent 界面，也是 `/` 的默认跳转目标；协议解析在 `agent/protocol/`，归一化 reducer 与传输在 `agent/runtime/`、`agent/transport/`。
+- **Agent Workbench**：`agent/` + `/agent` 路由是唯一生产 Agent 界面，也是 `/` 的默认跳转目标；Pi Build 的协议解析、归一化 reducer 与 WebSocket 传输在 `agent/protocol/`、`agent/runtime/`、`agent/transport/`。旧 Agent SSE/legacy workbench 不属于生产路由。
 - **聊天隔离**：`pages/ChatNew.tsx`（`/chat`）只负责普通聊天（含消息虚拟化）。
 - **样式入口**：全局 CSS 与设计 token 唯一入口是 `styles/index.css`（`main.tsx` 导入），不是根 `index.css`。动效封装在 `components/motion/`，token 在 `theme/motion-tokens.ts`。
 - **状态管理**：Zustand（`store/`）。`chatStore` 的 `partialize` 必须剥离 `cloudConfig.config.api_key`，禁止持久化 API key。

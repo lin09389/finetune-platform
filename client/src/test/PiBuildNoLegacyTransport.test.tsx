@@ -119,7 +119,7 @@ describe('Pi Build never starts legacy SSE', () => {
       metadata: { runtime_provider: 'deepagents' },
     }));
     render(<AgentWorkbenchRoute persistence={persistence('session-legacy')} />);
-    expect(await screen.findByTestId('legacy-agent-workbench')).toBeInTheDocument();
+    expect(await screen.findByTestId('workbench-route-legacy-disabled')).toBeInTheDocument();
     expect(screen.queryByTestId('pi-agent-workbench')).not.toBeInTheDocument();
   });
 });

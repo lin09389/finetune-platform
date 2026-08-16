@@ -9,7 +9,7 @@
 - **experimental 双挂载**：experimental 能力（cua/heartbeat/mcp/gateway/ocr 等）启用时挂 `/experimental/*` 并保留 legacy 别名；关闭时不注册。不要在路由内自行判断开关。
 - **鉴权依赖**：使用 `security/auth_middleware.py` 的 `get_current_user` / `require_roles` / `require_cua_admin`；`/cua/*` 路由级强制 `Depends(require_cua_admin)`，`DEBUG` 不放行。
 - **降级语义**：下游服务（inference gateway / facade 等）不可用时返回 503/504 + `Retry-After`，不得返回占位成功。
-- **SSE 端点**：（如 `/training/progress/stream`、`/agent-sessions/{id}/events/stream`）必须关闭代理缓冲并维持心跳。
+- **SSE 端点**：仅 Training/Evaluation 等仍存活的领域流（如 `/training/progress/stream`）必须关闭代理缓冲并维持心跳；Pi Build Agent 实时状态走 `agent.client.v2` WebSocket，已移除 Agent Session SSE。
 - **长任务解耦**：HTTP 处理器只提交请求或决策；prompt/resume/评估等长耗时执行走后台任务（`BackgroundTaskManagerService`、评估后台 run），禁止在请求内 `await` 长耗时模型调用。
 - **阻塞 I/O**：经 `asyncio.to_thread` 卸下事件循环，不得阻塞主 loop。
 - **路径安全**：涉及用户提供路径的接口（如 `/context/scan`）必须走 `workspace/path_policy.py` 校验：越界 403、非法 400。

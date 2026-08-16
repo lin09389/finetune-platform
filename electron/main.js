@@ -84,7 +84,7 @@ function assertPiBootstrapResponse(payload, runtimeInstanceId, processBindingId)
     || payload.protocol_version !== 'agent.pi.runtime.v1'
     || typeof payload.websocket_url !== 'string'
     || typeof payload.websocket_path !== 'string'
-    || (payload.session_host !== 'core' && payload.session_host !== 'coding-agent')
+    || payload.session_host !== 'coding-agent'
     || typeof payload.token !== 'string'
     || payload.token.length < 32) {
     throw piBootstrapError('PI_RUNTIME_BOOTSTRAP_INVALID');

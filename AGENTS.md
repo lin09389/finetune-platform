@@ -276,7 +276,7 @@ python -m pytest server/tests/test_agent_session_deepagents_runtime.py server/te
 
 位于 `client/src/test/`，Vitest + React Testing Library。运行：`cd client && npm test`（watch）或 `npx vitest run`（单次）。
 
-主要覆盖：动效（`motion.test.tsx`）、能力分层（`capabilityTiers.test.ts`、`ExperimentalRouteGuard.test.tsx`、`Sidebar.test.tsx`）、Agent Session SSE（`agentSessionStream.test.ts`）、Agent Workbench（`AgentWorkbenchRuntime.test.tsx` 等；专用命令 `npm run test:agent-foundation`）、页面 smoke（ga/beta/experimental）、运行时（`RuntimeContext.test.tsx`）、Chat（`useChatStream.test.ts`、`ChatNewVirtualization.test.tsx`）、安全/XSS（`highlightLog.test.ts`）、Agent 业务门控（共享事件夹具对比最终 Store 投影）等。约定与验证命令详见 `client/src/AGENTS.md`。
+主要覆盖：动效（`motion.test.tsx`）、能力分层（`capabilityTiers.test.ts`、`ExperimentalRouteGuard.test.tsx`、`Sidebar.test.tsx`）、Agent Workbench 的 `agent.client.v2` 投影/重连（`PiBuildReconnect.test.tsx` 等；专用命令 `npm run test:agent-foundation`）、页面 smoke（ga/beta/experimental）、运行时（`RuntimeContext.test.tsx`）、Chat（`useChatStream.test.ts`、`ChatNewVirtualization.test.tsx`）、安全/XSS（`highlightLog.test.ts`）、Agent 业务门控（共享事件夹具对比最终 Store 投影）等。Training/Evaluation 的 SSE 测试仍按各自领域维护。约定与验证命令详见 `client/src/AGENTS.md`。
 
 ## 常见问题
 

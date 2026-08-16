@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +28,7 @@ from agent_session.models import (
     AgentWorkspaceResponse,
 )
 from agent_session.service import AgentSessionService
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 
 from api.workspace import AgentWorkspaceNotFoundError
 from core.config import settings
@@ -44,12 +40,6 @@ from security.jwt_auth import Role, TokenPayload
 router = APIRouter(prefix="/agent-sessions", tags=["Agent Sessions"])
 _AGENT_SESSION_SERVICE: AgentSessionService | None = None
 _AGENT_FRONTEND_DIAGNOSTICS_REPOSITORY: AgentFrontendDiagnosticsRepository | None = None
-
-
-def _session_status(session: Any) -> str | None:
-    if isinstance(session, dict):
-        return session.get("status")
-    return getattr(session, "status", None)
 
 
 def _session_metadata(session: Any) -> dict[str, Any]:
@@ -75,11 +65,6 @@ def _user_can_access_session(session: Any, current_user: TokenPayload) -> bool:
 def _enforce_session_access(session: Any, current_user: TokenPayload) -> None:
     if not _user_can_access_session(session, current_user):
         raise HTTPException(status_code=403, detail="Agent session access denied")
-
-
-def _sse_event(event_name: str, data: dict[str, Any], event_id: str | None = None) -> str:
-    event_id_line = f"id: {event_id}\n" if event_id else ""
-    return f"{event_id_line}event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 async def _require_accessible_session(
@@ -475,140 +460,6 @@ async def list_agent_session_events(
 ):
     await _require_accessible_session(service, session_id, current_user)
     return await run_sync(service.list_events, session_id)
-
-
-@router.get("/events/stream")
-async def stream_all_agent_session_events(
-    service: AgentSessionService = Depends(get_agent_session_service),
-    current_user: TokenPayload = Depends(get_agent_session_user),
-):
-    """Global SSE stream for multi-session awareness.
-
-    Delivers events from all sessions the current user can access, so the
-    workbench can surface status changes (completed/failed/permission needed)
-    even when the user is viewing a different session.
-    """
-
-    async def event_stream():
-        yield "retry: 5000\n\n"
-        queue = service.subscribe_global_events()
-        last_heartbeat = time.monotonic()
-        heartbeat_interval = 20.0
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=heartbeat_interval)
-                except TimeoutError:
-                    now = time.monotonic()
-                    if now - last_heartbeat >= heartbeat_interval:
-                        yield ": heartbeat\n\n"
-                        last_heartbeat = now
-                    continue
-
-                session_id = str(event.get("session_id") or "")
-                if not session_id:
-                    continue
-
-                # Permission filter: only deliver events the user can access.
-                try:
-                    session = await run_sync(service.get_session, session_id)
-                    if session and not _user_can_access_session(session, current_user):
-                        continue
-                except Exception:
-                    continue
-
-                chunk = await run_sync(service.build_stream_chunk, event)
-                yield _sse_event("agent_session_event", chunk, str(chunk.get("id") or ""))
-                last_heartbeat = time.monotonic()
-        finally:
-            service.unsubscribe_global_events(queue)
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
-    )
-
-
-@router.get("/{session_id}/events/stream")
-async def stream_agent_session_events(
-    session_id: str,
-    since_event_id: str | None = None,
-    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
-    service: AgentSessionService = Depends(get_agent_session_service),
-    current_user: TokenPayload = Depends(get_agent_session_user),
-):
-    await _require_accessible_session(service, session_id, current_user)
-
-    async def event_stream():
-        initial_since_id = since_event_id or last_event_id
-        seen = {initial_since_id: True} if initial_since_id else {}
-        since_id = initial_since_id
-        last_heartbeat = time.monotonic()
-        heartbeat_interval = 15.0
-        yield "retry: 3000\n\n"
-
-        queue = service.subscribe_events(session_id)
-        try:
-            snapshot = await run_sync(service.build_session_snapshot_chunk, session_id)
-            yield _sse_event("agent_session_event", snapshot, str(snapshot.get("id") or ""))
-            last_heartbeat = time.monotonic()
-
-            for event in await run_sync(service.list_events, session_id, since_id):
-                if event.get("id") in seen:
-                    continue
-                if len(seen) >= 1000:
-                    seen.pop(next(iter(seen)))
-                seen[event["id"]] = True
-                since_id = event["id"]
-                chunk = await run_sync(service.build_stream_chunk, event)
-                yield _sse_event("agent_session_event", chunk, str(chunk.get("id") or ""))
-                last_heartbeat = time.monotonic()
-
-            session = await run_sync(service.get_session, session_id)
-            status = _session_status(session)
-            if status in AgentSessionService.TERMINAL_STATUSES:
-                yield _sse_event("agent_session_done", {"status": status})
-                return
-
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=heartbeat_interval)
-                except TimeoutError:
-                    now = time.monotonic()
-                    if now - last_heartbeat >= heartbeat_interval:
-                        yield ": heartbeat\n\n"
-                        last_heartbeat = now
-                    session = await run_sync(service.get_session, session_id)
-                    status = _session_status(session)
-                    if status in AgentSessionService.TERMINAL_STATUSES:
-                        yield _sse_event("agent_session_done", {"status": status})
-                        break
-                    continue
-
-                event_id = event.get("id", "")
-                if event_id in seen:
-                    continue
-                if len(seen) >= 1000:
-                    seen.pop(next(iter(seen)))
-                seen[event_id] = True
-                since_id = event_id
-                chunk = await run_sync(service.build_stream_chunk, event)
-                yield _sse_event("agent_session_event", chunk, str(chunk.get("id") or ""))
-                last_heartbeat = time.monotonic()
-
-                session_status = chunk.get("session_status")
-                if session_status in AgentSessionService.TERMINAL_STATUSES:
-                    yield _sse_event("agent_session_done", {"status": session_status})
-                    break
-        finally:
-            service.unsubscribe_events(session_id, queue)
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
-    )
 
 
 @router.get("/{session_id}/artifacts/{artifact_id:path}/original")

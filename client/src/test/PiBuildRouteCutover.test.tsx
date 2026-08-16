@@ -399,7 +399,7 @@ describe('Pi Build route classification', () => {
       metadata: { runtime_provider: 'pi' },
     }));
     renderRoute('session-train');
-    expect(await screen.findByTestId('legacy-agent-workbench')).toBeInTheDocument();
+    expect(await screen.findByTestId('workbench-route-legacy-disabled')).toBeInTheDocument();
     expect(screen.queryByTestId('pi-agent-workbench')).not.toBeInTheDocument();
   });
 
@@ -419,7 +419,7 @@ describe('Pi Build route classification', () => {
     expect(screen.queryByTestId('legacy-agent-workbench')).not.toBeInTheDocument();
   });
 
-  it('mounts the independent legacy branch only for an explicit non-Pi session', async () => {
+  it('fails closed for an explicit non-Pi session after the legacy route removal', async () => {
     apiMocks.getAgentSession.mockResolvedValue(sessionFacts({
       id: 'session-legacy',
       agent_id: 'build',
@@ -427,7 +427,7 @@ describe('Pi Build route classification', () => {
       metadata: { runtime_provider: 'deepagents' },
     }));
     renderRoute('session-legacy');
-    expect(await screen.findByTestId('legacy-agent-workbench')).toBeInTheDocument();
+    expect(await screen.findByTestId('workbench-route-legacy-disabled')).toBeInTheDocument();
     expect(screen.queryByTestId('pi-agent-workbench')).not.toBeInTheDocument();
   });
 

@@ -49,11 +49,10 @@ function bootstrapPayload(sessionHost = 'coding-agent') {
   };
 }
 
-test('main bootstrap validation requires Python-authoritative core or coding-agent session_host', () => {
+test('main bootstrap validation requires the Coding Agent SDK session_host', () => {
   const functions = loadBootstrapFunctions({ fetchImpl: async () => {}, fork: () => ({}) });
   assert.equal(functions.assertPiBootstrapResponse(bootstrapPayload(), 'runtime-1', 'process-1').session_host, 'coding-agent');
-  assert.equal(functions.assertPiBootstrapResponse(bootstrapPayload('core'), 'runtime-1', 'process-1').session_host, 'core');
-  for (const invalid of [undefined, 'deepagents']) {
+  for (const invalid of [undefined, 'core', 'deepagents']) {
     const payload = bootstrapPayload();
     if (invalid === undefined) delete payload.session_host;
     else payload.session_host = invalid;

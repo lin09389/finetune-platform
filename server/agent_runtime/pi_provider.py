@@ -98,7 +98,7 @@ class PiTurnHandle:
     turn_id: str
     runtime_instance_id: str
     tools: tuple[dict[str, Any], ...]
-    session_host: str = "core"
+    session_host: str = "coding-agent"
 
 
 _LIFECYCLE_TYPES: frozenset[FrameType] = frozenset(
@@ -126,7 +126,7 @@ def _safe_public(value: object) -> object:
 
 
 _PI_SESSION_HOST_ENV = "PI_SESSION_HOST"
-_PI_SESSION_HOSTS = frozenset({"core", "coding-agent"})
+_PI_SESSION_HOSTS = frozenset({"coding-agent"})
 _PI_RUNTIME_ADAPTER_FACTS_KEY = "__pi_runtime_adapter_facts__"
 _PI_RUNTIME_ADAPTER_FACTS_SCHEMA = "platform.agent-session-facts.v1"
 _PI_RESOURCE_FACTS_SCHEMA = "platform.resource-manifest.v1"
@@ -147,9 +147,11 @@ _SECRET_FACT_KEYS = frozenset(
 
 
 def _session_host() -> str:
-    value = os.environ.get(_PI_SESSION_HOST_ENV, "core").strip().lower()
+    value = os.environ.get(_PI_SESSION_HOST_ENV, "coding-agent").strip().lower()
     if value not in _PI_SESSION_HOSTS:
-        raise PiRuntimeSelectionError("Pi session host selection is invalid")
+        raise PiRuntimeSelectionError(
+            "Pi session host selection is invalid; only Coding Agent SDK is supported"
+        )
     return value
 
 

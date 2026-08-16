@@ -1,21 +1,27 @@
 import { Button } from 'antd';
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getAgentSession, type AgentSession } from '../../services/api';
 import type { RecentAgentSession } from '../runtime/agentRuntime';
 import type { PiWorkbenchController } from '../runtime/piWorkbenchController';
-import type { AgentRuntimePersistence } from '../runtime/useAgentWorkbench';
 import { persistAgentRuntime, readPersistedAgentRuntime } from '../runtime/sessionPersistence';
-import type { AgentTransport } from '../transport/agentTransport';
 import PiAgentWorkbench from './PiAgentWorkbench';
 import styles from './AgentWorkbench.module.css';
 
-const AgentWorkbenchPage = lazy(() => import('./AgentWorkbenchPage'));
-
 export interface AgentWorkbenchRouteProps {
-  transport?: AgentTransport;
-  persistence?: AgentRuntimePersistence;
+  /**
+   * Retained as an ignored compatibility prop for callers that have not yet
+   * removed the legacy route adapter.  The production route never imports or
+   * mounts the legacy Agent workbench.
+   */
+  transport?: unknown;
+  persistence?: RoutePersistence;
   piController?: PiWorkbenchController;
 }
+
+type RoutePersistence = {
+  read: typeof readPersistedAgentRuntime;
+  write: typeof persistAgentRuntime;
+};
 
 export type WorkbenchIdentity = 'pi' | 'legacy' | 'ambiguous';
 
@@ -103,11 +109,10 @@ function recentPiSession(sessionId: string): RecentAgentSession {
 }
 
 export default function AgentWorkbenchRoute({
-  transport,
   persistence,
   piController,
 }: AgentWorkbenchRouteProps) {
-  const store = useMemo<AgentRuntimePersistence>(
+  const store = useMemo<RoutePersistence>(
     () => persistence ?? { read: readPersistedAgentRuntime, write: persistAgentRuntime },
     [persistence],
   );
@@ -123,17 +128,6 @@ export default function AgentWorkbenchRoute({
     activeSessionId ? 'loading' : 'idle',
   );
   const [retry, setRetry] = useState(0);
-
-  const boundPersistence = useMemo<AgentRuntimePersistence>(() => ({
-    read: store.read,
-    write: (value) => {
-      store.write(value);
-      setRecentSessions(value.sessions);
-      setActiveSessionId(value.activeSessionId);
-      setSession(null);
-      setLookup(value.activeSessionId ? 'loading' : 'idle');
-    },
-  }), [store]);
 
   const selectPiSession = useCallback((sessionId: string) => {
     const next = recentSessions;
@@ -244,11 +238,10 @@ export default function AgentWorkbenchRoute({
   }
   if (identity === 'legacy') {
     return (
-      <div data-testid="legacy-agent-workbench">
-        <Suspense fallback={<RouteStatus testId="workbench-route-loading" message="正在打开工作台" />}>
-          <AgentWorkbenchPage transport={transport} persistence={boundPersistence} />
-        </Suspense>
-      </div>
+      <RouteStatus
+        testId="workbench-route-legacy-disabled"
+        message="旧版 Agent 会话已停用，请创建新的 Pi Build 任务"
+      />
     );
   }
   return (

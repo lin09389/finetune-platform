@@ -119,14 +119,19 @@ def _runtime(
 
 
 @pytest.mark.asyncio
-async def test_default_host_is_core_and_keeps_task8_wire_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_default_host_is_coding_agent_and_requires_the_sdk_facts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("PI_SESSION_HOST", raising=False)
-    repository, registry, provider = _runtime(tmp_path, adapter_facts=False)
+    repository, registry, provider = _runtime(tmp_path, adapter_facts=True)
     handle = await provider.start_turn("session-1", "read the file")
+    grant = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    assert grant.type.value == "model.grant"
     assert frame.type.value == "runtime.start_turn"
     assert handle.turn_id == frame.payload.turn.turn_id
-    assert all("__pi_runtime_adapter_facts__" not in tool for tool in frame.payload.turn.tools)
+    assert any("__pi_runtime_adapter_facts__" in tool for tool in frame.payload.turn.tools)
     assert len(repository.list_journal("session-1")) == 1
 
 

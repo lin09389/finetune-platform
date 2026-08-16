@@ -174,7 +174,7 @@ def test_bootstrap_token_is_hidden_from_dto_repr_and_capability_drift_is_stable(
         protocol_version="agent.pi.runtime.v1",
         websocket_url="ws://127.0.0.1:8010/internal/agent-runtime/ws/runtime-1/process-1",
         websocket_path="/internal/agent-runtime/ws/runtime-1/process-1",
-        session_host="core",
+        session_host="coding-agent",
         token="secret-runtime-token-that-must-not-appear",
     )
     assert "secret-runtime-token" not in repr(dto)
@@ -182,7 +182,7 @@ def test_bootstrap_token_is_hidden_from_dto_repr_and_capability_drift_is_stable(
     app, _ = make_app()
     with TestClient(LoopbackClientApp(app)) as client:
         default_payload = bootstrap(client)
-        assert default_payload["session_host"] == "core"
+        assert default_payload["session_host"] == "coding-agent"
         payload = {
             "schema_version": "agent.pi.runtime.bootstrap.v1",
             "runtime_name": "pi",

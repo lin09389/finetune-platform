@@ -192,7 +192,7 @@ class RuntimeBootstrapResponse(_StrictDTO):
     protocol_version: Literal["agent.pi.runtime.v1"]
     websocket_url: str
     websocket_path: str
-    session_host: Literal["core", "coding-agent"]
+    session_host: Literal["coding-agent"]
     token: str = Field(repr=False, min_length=32)
 
 

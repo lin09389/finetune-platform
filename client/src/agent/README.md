@@ -9,14 +9,14 @@ This directory owns the production Agent Workbench. `/agent` is the only Agent p
 - `diagnostics`: bounded per-session browser details and aggregate reporting
 - `protocol`: wire-contract types and decoders
 - `runtime`: normalized state and reducers
-- `transport`: REST/SSE connectivity
+- `transport`: REST plus the authenticated `agent.client.v2` WebSocket
 - `commands`: user-initiated operations
 - `selectors`: UI-facing derived state
 - `components`: Agent-owned presentation
 - `workbench`: route, responsive shell, and page composition
 - `testing`: sanitized event fixtures and canonical Store projections
 
-The Workbench consumes the backend workspace aggregate as its authoritative snapshot and uses SSE for incremental updates and refresh triggers.
+The Pi Workbench consumes the backend projection/outbox snapshot as its authoritative state and uses the authenticated `agent.client.v2` WebSocket for incremental updates, acknowledgements, resync, and refresh triggers. Training and evaluation streams are separate domain transports and are not Agent Workbench dependencies.
 User actions pass through the typed command executor so endpoint ordering, idempotency, partial-session recovery, stream restarts, and refresh directives stay outside presentation components.
 
 ## Business Contract
@@ -36,7 +36,7 @@ Every workflow below must remain covered before an Agent change is merged:
 |---|---|
 | Session lifecycle | Create, select, stop, refresh, and restore a session without duplicate work |
 | Prompt execution | Submit once and continue execution in a background task |
-| Event streaming | Merge snapshots and SSE deltas in order, including reconnects with `since_event_id` |
+| Event streaming | Merge snapshots and WebSocket batches in order, including reconnects with cursor/resync |
 | Permissions | Resolve each pending approval once and resume outside the HTTP request |
 | Failure recovery | Surface tool failures, loop guards, and node recovery with actionable state |
 | Subagents | Reflect child running, waiting, failed, cancelled, and completed states in the parent |
@@ -66,4 +66,4 @@ Session aliases, pins, and archive visibility are backend-owned preferences stor
 - `npx vitest run --testTimeout=15000`
 - `npm run build`
 - Backend Agent Session, DeepAgents, execution plan, permission, recovery, workspace, async-task, and terminal contract tests
-- Browser verification of create, prompt, SSE state, model failure, node recovery, refresh restoration, session search, timeline filtering, desktop layout, and mobile drawers
+- Browser verification of create, prompt, WebSocket projection state, model failure, node recovery, refresh restoration, session search, timeline filtering, desktop layout, and mobile drawers
