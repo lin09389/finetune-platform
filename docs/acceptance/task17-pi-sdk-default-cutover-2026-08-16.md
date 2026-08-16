@@ -1,8 +1,8 @@
 # Task 17 Pi SDK default cutover handoff
 
-Date: 2026-08-16  
-Branch: `task17-pi-sdk-default-cutover`  
-Base: `bb421697c8d6997163aa238e6e3476ff65ffb33b`  
+Date: 2026-08-16
+Branch: `task17-pi-sdk-default-cutover`
+Base: `bb421697c8d6997163aa238e6e3476ff65ffb33b`
 Status: **IMPLEMENTATION-READY / RELEASE-BLOCKED**
 
 This is an implementation and handoff record, not a final Task 17 acceptance.
