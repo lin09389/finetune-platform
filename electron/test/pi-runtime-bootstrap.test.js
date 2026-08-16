@@ -84,6 +84,20 @@ test('production spawnPiRuntime passes only the strict bootstrap host into the m
   assert.equal(fetchRequest.url, 'http://127.0.0.1:8010/internal/agent-runtime/bootstrap');
 });
 
+test('minimal worker environment rejects the legacy Core host', () => {
+  const functions = loadBootstrapFunctions({ fetchImpl: async () => {}, fork: () => ({}) });
+  assert.throws(
+    () => functions.minimalPiWorkerEnvironment({
+      websocketUrl: bootstrapPayload().websocket_url,
+      token: 'x'.repeat(32),
+      runtimeInstanceId: 'runtime-1',
+      processBindingId: 'process-1',
+      sessionHost: 'core',
+    }),
+    (error) => error.code === 'PI_RUNTIME_BOOTSTRAP_INVALID',
+  );
+});
+
 test('production spawnPiRuntime refuses missing bootstrap host before forking', async () => {
   let forked = false;
   const functions = loadBootstrapFunctions({

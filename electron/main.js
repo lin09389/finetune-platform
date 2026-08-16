@@ -141,7 +141,7 @@ async function requestPiRuntimeBootstrap({ internalServiceKey, runtimeInstanceId
 }
 
 function minimalPiWorkerEnvironment({ websocketUrl, token, runtimeInstanceId, processBindingId, sessionHost }) {
-  if (sessionHost !== 'core' && sessionHost !== 'coding-agent') {
+  if (sessionHost !== 'coding-agent') {
     throw piBootstrapError('PI_RUNTIME_BOOTSTRAP_INVALID');
   }
   const environment = {};
