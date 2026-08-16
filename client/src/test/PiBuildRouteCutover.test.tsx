@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSession } from '../services/api';
-import type { AgentRuntimePersistence } from '../agent/runtime/useAgentWorkbench';
+import type { AgentRuntimePersistence } from '../agent/runtime/sessionPersistence';
 import type {
   AgentClientTicketGrant,
   AgentClientTicketRequest,
@@ -23,7 +23,6 @@ import {
   type PiWorkbenchTransport,
   type PiWorkbenchTransportFactory,
 } from '../agent/runtime/piWorkbenchController';
-import type { AgentTransport } from '../agent/transport/agentTransport';
 import AgentWorkbenchRoute from '../agent/workbench/AgentWorkbenchRoute';
 import PiAgentWorkbench from '../agent/workbench/PiAgentWorkbench';
 import { timelineEntriesFromProjection } from '../agent/workbench/piWorkbenchViewModel';
@@ -318,28 +317,6 @@ function controllerFixture() {
   return { controller, transports, tickets, timers };
 }
 
-function silentTransport(): AgentTransport {
-  return {
-    listAgents: vi.fn().mockResolvedValue([]),
-    listSessions: vi.fn().mockResolvedValue([]),
-    createSession: vi.fn(),
-    getSession: vi.fn(),
-    updateSessionPreferences: vi.fn(),
-    getWorkspace: vi.fn(),
-    prompt: vi.fn(),
-    interrupt: vi.fn(),
-    decidePermission: vi.fn(),
-    approvePermission: vi.fn(),
-    rejectPermission: vi.fn(),
-    recoverNode: vi.fn(),
-    startAsyncTask: vi.fn(),
-    cancelAsyncTask: vi.fn(),
-    reportDiagnostics: vi.fn().mockResolvedValue({ accepted: 0 }),
-    connectStream: vi.fn().mockReturnValue({ close: vi.fn() }),
-    connectGlobalStream: vi.fn().mockReturnValue({ close: vi.fn() }),
-  } as AgentTransport;
-}
-
 function uniqueCommands(
   commands: Array<{ kind: PiClientCommandKind; commandId: string }>,
   kind?: PiClientCommandKind,
@@ -352,7 +329,6 @@ function renderRoute(activeSessionId: string | null) {
   return render(
     <AgentWorkbenchRoute
       persistence={persistence(activeSessionId)}
-      transport={silentTransport()}
     />,
   );
 }

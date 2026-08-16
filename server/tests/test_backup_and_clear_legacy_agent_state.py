@@ -176,6 +176,19 @@ def _create_fixture(tmp_path: Path) -> tuple[Path, Path]:
     return db_path, checkpoint_path
 
 
+def test_cli_help_identifies_task17_cutover() -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "backup_and_clear_legacy_agent_state.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert "Task 17" in result.stdout
+    assert "Task 16E" not in result.stdout
+
+
 def _quiesce_fixture(db_path: Path) -> None:
     with sqlite3.connect(db_path) as conn:
         conn.executescript(

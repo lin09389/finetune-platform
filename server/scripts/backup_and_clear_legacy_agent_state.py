@@ -5,7 +5,7 @@ initializes a database, never copies a live ``-wal``/``-shm`` pair, and never
 serializes row payloads into its manifest.  A caller must provide the exact
 database path and an exact confirmation path for destructive operations.
 
-The public helpers are also used by the Task 16E disposable-database tests:
+The public helpers are also used by the Task 17 disposable-database tests:
 ``dry_run`` is read-only, ``backup_database`` uses SQLite's backup API,
 ``apply_clear`` performs a scoped transactional clear, and
 ``restore_database`` restores only the recorded Agent/checkpoint tables.
@@ -881,7 +881,7 @@ def restore_database(
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Task 16E fail-closed Agent backup/clear/restore rehearsal")
+    parser = argparse.ArgumentParser(description="Task 17 fail-closed Agent backup/clear/restore cutover")
     parser.add_argument("--mode", choices=("dry-run", "backup", "verify", "apply", "restore"), required=True)
     parser.add_argument("--db", required=True, help="Exact SQLite application database path")
     parser.add_argument("--checkpoint-db", help="Exact optional LangGraph checkpoint SQLite path")

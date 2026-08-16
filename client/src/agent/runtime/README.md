@@ -1,3 +1,5 @@
 # Runtime
 
-This directory owns the normalized Agent runtime reducer, persistence, stream lifecycle, refresh recovery, and keyed concurrent-operation state. User command transaction ordering belongs to `commands`.
+This directory owns the normalized Agent runtime reducer, persistence, Pi
+WorkBench controller lifecycle, refresh recovery, and keyed concurrent-operation
+state. Pi command ordering and receipts stay in `piWorkbenchController.ts`.

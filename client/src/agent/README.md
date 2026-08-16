@@ -9,15 +9,14 @@ This directory owns the production Agent Workbench. `/agent` is the only Agent p
 - `diagnostics`: bounded per-session browser details and aggregate reporting
 - `protocol`: wire-contract types and decoders
 - `runtime`: normalized state and reducers
-- `transport`: REST plus the authenticated `agent.client.v2` WebSocket
-- `commands`: user-initiated operations
+- `transport`: the authenticated `agent.client.v2` WebSocket for Pi Build
+- `commands`: transport-free next-action routing helpers
 - `selectors`: UI-facing derived state
 - `components`: Agent-owned presentation
 - `workbench`: route, responsive shell, and page composition
 - `testing`: sanitized event fixtures and canonical Store projections
 
-The Pi Workbench consumes the backend projection/outbox snapshot as its authoritative state and uses the authenticated `agent.client.v2` WebSocket for incremental updates, acknowledgements, resync, and refresh triggers. Training and evaluation streams are separate domain transports and are not Agent Workbench dependencies.
-User actions pass through the typed command executor so endpoint ordering, idempotency, partial-session recovery, stream restarts, and refresh directives stay outside presentation components.
+The Pi Workbench consumes the backend projection/outbox snapshot as its authoritative state and uses the authenticated `agent.client.v2` WebSocket for incremental updates, acknowledgements, resync, and refresh triggers. Training and evaluation streams are separate domain transports and are not Agent Workbench dependencies. User actions pass through the Pi controller so command ordering, idempotency, reconnect recovery, and refresh directives stay outside presentation components.
 
 ## Business Contract
 

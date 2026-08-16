@@ -51,7 +51,7 @@ interface AgentRightDockProps {
 /**
  * 工作台右侧停靠栏：工作区 + 任务中心双面板，中间可拖拽 split。
  *
- * 从 AgentWorkbenchPage 抽出。面板内容以 ReactNode 注入，tab 配置与切换回调
+ * 从工作台布局中抽出的中性右侧面板。面板内容以 ReactNode 注入，tab 配置与切换回调
  * 由 Page 提供，保持 dock 组件无状态、不耦合 runtime。
  */
 export default function AgentRightDock({

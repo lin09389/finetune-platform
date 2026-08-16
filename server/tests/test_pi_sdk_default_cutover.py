@@ -54,3 +54,42 @@ def test_legacy_renderer_stream_module_is_removed_from_the_production_closure() 
     assert "AgentWorkbenchPage" not in route_source
     assert "agentTransport" not in route_source
     assert not (REPO_ROOT / "client" / "src" / "utils" / "agentSessionStream.ts").exists()
+
+
+def test_legacy_workbench_transport_closure_is_deleted_not_stubbed() -> None:
+    legacy_only_paths = (
+        REPO_ROOT / "client" / "src" / "agent" / "transport" / "agentTransport.ts",
+        REPO_ROOT / "client" / "src" / "agent" / "runtime" / "useAgentWorkbench.ts",
+        REPO_ROOT / "client" / "src" / "agent" / "workbench" / "AgentWorkbenchPage.tsx",
+    )
+
+    for path in legacy_only_paths:
+        assert not path.exists(), f"legacy production closure remains: {path}"
+
+
+def test_agent_source_has_no_legacy_transport_symbols_or_compatibility_shim() -> None:
+    source_root = REPO_ROOT / "client" / "src" / "agent"
+    forbidden = (
+        "AgentWorkbenchPage",
+        "useAgentWorkbench",
+        "agentTransport",
+        "legacy_transport_removed",
+    )
+
+    matches = []
+    for path in source_root.rglob("*.ts"):
+        source = path.read_text(encoding="utf-8")
+        matches.extend(f"{path.relative_to(REPO_ROOT)}:{token}" for token in forbidden if token in source)
+    for path in source_root.rglob("*.tsx"):
+        source = path.read_text(encoding="utf-8")
+        matches.extend(f"{path.relative_to(REPO_ROOT)}:{token}" for token in forbidden if token in source)
+
+    assert matches == []
+
+
+def test_agent_route_has_no_legacy_transport_compatibility_prop() -> None:
+    route_source = (
+        REPO_ROOT / "client" / "src" / "agent" / "workbench" / "AgentWorkbenchRoute.tsx"
+    ).read_text(encoding="utf-8")
+
+    assert "transport?:" not in route_source

@@ -1,7 +1,6 @@
-import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { selectAttentionItems } from '../agent/attention/selectAttentionItems';
-import { AgentCommandExecutor, AgentCommandFailure } from '../agent/commands/agentCommands';
 import { routeAgentNextAction } from '../agent/commands/nextActionRouting';
 import AgentRunTimeline, { TimelineItem } from '../agent/components/AgentRunTimeline';
 import AgentTrainingActivity from '../agent/components/AgentTrainingActivity';
@@ -16,17 +15,14 @@ import {
   persistAgentRuntime,
   readPersistedAgentRuntime,
 } from '../agent/runtime/sessionPersistence';
-import { useAgentWorkbench } from '../agent/runtime/useAgentWorkbench';
 import { selectTimeline, selectWorkspaceStatus } from '../agent/selectors/workbenchSelectors';
 import { FLOW_NAMES, createFlowScenario } from '../agent/testing/agentFlowScenarios';
 import { projectLegacyFixture, projectNewRuntime } from '../agent/testing/canonicalProjection';
-import type { AgentTransport } from '../agent/transport/agentTransport';
 import AgentWorkbenchShell from '../agent/workbench/AgentWorkbenchShell';
 import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionUiTimelineItem,
-  AgentWorkspace,
 } from '../services/api';
 
 const session: AgentSession = {
@@ -45,32 +41,6 @@ const session: AgentSession = {
   },
   created_at: '2026-06-19T08:00:00Z',
   updated_at: '2026-06-19T08:00:00Z',
-};
-
-const workspace: AgentWorkspace = {
-  session,
-  status_text: { current_phase: 'executing' },
-  timeline: [],
-  pending_permission: null,
-  diagnostics: {},
-  async_tasks: {
-    tasks: [],
-    metrics: {
-      total: 0,
-      by_status: {},
-      running: 0,
-      failed: 0,
-      cancelled: 0,
-      completed: 0,
-      attention: 0,
-      recovery_count: 0,
-      event_count: 0,
-    },
-  },
-  artifacts: [],
-  changed_files: [],
-  next_actions: [],
-  recent_events: [],
 };
 
 const event: AgentSessionEvent = {
@@ -93,28 +63,6 @@ const event: AgentSessionEvent = {
     created_at: '2026-06-19T08:00:01Z',
   },
 };
-
-function fakeTransport(overrides: Partial<AgentTransport> = {}): AgentTransport {
-  return {
-    listAgents: vi.fn().mockResolvedValue([{ id: 'build', name: 'Build', mode: 'primary' }]),
-    listSessions: vi.fn().mockResolvedValue([]),
-    createSession: vi.fn().mockResolvedValue(session),
-    getSession: vi.fn().mockResolvedValue(session),
-    updateSessionPreferences: vi.fn().mockResolvedValue(session),
-    getWorkspace: vi.fn().mockResolvedValue(workspace),
-    prompt: vi.fn().mockResolvedValue(session),
-    interrupt: vi.fn().mockResolvedValue({ ...session, status: 'interrupted' }),
-    decidePermission: vi.fn(),
-    approvePermission: vi.fn(),
-    rejectPermission: vi.fn(),
-    recoverNode: vi.fn(),
-    startAsyncTask: vi.fn(),
-    cancelAsyncTask: vi.fn(),
-    reportDiagnostics: vi.fn().mockResolvedValue({ accepted: 1 }),
-    connectStream: vi.fn().mockReturnValue({ close: vi.fn() }),
-    ...overrides,
-  } as AgentTransport;
-}
 
 describe('Agent protocol and runtime', () => {
   it('projects the most recent legacy prompt when older sessions have no user part', () => {
@@ -921,322 +869,7 @@ describe('Agent training activity cards', () => {
   });
 });
 
-describe('Agent command executor', () => {
-  it('deduplicates the same in-flight command by semantic key', async () => {
-    let resolveWorkspace: ((value: AgentWorkspace) => void) | undefined;
-    const workspacePromise = new Promise<AgentWorkspace>((resolve) => {
-      resolveWorkspace = resolve;
-    });
-    const transport = fakeTransport({
-      getWorkspace: vi.fn(() => workspacePromise),
-    });
-    const executor = new AgentCommandExecutor(transport);
-    const command = { type: 'refresh' as const, sessionId: session.id };
-
-    const first = executor.execute(command);
-    const second = executor.execute(command);
-
-    expect(first).toBe(second);
-    expect(transport.getWorkspace).toHaveBeenCalledTimes(1);
-    resolveWorkspace?.(workspace);
-    await expect(first).resolves.toMatchObject({ type: 'refresh', workspace });
-  });
-
-  it('preserves a created session when prompt submission fails', async () => {
-    const transport = fakeTransport({
-      prompt: vi.fn().mockRejectedValue(new Error('provider offline')),
-    });
-    const executor = new AgentCommandExecutor(transport);
-
-    await expect(
-      executor.execute({
-        type: 'submit',
-        currentSession: null,
-        options: { content: 'Inspect the repository' },
-      }),
-    ).rejects.toMatchObject({
-      name: 'AgentCommandFailure',
-      partialSession: session,
-    });
-  });
-
-  it('rejects empty permission decisions before transport', async () => {
-    const transport = fakeTransport();
-    const executor = new AgentCommandExecutor(transport);
-
-    await expect(
-      executor.execute({
-        type: 'decide_permission',
-        partId: 'perm_empty',
-        decisions: [],
-      }),
-    ).rejects.toBeInstanceOf(AgentCommandFailure);
-    expect(transport.decidePermission).not.toHaveBeenCalled();
-  });
-});
-
-describe('Agent Workbench orchestration', () => {
-  it('creates a session, submits the prompt once, and refreshes the workspace', async () => {
-    localStorage.clear();
-    const transport = fakeTransport();
-    const { result } = renderHook(() => useAgentWorkbench(transport));
-
-    await waitFor(() => expect(result.current.state.hydrated).toBe(true));
-    act(() => {
-      result.current.actions.setTaskContext(
-        { id: 'ws-1', label: 'repo', projectPath: '/repo' },
-        'build',
-      );
-    });
-    await act(async () => {
-      await result.current.actions.submitTask({
-        content: 'Inspect the repository',
-        agentId: 'build',
-      });
-    });
-
-    expect(transport.createSession).toHaveBeenCalledTimes(1);
-    expect(transport.prompt).toHaveBeenCalledTimes(1);
-    expect(transport.getWorkspace).toHaveBeenCalledWith(session.id);
-    expect(result.current.state.activeOperation).toBeNull();
-  });
-
-  it('restores the active session and reconnects its event stream after refresh', async () => {
-    const persisted = {
-      activeSessionId: session.id,
-      sessions: [
-        {
-          id: session.id,
-          title: session.title,
-          displayTitle: session.title,
-          status: session.status,
-          agentId: session.agent_id,
-          updatedAt: session.updated_at,
-          preferences: {
-            display_title: null,
-            pinned: false,
-            archived: false,
-            updated_at: null,
-          },
-        },
-      ],
-    };
-    const persistence = {
-      read: vi.fn(() => ({ version: 1 as const, ...persisted })),
-      write: vi.fn(),
-    };
-    const transport = fakeTransport();
-    const { result } = renderHook(() => useAgentWorkbench(transport, persistence));
-
-    await waitFor(() => expect(result.current.state.activeSessionId).toBe(session.id));
-    await waitFor(() => expect(transport.getWorkspace).toHaveBeenCalledWith(session.id));
-    await waitFor(() =>
-      expect(transport.connectStream).toHaveBeenCalledWith(session.id, '', expect.any(Object)),
-    );
-  });
-
-  it('deduplicates concurrent decisions for the same permission', async () => {
-    let resolveDecision:
-      | ((value: { session: AgentSession; part: AgentSession['parts'][number] }) => void)
-      | undefined;
-    const decisionPromise = new Promise<{
-      session: AgentSession;
-      part: AgentSession['parts'][number];
-    }>((resolve) => {
-      resolveDecision = resolve;
-    });
-    const permissionPart: AgentSession['parts'][number] = {
-      id: 'perm_1',
-      session_id: session.id,
-      type: 'permission',
-      status: 'pending',
-      title: 'Approve edit',
-      content: '',
-      payload: {},
-      created_at: session.created_at,
-    };
-    const transport = fakeTransport({
-      decidePermission: vi.fn(() => decisionPromise),
-    });
-    const persistence = {
-      read: vi.fn(() => ({
-        version: 1 as const,
-        activeSessionId: session.id,
-        sessions: [
-          {
-            id: session.id,
-            title: session.title,
-            displayTitle: session.title,
-            status: session.status,
-            agentId: session.agent_id,
-            updatedAt: session.updated_at,
-            preferences: {
-              display_title: null,
-              pinned: false,
-              archived: false,
-              updated_at: null,
-            },
-          },
-        ],
-      })),
-      write: vi.fn(),
-    };
-    const { result } = renderHook(() => useAgentWorkbench(transport, persistence));
-    await waitFor(() => expect(result.current.state.activeSessionId).toBe(session.id));
-
-    let first!: Promise<unknown>;
-    let second!: Promise<unknown>;
-    act(() => {
-      first = result.current.actions.decidePermission('perm_1', [{ type: 'approve' }]);
-      second = result.current.actions.decidePermission('perm_1', [{ type: 'approve' }]);
-    });
-    expect(transport.decidePermission).toHaveBeenCalledTimes(1);
-    resolveDecision?.({ session, part: permissionPart });
-    await act(async () => {
-      await Promise.all([first, second]);
-    });
-  });
-
-  it('retains a newly created session when the first prompt fails', async () => {
-    localStorage.clear();
-    const transport = fakeTransport({
-      prompt: vi.fn().mockRejectedValue(new Error('provider offline')),
-    });
-    const { result } = renderHook(() => useAgentWorkbench(transport));
-    await waitFor(() => expect(result.current.state.hydrated).toBe(true));
-    act(() => {
-      result.current.actions.setTaskContext(
-        { id: 'ws-1', label: 'repo', projectPath: '/repo' },
-        'build',
-      );
-    });
-
-    await act(async () => {
-      await expect(
-        result.current.actions.submitTask({
-          content: 'Keep the session',
-          agentId: 'build',
-        }),
-      ).rejects.toThrow('会话已保留');
-    });
-
-    expect(result.current.state.session?.id).toBe(session.id);
-    expect(result.current.state.activeSessionId).toBe(session.id);
-    expect(result.current.state.error).toContain('会话已保留');
-  });
-
-  it('restarts SSE when a terminal session receives a follow-up prompt', async () => {
-    const completedSession = { ...session, status: 'completed' as const };
-    const completedWorkspace = { ...workspace, session: completedSession };
-    const persistence = {
-      read: vi.fn(() => ({
-        version: 1 as const,
-        activeSessionId: session.id,
-        sessions: [
-          {
-            id: session.id,
-            title: session.title,
-            displayTitle: session.title,
-            status: completedSession.status,
-            agentId: session.agent_id,
-            updatedAt: session.updated_at,
-            preferences: {
-              display_title: null,
-              pinned: false,
-              archived: false,
-              updated_at: null,
-            },
-          },
-        ],
-      })),
-      write: vi.fn(),
-    };
-    const transport = fakeTransport({
-      getWorkspace: vi.fn().mockResolvedValue(completedWorkspace),
-      prompt: vi.fn().mockResolvedValue({ ...session, status: 'running' }),
-    });
-    const { result } = renderHook(() => useAgentWorkbench(transport, persistence));
-    await waitFor(() => expect(transport.connectStream).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(result.current.state.session?.status).toBe('completed'));
-
-    await act(async () => {
-      await result.current.actions.submitTask({ content: 'Continue the task', agentId: 'build' });
-    });
-
-    await waitFor(() => expect(transport.connectStream).toHaveBeenCalledTimes(2));
-  });
-
-  it('drops a persisted active session when the server reports it is missing', async () => {
-    const missingSessionId = 'ags_missing';
-    const persistence = {
-      read: vi.fn(() => ({
-        version: 1 as const,
-        activeSessionId: missingSessionId,
-        sessions: [
-          {
-            id: missingSessionId,
-            title: 'Deleted session',
-            displayTitle: 'Deleted session',
-            status: 'running' as const,
-            agentId: 'build',
-            updatedAt: session.updated_at,
-            preferences: {
-              display_title: null,
-              pinned: false,
-              archived: false,
-              updated_at: null,
-            },
-          },
-        ],
-      })),
-      write: vi.fn(),
-    };
-    const missingError = Object.assign(new Error('Agent session not found'), {
-      response: { status: 404, data: { detail: 'Agent session not found' } },
-    });
-    const transport = fakeTransport({
-      getWorkspace: vi.fn().mockRejectedValue(missingError),
-    });
-
-    const { result } = renderHook(() => useAgentWorkbench(transport, persistence));
-
-    await waitFor(() => expect(result.current.state.activeSessionId).toBeNull());
-    expect(result.current.state.recentSessions.some((item) => item.id === missingSessionId)).toBe(
-      false,
-    );
-    expect(result.current.state.error).toBeNull();
-  });
-
-  it('ignores a stale workspace response after the user starts a new task', async () => {
-    let resolveWorkspace: ((value: AgentWorkspace) => void) | undefined;
-    const workspacePromise = new Promise<AgentWorkspace>((resolve) => {
-      resolveWorkspace = resolve;
-    });
-    const persistence = {
-      read: vi.fn(() => ({
-        version: 1 as const,
-        activeSessionId: session.id,
-        sessions: [],
-      })),
-      write: vi.fn(),
-    };
-    const transport = fakeTransport({
-      getWorkspace: vi.fn(() => workspacePromise),
-    });
-    const { result } = renderHook(() => useAgentWorkbench(transport, persistence));
-
-    await waitFor(() => expect(transport.getWorkspace).toHaveBeenCalledWith(session.id));
-    act(() => result.current.actions.newSession());
-    await waitFor(() => expect(result.current.state.activeSessionId).toBeNull());
-    resolveWorkspace?.(workspace);
-    await act(async () => {
-      await workspacePromise;
-    });
-
-    expect(result.current.state.activeSessionId).toBeNull();
-    expect(result.current.state.workspace).toBeNull();
-  });
-
+describe('Agent workbench-neutral components', () => {
   it('virtualizes a 10,000 item timeline and keeps the latest content reachable', async () => {
     const timeline: AgentSessionUiTimelineItem[] = Array.from({ length: 10_000 }, (_, index) => ({
       id: `part_${index}`,

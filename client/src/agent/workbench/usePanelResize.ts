@@ -42,7 +42,7 @@ interface UsePanelResizeArgs {
 }
 
 /**
- * 把 AgentWorkbenchPage 中四套面板 resize 逻辑（session / dock / terminal /
+ * 把旧版工作台拆分出的四套面板 resize 逻辑（session / dock / terminal /
  * workspace-split）收敛到单一 hook。
  *
  * - 指针拖拽经 rAF 合并写入，避免高频 setState

@@ -3,25 +3,18 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getAgentSession, type AgentSession } from '../../services/api';
 import type { RecentAgentSession } from '../runtime/agentRuntime';
 import type { PiWorkbenchController } from '../runtime/piWorkbenchController';
-import { persistAgentRuntime, readPersistedAgentRuntime } from '../runtime/sessionPersistence';
+import {
+  persistAgentRuntime,
+  readPersistedAgentRuntime,
+  type AgentRuntimePersistence,
+} from '../runtime/sessionPersistence';
 import PiAgentWorkbench from './PiAgentWorkbench';
 import styles from './AgentWorkbench.module.css';
 
 export interface AgentWorkbenchRouteProps {
-  /**
-   * Retained as an ignored compatibility prop for callers that have not yet
-   * removed the legacy route adapter.  The production route never imports or
-   * mounts the legacy Agent workbench.
-   */
-  transport?: unknown;
-  persistence?: RoutePersistence;
+  persistence?: AgentRuntimePersistence;
   piController?: PiWorkbenchController;
 }
-
-type RoutePersistence = {
-  read: typeof readPersistedAgentRuntime;
-  write: typeof persistAgentRuntime;
-};
 
 export type WorkbenchIdentity = 'pi' | 'legacy' | 'ambiguous';
 
@@ -112,7 +105,7 @@ export default function AgentWorkbenchRoute({
   persistence,
   piController,
 }: AgentWorkbenchRouteProps) {
-  const store = useMemo<RoutePersistence>(
+  const store = useMemo<AgentRuntimePersistence>(
     () => persistence ?? { read: readPersistedAgentRuntime, write: persistAgentRuntime },
     [persistence],
   );

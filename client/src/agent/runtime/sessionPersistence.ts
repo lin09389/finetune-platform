@@ -3,10 +3,15 @@ import type { AgentSession } from '../../services/api';
 
 const STORAGE_KEY = 'finetune.agent-workbench.sessions.v1';
 
-interface PersistedAgentRuntime {
+export interface PersistedAgentRuntime {
   version: 1;
   activeSessionId: string | null;
   sessions: RecentAgentSession[];
+}
+
+export interface AgentRuntimePersistence {
+  read: typeof readPersistedAgentRuntime;
+  write: typeof persistAgentRuntime;
 }
 
 const EMPTY_RUNTIME: PersistedAgentRuntime = {
