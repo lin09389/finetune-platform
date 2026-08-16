@@ -347,7 +347,6 @@ def test_cli_dry_run_backup_verify_apply_restore_on_disposable_fixture(tmp_path:
         )
         assert completed.returncode == 0, completed.stderr
         assert json.loads(completed.stdout)
-
     apply_db, apply_checkpoint = _create_fixture(tmp_path / "apply-fixture")
     _quiesce_fixture(apply_db)
     apply_artifact = tmp_path / "artifacts" / "cli-apply"
@@ -374,4 +373,3 @@ def test_cli_dry_run_backup_verify_apply_restore_on_disposable_fixture(tmp_path:
         )
         assert completed.returncode == 0, completed.stderr
         assert json.loads(completed.stdout)
-
