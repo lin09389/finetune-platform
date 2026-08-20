@@ -26,7 +26,7 @@ services:
       TRAINING_EXECUTION_MODE: worker
       INFERENCE_EXECUTION_MODE: service
       INFERENCE_SERVICE_URL: http://inference-service:8020
-      INFERENCE_INTERNAL_API_KEY: ${INFERENCE_INTERNAL_API_KEY:-finetune-local-inference-dev-key}
+      INFERENCE_INTERNAL_API_KEY: ${INFERENCE_INTERNAL_API_KEY:?INFERENCE_INTERNAL_API_KEY is required - set it in .env or shell environment}
     volumes:
       - ./models:/app/models
       - ./datasets:/app/datasets
@@ -89,7 +89,7 @@ services:
       INFERENCE_EXECUTION_MODE: in_process
       INFERENCE_SERVICE_HOST: 0.0.0.0
       INFERENCE_SERVICE_PORT: 8020
-      INFERENCE_INTERNAL_API_KEY: ${INFERENCE_INTERNAL_API_KEY:-finetune-local-inference-dev-key}
+      INFERENCE_INTERNAL_API_KEY: ${INFERENCE_INTERNAL_API_KEY:?INFERENCE_INTERNAL_API_KEY is required - set it in .env or shell environment}
       OLLAMA_BASE_URL: http://ollama:11434
       MODELS_DIR: /app/models
       DATASETS_DIR: /app/datasets
