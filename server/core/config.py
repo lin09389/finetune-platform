@@ -80,6 +80,27 @@ class Settings(BaseSettings):
     rate_limit: int = Field(default=100, ge=1, description="速率限制请求数")
     rate_window: int = Field(default=60, ge=1, description="速率限制时间窗口 (秒)")
 
+    # 认证端点专用限流（防暴力破解）：独立于 ENABLE_RATE_LIMIT 全局开关
+    auth_rate_limit_enabled: bool = Field(
+        default=True,
+        description="认证端点专用限流总开关（AUTH_RATE_LIMIT_ENABLED），独立于 ENABLE_RATE_LIMIT",
+    )
+    auth_login_rate_limit: int = Field(
+        default=10,
+        ge=1,
+        description="每窗口期 /auth/login 每 IP 最大尝试次数（AUTH_LOGIN_RATE_LIMIT）",
+    )
+    auth_register_rate_limit: int = Field(
+        default=5,
+        ge=1,
+        description="每窗口期 /auth/register 每 IP 最大次数（AUTH_REGISTER_RATE_LIMIT）",
+    )
+    auth_rate_limit_window: int = Field(
+        default=60,
+        ge=1,
+        description="认证端点限流滑动窗口（秒，AUTH_RATE_LIMIT_WINDOW）",
+    )
+
     base_dir: Path = Field(default=Path(__file__).parent.parent, description="基础目录")
     models_dir: Path | None = Field(default=None, description="模型目录")
     datasets_dir: Path | None = Field(default=None, description="数据集目录")

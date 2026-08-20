@@ -14,10 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import (
+    http_exception_handler as default_http_exception_handler,
+)
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from core.config import settings
 from core.logging import log_request_completed, setup_logging
@@ -27,7 +31,7 @@ from core.telemetry import (
     get_telemetry_registry,
 )
 from core.tracing import correlation_id_var, trace_id_var, user_id_var
-from security.rate_limiter import get_rate_limiter
+from security.rate_limiter import RateLimitConfig, RateLimiter, get_rate_limiter
 
 from .lifespan import create_lifespan
 from .profiles import ApplicationProfile, coerce_profile
@@ -78,6 +82,27 @@ logger.info("Log Level: %s", logging.getLevelName(logger.level))
 DEBUG_MODE = os.getenv("DEBUG", "false").lower() == "true"
 _rate_limiter = get_rate_limiter()
 
+# 认证端点专用限流（防暴力破解）：键含 client_ip 与端点路径的独立滑动窗口实例。
+# 该检查只受 settings.auth_rate_limit_enabled 控制，绝不读取 ENABLE_RATE_LIMIT——
+# 全局限流关闭时认证端点仍受保护。
+_AUTH_RATE_LIMIT_PATHS = frozenset({"/auth/login", "/auth/register"})
+
+
+def build_auth_rate_limiter() -> RateLimiter:
+    """按 settings 的 AUTH_* 配置构建认证端点专用限流器（独立实例）。"""
+    window = settings.auth_rate_limit_window
+    limiter = RateLimiter(default_limit=f"{settings.auth_login_rate_limit}/minute")
+    limiter.api_limits["/auth/login"] = RateLimitConfig(
+        requests=settings.auth_login_rate_limit, window=window
+    )
+    limiter.api_limits["/auth/register"] = RateLimitConfig(
+        requests=settings.auth_register_rate_limit, window=window
+    )
+    return limiter
+
+
+_auth_rate_limiter = build_auth_rate_limiter()
+
 _DEFAULT_DEV_CORS_ORIGINS = [
     "http://localhost:3000",
     "http://localhost:5173",
@@ -111,7 +136,6 @@ _INTERNAL_RUNTIME_AUTH_PATHS = frozenset(
         "/internal/agent-runtime/status",
     }
 )
-IP_BLACKLIST = {"1.2.3.4", "5.6.7.8"}
 WAF_RULES = [
     re.compile(r"union\s+select", re.I),
     re.compile(r"<script>.*?</script>", re.I),
@@ -158,6 +182,17 @@ def check_rate_limit(client_ip: str, path: str = "") -> tuple[bool, dict]:
     if os.getenv("ENABLE_RATE_LIMIT", "true").lower() == "false":
         return True, {}
     return _rate_limiter.is_allowed(client_ip, endpoint=path)
+
+
+def check_auth_rate_limit(client_ip: str, path: str) -> tuple[bool, dict]:
+    """认证端点专用限流检查：仅受 settings.auth_rate_limit_enabled 控制。
+
+    与全局限流（check_rate_limit / ENABLE_RATE_LIMIT）完全独立——全局开关
+    关闭时认证端点的暴力破解防护依然生效。
+    """
+    if not settings.auth_rate_limit_enabled:
+        return True, {}
+    return _auth_rate_limiter.is_allowed(client_ip, endpoint=path)
 
 
 def _cors_response_headers_for_request(request: Request) -> dict[str, str]:
@@ -270,12 +305,6 @@ async def trace_middleware(request: Request, call_next):
 async def security_middleware(request: Request, call_next):
     client_ip = request.client.host if request.client else "unknown"
     path = request.url.path
-    if client_ip in IP_BLACKLIST:
-        logger.warning("Blocked request from blacklisted IP: %s", client_ip)
-        return JSONResponse(
-            status_code=403,
-            content={"error": "Forbidden", "detail": "Your IP is blacklisted"},
-        )
 
     payload = str(request.query_params)
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -289,6 +318,23 @@ async def security_middleware(request: Request, call_next):
             return JSONResponse(
                 status_code=400,
                 content={"error": "Bad Request", "detail": "Malicious payload detected"},
+            )
+
+    # 认证端点专用限流：先于全局限流检查（防暴力破解），且不受 ENABLE_RATE_LIMIT 影响
+    if path in _AUTH_RATE_LIMIT_PATHS:
+        auth_allowed, auth_info = check_auth_rate_limit(client_ip, path)
+        if not auth_allowed:
+            retry_after = auth_info.get("retry_after", settings.auth_rate_limit_window)
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "auth_rate_limit_exceeded",
+                    "detail": "Too many authentication attempts, please retry later",
+                },
+                headers={
+                    "Retry-After": str(retry_after),
+                    **_cors_response_headers_for_request(request),
+                },
             )
 
     if path not in ["/health", "/", "/favicon.ico"]:
@@ -614,7 +660,49 @@ async def request_validation_error_handler(request: Request, exc: RequestValidat
     return await request_validation_exception_handler(request, exc)
 
 
+def _maybe_sanitize_http_exception(
+    request: Request, exc: StarletteHTTPException
+) -> JSONResponse | None:
+    """5xx 响应详情脱敏：非 DEBUG 下不向客户端泄露内部错误细节。
+
+    仅针对字符串等自由文本 detail（如 ``str(exc)`` 拼接的内部路径/异常）；
+    ``{"error": {...}}`` 结构化 detail 是 OpenAI 兼容等端点刻意构造的公开
+    错误契约体（code/message 已做安全处理），原样透传以保持 API 契约。
+    原始 detail（含请求路径）记录到服务端日志；DEBUG 在请求时读取环境变量，
+    保证测试/运行期切换立即生效。无需脱敏时返回 None（走原逻辑）。
+    """
+    if exc.status_code < 500:
+        return None
+    if isinstance(exc.detail, dict) and "error" in exc.detail:
+        return None
+    if os.getenv("DEBUG", "false").lower() == "true":
+        return None
+    logger.error(
+        "HTTP %s on %s (sanitized detail): %s",
+        exc.status_code,
+        request.url.path,
+        exc.detail,
+    )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": "Internal server error", "detail": "Internal server error"},
+    )
+
+
+async def sanitized_http_exception_handler(
+    request: Request, exc: StarletteHTTPException
+):
+    """全局 StarletteHTTPException 处理器：5xx 脱敏，其余默认透传。"""
+    sanitized = _maybe_sanitize_http_exception(request, exc)
+    if sanitized is not None:
+        return sanitized
+    return await default_http_exception_handler(request, exc)
+
+
 async def http_exception_handler(request: Request, exc: HTTPException):
+    sanitized = _maybe_sanitize_http_exception(request, exc)
+    if sanitized is not None:
+        return sanitized
     logger.warning("HTTP Exception: %s - %s", exc.status_code, exc.detail)
     if isinstance(exc.detail, dict) and "error" in exc.detail:
         return JSONResponse(status_code=exc.status_code, content=exc.detail)
@@ -686,20 +774,27 @@ def _register_common_behavior(app: FastAPI, profile: ApplicationProfile) -> None
     # the runtime dispatches by registered exception class, so these are safe.
     app.add_exception_handler(RequestValidationError, request_validation_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(HTTPException, http_exception_handler)  # type: ignore[arg-type]
+    # 全局 StarletteHTTPException 级处理器：覆盖框架内部（如 404 Not Found）与
+    # 任何未被上面 fastapi.HTTPException 级别精确匹配的 HTTP 异常，统一 5xx 脱敏。
+    app.add_exception_handler(StarletteHTTPException, sanitized_http_exception_handler)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, general_exception_handler)
 
 
 def create_application(profile: ApplicationProfile | str) -> FastAPI:
     resolved = coerce_profile(profile)
     configure_telemetry(settings.observability_max_series)
+    from security.runtime_policy import is_production_environment
+
+    # 生产/预发环境关闭交互式文档与 OpenAPI schema 暴露（减少攻击面）
+    disable_docs = is_production_environment(settings)
     title_suffix = "" if resolved is ApplicationProfile.COMBINED else f" ({resolved.value})"
     app = FastAPI(
         title=f"Finetune Platform API{title_suffix}",
         description="Finetune Platform API - LoRA/QLoRA fine-tuning and Agent workspace",
         version="2.0.0",
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url=None if disable_docs else "/docs",
+        redoc_url=None if disable_docs else "/redoc",
+        openapi_url=None if disable_docs else "/openapi.json",
         lifespan=create_lifespan(resolved),
         default_response_class=UnicodeJSONResponse,
     )
@@ -712,6 +807,8 @@ def create_application(profile: ApplicationProfile | str) -> FastAPI:
 __all__ = [
     "UnicodeJSONResponse",
     "api_info",
+    "build_auth_rate_limiter",
+    "check_auth_rate_limit",
     "check_rate_limit",
     "create_application",
     "health_check",

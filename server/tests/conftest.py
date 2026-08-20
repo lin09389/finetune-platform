@@ -16,6 +16,9 @@ os.environ.setdefault("ALLOWED_ORIGINS", "*")
 os.environ.setdefault("ALLOW_LOCAL_AGENT_AUTH", "true")
 # Stable non-default key for service-mode inference tests.
 os.environ.setdefault("INFERENCE_INTERNAL_API_KEY", "test-internal-inference-key-at-least-32-bytes")
+# 认证端点专用限流：测试放宽每 IP 上限（保持 enabled=true，独立性行为仍被覆盖）。
+os.environ.setdefault("AUTH_LOGIN_RATE_LIMIT", "10000")
+os.environ.setdefault("AUTH_REGISTER_RATE_LIMIT", "10000")
 # Development tests expect experimental routes (CUA/MCP/…) registered.
 os.environ.setdefault("ENABLE_EXPERIMENTAL_CAPABILITIES", "true")
 # Agent execute sandbox: default to local (no WSL) in tests for portability.
@@ -99,6 +102,7 @@ def _close_deepagents_runners():
     """
     yield
     import asyncio as _asyncio
+    import contextlib
 
     try:
         from agent_session.deepagents_runtime import _RUNNER_INSTANCES
@@ -110,10 +114,8 @@ def _close_deepagents_runners():
     loop = _asyncio.new_event_loop()
     try:
         for runner in runners:
-            try:
+            with contextlib.suppress(Exception):
                 loop.run_until_complete(runner.aclose())
-            except Exception:
-                pass
     finally:
         loop.close()
 
