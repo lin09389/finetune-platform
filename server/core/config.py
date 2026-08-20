@@ -64,6 +64,10 @@ class Settings(BaseSettings):
         default=None,
         description="JWT 密钥（生产环境必须设置）"
     )
+    encryption_key: str | None = Field(
+        default=None,
+        description="静态加密密钥（ENCRYPTION_KEY）：云端 API Key 等静态密文派生用；缺省时回退从 JWT_SECRET_KEY 派生"
+    )
     jwt_algorithm: str = Field(default="HS256", description="JWT 算法")
     jwt_access_token_expire_minutes: int = Field(default=30, description="Access Token 过期时间（分钟）")
     jwt_refresh_token_expire_days: int = Field(default=7, description="Refresh Token 过期时间（天）")

@@ -9,6 +9,8 @@ from pathlib import Path
 os.environ.setdefault("ENABLE_AUTH", "false")
 os.environ.setdefault("ENVIRONMENT", "development")
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-at-least-32-bytes")
+# Stable dedicated key for at-rest cloud API key encryption (falls back to JWT_SECRET_KEY).
+os.environ.setdefault("ENCRYPTION_KEY", "test-encryption-key-at-least-32-bytes")
 os.environ.setdefault("ALLOWED_ORIGINS", "*")
 # Explicit local agent auth opt-in for optional-auth desktop tests (not production).
 os.environ.setdefault("ALLOW_LOCAL_AGENT_AUTH", "true")
