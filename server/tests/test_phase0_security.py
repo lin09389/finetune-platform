@@ -724,3 +724,29 @@ def test_training_pipeline_cleanup_releases_gpu_lease(tmp_path, monkeypatch):
     TrainingPipeline._run_cleanup(pipe)
     assert_inference_gpu_available()
     assert coord.get_state().holder != TRAINING_HOLDER
+
+
+# ---------------------------------------------------------------------------
+# File sandbox extension consistency (矛盾配置清理)
+# ---------------------------------------------------------------------------
+
+
+def test_file_sandbox_allowed_and_dangerous_extensions_are_disjoint():
+    """ALLOWED_EXTENSIONS 与 DANGEROUS_EXTENSIONS 必须互斥（守卫：防止矛盾定义回归）。"""
+    from security.file_sandbox import FileSandbox
+
+    overlap = FileSandbox.ALLOWED_EXTENSIONS & FileSandbox.DANGEROUS_EXTENSIONS
+    assert overlap == set(), f"允许/危险扩展名出现矛盾交集: {sorted(overlap)}"
+    # 曾同时出现在两个集合中的矛盾扩展名不得回到允许列表
+    assert {".js", ".bat", ".ps1"} <= FileSandbox.DANGEROUS_EXTENSIONS
+    assert not {".js", ".bat", ".ps1"} & FileSandbox.ALLOWED_EXTENSIONS
+
+
+def test_file_sandbox_rejects_writing_contradictory_extensions(tmp_path):
+    """写入 .js/.bat/.ps1 必须被拒绝（无论经由 DANGEROUS 还是 ALLOWED 判断路径）。"""
+    from security.file_sandbox import FileSandbox
+
+    sandbox = FileSandbox(working_dir=str(tmp_path))
+    for name in ("script.js", "launch.bat", "task.ps1"):
+        with pytest.raises(PermissionError):
+            sandbox.write_file(name, "x")

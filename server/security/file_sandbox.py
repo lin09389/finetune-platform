@@ -33,12 +33,12 @@ class FileSandbox:
     ALLOWED_OPERATIONS = {'read', 'write', 'create', 'delete', 'list'}
 
     ALLOWED_EXTENSIONS = {
-        '.py', '.js', '.ts', '.jsx', '.tsx', '.java', '.go', '.rs', '.c', '.cpp', '.h',
+        '.py', '.ts', '.jsx', '.tsx', '.java', '.go', '.rs', '.c', '.cpp', '.h',
         '.json', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf',
         '.md', '.txt', '.rst', '.doc', '.docx',
         '.csv', '.xml', '.sql',
         '.html', '.css', '.scss', '.less',
-        '.sh', '.bat', '.ps1',
+        '.sh',
     }
 
     DANGEROUS_EXTENSIONS = {

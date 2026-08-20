@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -617,13 +618,53 @@ async def validate_workspace_path(
     return result.as_dict()
 
 
+def _build_windows_folder_dialog_command(initial_path: str | None) -> list[str]:
+    """Build the PowerShell argv that opens a native Windows folder chooser dialog.
+
+    The generated script (including the user-controlled initial path) is passed
+    via ``-EncodedCommand`` as UTF-16-LE base64, so the path never crosses the
+    fragile Python -> Windows command line -> PowerShell quoting layers.
+    """
+    if initial_path:
+        # Normalise and escape single quotes for PowerShell single-quoted string literal
+        escaped_path = os.path.abspath(initial_path).replace("'", "''")
+        init_path_setter = f"$initial_path = '{escaped_path}'"
+    else:
+        init_path_setter = "$initial_path = $null"
+
+    ps_code = f"""
+    Add-Type -AssemblyName System.Windows.Forms
+    {init_path_setter}
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = "Select Workspace Folder"
+    $dialog.ShowNewFolderButton = $true
+    if ($initial_path -and (Test-Path $initial_path)) {{
+        $dialog.SelectedPath = $initial_path
+    }}
+    $form = New-Object System.Windows.Forms.Form
+    $form.TopMost = $true
+    $form.Width = 1
+    $form.Height = 1
+    $form.ShowInTaskbar = $false
+    $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+    $form.Show()
+    $form.Activate()
+    $result = $dialog.ShowDialog($form)
+    $form.Dispose()
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{
+        Write-Output $dialog.SelectedPath
+    }}
+    """
+    encoded_command = base64.b64encode(ps_code.encode("utf-16-le")).decode("ascii")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded_command]
+
+
 @router.get("/browse-folder")
 async def browse_folder(
     initial_path: str | None = None,
     current_user: TokenPayload = Depends(get_workspace_user),
 ):
     """Open a native OS directory chooser dialog and return the selected path."""
-    import os
     import platform
     import queue
     import subprocess
@@ -632,37 +673,7 @@ async def browse_folder(
     # Try Windows PowerShell first
     if platform.system() == "Windows":
         try:
-            if initial_path:
-                # Normalise and escape single quotes for PowerShell single-quoted string literal
-                escaped_path = os.path.abspath(initial_path).replace("'", "''")
-                init_path_setter = f"$initial_path = '{escaped_path}'"
-            else:
-                init_path_setter = "$initial_path = $null"
-
-            ps_code = f"""
-            Add-Type -AssemblyName System.Windows.Forms
-            {init_path_setter}
-            $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-            $dialog.Description = "Select Workspace Folder"
-            $dialog.ShowNewFolderButton = $true
-            if ($initial_path -and (Test-Path $initial_path)) {{
-                $dialog.SelectedPath = $initial_path
-            }}
-            $form = New-Object System.Windows.Forms.Form
-            $form.TopMost = $true
-            $form.Width = 1
-            $form.Height = 1
-            $form.ShowInTaskbar = $false
-            $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
-            $form.Show()
-            $form.Activate()
-            $result = $dialog.ShowDialog($form)
-            $form.Dispose()
-            if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{
-                Write-Output $dialog.SelectedPath
-            }}
-            """
-            cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_code]
+            cmd = _build_windows_folder_dialog_command(initial_path)
 
             # Hide flashing console window on Windows
             startupinfo = None
