@@ -3,12 +3,13 @@
 Date: 2026-08-16
 Branch: `task17-pi-sdk-default-cutover`
 Base: `bb421697c8d6997163aa238e6e3476ff65ffb33b`
-Status: **IMPLEMENTATION-READY / RELEASE-BLOCKED**
+Status: **IMPLEMENTATION-READY / OWNER-WAIVED FOR LOCAL PREVIEW**
 
-This is an implementation and handoff record, not a final Task 17 acceptance.
-Task 16D is still partial, so this worktree does not mark ADR-0015 or ADR-0017
-Accepted, does not authorize a real-state apply, and does not claim the
-cutover is complete.
+This is an implementation and handoff record, not evidence that Task 16D
+passed. Task 16D remains partial and is explicitly waived/deferred by the
+project owner for a local development preview; see
+`task16d-owner-waiver-2026-08-19.md`. The waiver does not authorize a real-state
+apply and does not claim production readiness.
 
 ## Prerequisite gates
 
@@ -21,7 +22,8 @@ cutover is complete.
   disposable rehearsal**. Its backup, read-only verification, scoped clear,
   rollback, restore, and unrelated-data preservation evidence was run only on
   pytest-owned temporary databases.
-- Because Task 16D is not complete, ADR-0015 and ADR-0017 remain Proposed.
+- Because Task 16D is not complete, ADR-0015 and ADR-0017 remain Proposed for
+  production release. The owner waiver only permits local-preview integration.
   No real `app.db`, Electron `userData`, Workspace, model, dataset, RAG, or
   checkpoint data was opened, cleared, moved, or restored by this worktree.
 
@@ -90,9 +92,10 @@ Recommended append-only order:
 
 ## Acceptance boundary
 
-The deterministic implementation gates can be green while this handoff stays
-release-blocked. Required remaining evidence is the hosted credential repair
-and the missing live clean-desktop matrix from Task 16D, followed by an
-explicitly authorized operational decision for any real-state apply. Until
-then this worktree is safe to review and cherry-pick/merge with conflict
-resolution, but it is not a final production cutover.
+The deterministic implementation gates can be green while production release
+stays blocked. The 2026-08-19 owner waiver removes the local-preview
+integration block but does not remove the production release block. Required
+production evidence remains the hosted credential repair and missing live
+clean-desktop matrix, followed by an explicitly authorized operational
+decision for any real-state apply. This worktree is safe to integrate for the
+preview; it is not a final production cutover.
