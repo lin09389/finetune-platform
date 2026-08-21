@@ -1,4 +1,4 @@
-import { Button, Input, Tag, type InputRef } from 'antd';
+import { Button } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   listWorkspaces,
@@ -7,7 +7,6 @@ import {
 } from '../../services/api';
 import PiConnectionRecovery from '../components/PiConnectionRecovery';
 import PiContextStatus from '../components/PiContextStatus';
-import PiSessionTimeline from '../components/PiSessionTimeline';
 import PiSessionTree from '../components/PiSessionTree';
 import {
   persistAgentWorkbenchSettings,
@@ -25,9 +24,9 @@ import {
   isPiWorkbenchProjection,
   projectionFreshness,
   sessionTreeFromProjection,
-  timelineEntriesFromProjection,
 } from './piWorkbenchViewModel';
 import styles from './PiAgentWorkbench.module.css';
+import CodingWorkbenchShell from './CodingWorkbenchShell';
 
 export interface PiAgentWorkbenchProps {
   workspaceId: string | null;
@@ -38,7 +37,11 @@ export interface PiAgentWorkbenchProps {
   sessions?: readonly RecentAgentSession[];
   onSelectSession?: (sessionId: string) => void;
   onNewSession?: () => void;
+  onUpdateSession?: (sessionId: string, update: {
+    display_title?: string | null; pinned?: boolean; archived?: boolean;
+  }) => void;
   onSessionCreated?: (sessionId: string, workspaceId: string) => void;
+  enableExternalReads?: boolean;
 }
 
 const CREATE_DATA = { agent_id: 'build', task_mode: 'build' } as const;
@@ -64,7 +67,9 @@ export default function PiAgentWorkbench({
   sessions = [],
   onSelectSession,
   onNewSession,
+  onUpdateSession,
   onSessionCreated,
+  enableExternalReads = false,
 }: PiAgentWorkbenchProps) {
   const [resolvedWorkspaceId, setResolvedWorkspaceId] = useState<string | null>(
     verifiedWorkspaceId || workspaceId,
@@ -79,14 +84,13 @@ export default function PiAgentWorkbench({
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [draft, setDraft] = useState(initialCreatePrompt);
-  const promptInputRef = useRef<InputRef>(null);
-  const focusPromptAfterWorkspaceConfirmation = useRef(false);
   const pendingInitialPrompt = useRef<string | null>(initialCreatePrompt.trim() ? initialCreatePrompt.trim() : null);
   const notifiedSessionId = useRef<string | null>(null);
   const pendingCommands = useRef(new Map<string, { commandId: string; idempotencyKey: string; commandKey: string }>());
   const commandSequence = useRef(0);
   const commandScopeNonce = useRef(0);
   const commandScopeKey = `${verifiedWorkspaceId || resolvedWorkspaceId || workspaceId || 'none'}:${sessionId || 'create'}`;
+  const draftStorageKey = `finetune.agent-coding-workbench.draft.v1:${commandScopeKey}`;
   const effectiveWorkspaceId = verifiedWorkspaceId
     || (workspaceConfirmed ? resolvedWorkspaceId : null)
     || (workspaceConfirmed ? workspaceId : null);
@@ -99,16 +103,28 @@ export default function PiAgentWorkbench({
   });
 
   useEffect(() => {
-    if (!focusPromptAfterWorkspaceConfirmation.current || !effectiveWorkspaceId) return;
-    focusPromptAfterWorkspaceConfirmation.current = false;
-    promptInputRef.current?.focus();
-  }, [effectiveWorkspaceId]);
-
-  useEffect(() => {
     commandScopeNonce.current += 1;
     commandSequence.current = 0;
     pendingCommands.current.clear();
   }, [commandScopeKey]);
+
+  useEffect(() => {
+    if (initialCreatePrompt.trim()) return;
+    try {
+      setDraft(window.localStorage.getItem(draftStorageKey) || '');
+    } catch {
+      setDraft('');
+    }
+  }, [draftStorageKey, initialCreatePrompt]);
+
+  useEffect(() => {
+    try {
+      if (draft) window.localStorage.setItem(draftStorageKey, draft);
+      else window.localStorage.removeItem(draftStorageKey);
+    } catch {
+      // Draft persistence is a convenience only; task truth remains on the server.
+    }
+  }, [draft, draftStorageKey]);
 
   useEffect(() => {
     const completed = new Set(
@@ -196,7 +212,6 @@ export default function PiAgentWorkbench({
       setWorkspaceError(validation.message || validation.error_code || '工作区路径不可用');
       return;
     }
-    focusPromptAfterWorkspaceConfirmation.current = true;
     setResolvedWorkspaceId(selected.id);
     setWorkspaceConfirmed(true);
     persistAgentWorkbenchSettings({
@@ -229,7 +244,7 @@ export default function PiAgentWorkbench({
   const projection = state.runtime.projection;
   const projectionReady = isPiWorkbenchProjection(projection);
   const unknownProjection = state.runtime.snapshotApplied && projection !== null && !projectionReady;
-  const entries = projectionReady ? timelineEntriesFromProjection(projection) : [];
+  const events = projectionReady ? projection.timeline.items : [];
   const tree = projectionReady ? sessionTreeFromProjection(projection) : { nodes: [], currentNodeId: null, available: false };
   const freshness = projectionFreshness(state);
   const context = projectionReady ? contextStatusFromProjection(projection, freshness) : { freshness };
@@ -288,58 +303,52 @@ export default function PiAgentWorkbench({
       return;
     }
     if (!authoritativeLive) return;
-    sendPiCommand('prompt', { content });
+    sendPiCommand(projectionReady && projection.status === 'running' ? 'steering' : 'prompt', {
+      [projectionReady && projection.status === 'running' ? 'text' : 'content']: content,
+    });
+    setDraft('');
   };
 
   return (
-    <div className={styles.page} data-testid="pi-agent-workbench">
-      <header>
-        <h1 className={styles.title}>
-          <strong>Agent 工作台</strong>
-          <span> Pi Build</span>
-        </h1>
-      </header>
-      {(sessions.length > 0 || onNewSession) ? (
-        <nav className={styles.sessionNav} aria-label="Pi 会话导航">
-          {sessions.map((item) => (
-            <Button
-              key={item.id}
-              type={item.id === (sessionId || createdSessionId) ? 'primary' : 'default'}
-              aria-current={item.id === (sessionId || createdSessionId) ? 'page' : undefined}
-              onClick={() => onSelectSession?.(item.id)}
-            >
-              {item.displayTitle || item.title || item.id}
-            </Button>
-          ))}
-          {onNewSession ? <Button onClick={onNewSession}>新建 Pi Build</Button> : null}
-        </nav>
-      ) : null}
-      <div className={styles.disabledModes}>
-        <Tag>Build</Tag>
-        <Tag>Train 已禁用</Tag>
-        <Tag>Hybrid 已禁用</Tag>
-      </div>
-      <PiConnectionRecovery
-        phase={connection.phase}
-        attempt={connection.attempt}
-        reason={connection.reason}
-        onRetry={() => {
-          if (!effectiveWorkspaceId) return;
-          void actions.connect({
-            workspaceId: effectiveWorkspaceId,
-            sessionId: sessionId || createdSessionId,
-          });
-        }}
-        onResync={() => {
-          if (!effectiveWorkspaceId) return;
-          void actions.connect({
-            workspaceId: effectiveWorkspaceId,
-            sessionId: sessionId || createdSessionId,
-          });
-        }}
-        onStop={() => actions.stop()}
-      />
-      {!effectiveWorkspaceId ? (
+    <CodingWorkbenchShell
+      sessionId={sessionId || createdSessionId}
+      sessions={sessions}
+      events={events}
+      status={projectionReady ? projection.status : state.runtime.phase}
+      connectionLabel={connection.reason || connection.phase}
+      pendingApproval={pendingApproval}
+      draft={draft}
+      disabled={commandsDisabled || !effectiveWorkspaceId}
+      enableExternalReads={enableExternalReads}
+      onDraftChange={setDraft}
+      onSubmit={submitPrompt}
+      onCancel={() => {
+        if (!commandsDisabled) sendPiCommand('cancel', { reason: 'user' });
+      }}
+      onApprove={(partId, approved) => {
+        if (commandsDisabled || partId !== pendingApproval?.part_id) return;
+        sendPiCommand('approval', { part_id: partId, approved });
+      }}
+      onSelectSession={onSelectSession}
+      onNewSession={onNewSession}
+      onUpdateSession={onUpdateSession}
+      connectionRecovery={(
+        <PiConnectionRecovery
+          phase={connection.phase}
+          attempt={connection.attempt}
+          reason={connection.reason}
+          onRetry={() => {
+            if (!effectiveWorkspaceId) return;
+            void actions.connect({ workspaceId: effectiveWorkspaceId, sessionId: sessionId || createdSessionId });
+          }}
+          onResync={() => {
+            if (!effectiveWorkspaceId) return;
+            void actions.connect({ workspaceId: effectiveWorkspaceId, sessionId: sessionId || createdSessionId });
+          }}
+          onStop={() => actions.stop()}
+        />
+      )}
+      workspaceChooser={!effectiveWorkspaceId ? (
         <section className={styles.workspaceChooser} aria-label="工作区选择">
           <label htmlFor="pi-workspace-select">工作区</label>
           <select
@@ -371,14 +380,17 @@ export default function PiAgentWorkbench({
             <p id="pi-workspace-error" className={styles.error} role="alert">{workspaceError}</p>
           ) : null}
         </section>
-      ) : null}
-      {createFailed?.error_code ? (
-        <p className={styles.error} role="alert">{createFailed.error_code}</p>
-      ) : null}
-      {unknownProjection ? (
-        <p className={styles.error} role="alert">投影版本不可用，已停止渲染会话事件</p>
-      ) : (
+      ) : undefined}
+      notices={(
         <>
+          {createFailed?.error_code ? <p className={styles.error} role="alert">{createFailed.error_code}</p> : null}
+          {unknownProjection ? <p className={styles.error} role="alert">投影版本不可用，已停止渲染会话事件</p> : null}
+          {terminal?.status === 'failed' ? <p className={styles.error} role="alert">会话执行失败 · {terminal.reasonLabel}</p> : null}
+          {terminal?.status === 'cancelled' ? <p className={styles.notice} role="status">会话已取消</p> : null}
+        </>
+      )}
+      auxiliaryStatus={!unknownProjection ? (
+        <div className={styles.auxiliaryStatus}>
           <PiContextStatus
             {...context}
             compactDisabled={commandsDisabled}
@@ -394,43 +406,8 @@ export default function PiAgentWorkbench({
               if (!commandsDisabled) sendPiCommand('branch', { target_id: targetId });
             }}
           />
-          <PiSessionTimeline
-            entries={entries}
-            terminal={terminal}
-            commandsDisabled={commandsDisabled}
-            onApprove={(partId, approved) => {
-              if (commandsDisabled || partId !== pendingApproval?.part_id) return;
-              sendPiCommand('approval', { part_id: partId, approved });
-            }}
-            onSteer={(text) => {
-              if (!commandsDisabled) sendPiCommand('steering', { text });
-            }}
-            onFollowUp={(text) => {
-              if (!commandsDisabled) sendPiCommand('follow_up', { text });
-            }}
-            onCancel={() => {
-              if (!commandsDisabled) sendPiCommand('cancel', { reason: 'user' });
-            }}
-          />
-        </>
-      )}
-      <div className={styles.promptRow}>
-        <Input
-          ref={promptInputRef}
-          aria-label="提交任务"
-          value={draft}
-          disabled={commandsDisabled || !effectiveWorkspaceId}
-          onChange={(event) => setDraft(event.target.value)}
-          onPressEnter={submitPrompt}
-        />
-        <Button
-          type="primary"
-          disabled={commandsDisabled || !effectiveWorkspaceId || !draft.trim()}
-          onClick={submitPrompt}
-        >
-          提交任务
-        </Button>
-      </div>
-    </div>
+        </div>
+      ) : undefined}
+    />
   );
 }

@@ -1,6 +1,12 @@
 import { Button } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { getAgentSession, type AgentSession } from '../../services/api';
+import {
+  getAgentSession,
+  listAgentSessions,
+  updateAgentSessionPreferences,
+  type AgentSession,
+  type AgentSessionPreferencesUpdate,
+} from '../../services/api';
 import type { RecentAgentSession } from '../runtime/agentRuntime';
 import type { PiWorkbenchController } from '../runtime/piWorkbenchController';
 import {
@@ -14,6 +20,9 @@ import styles from './AgentWorkbench.module.css';
 export interface AgentWorkbenchRouteProps {
   persistence?: AgentRuntimePersistence;
   piController?: PiWorkbenchController;
+  routeSessionId?: string | null;
+  serverNavigation?: boolean;
+  onNavigate?: (sessionId: string | null) => void;
 }
 
 export type WorkbenchIdentity = 'pi' | 'legacy' | 'ambiguous';
@@ -104,13 +113,16 @@ function recentPiSession(sessionId: string): RecentAgentSession {
 export default function AgentWorkbenchRoute({
   persistence,
   piController,
+  routeSessionId = null,
+  serverNavigation = false,
+  onNavigate,
 }: AgentWorkbenchRouteProps) {
   const store = useMemo<AgentRuntimePersistence>(
     () => persistence ?? { read: readPersistedAgentRuntime, write: persistAgentRuntime },
     [persistence],
   );
   const [activeSessionId, setActiveSessionId] = useState<string | null>(
-    () => store.read().activeSessionId,
+    () => routeSessionId || store.read().activeSessionId,
   );
   const [recentSessions, setRecentSessions] = useState<RecentAgentSession[]>(
     () => store.read().sessions,
@@ -122,6 +134,26 @@ export default function AgentWorkbenchRoute({
   );
   const [retry, setRetry] = useState(0);
 
+  useEffect(() => {
+    if (routeSessionId && routeSessionId !== activeSessionId) setActiveSessionId(routeSessionId);
+  }, [activeSessionId, routeSessionId]);
+
+  useEffect(() => {
+    if (!serverNavigation) return undefined;
+    let cancelled = false;
+    void listAgentSessions(200).then((items) => {
+      if (cancelled) return;
+      const visible = items
+        .filter((item) => classifyPiBuildSession(item) === 'pi')
+        .map(recentSessionFromFacts)
+        .sort((left, right) => Number(right.preferences.pinned) - Number(left.preferences.pinned)
+          || right.updatedAt.localeCompare(left.updatedAt));
+      setRecentSessions(visible);
+      store.write({ activeSessionId, sessions: visible });
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [activeSessionId, serverNavigation, store]);
+
   const selectPiSession = useCallback((sessionId: string) => {
     const next = recentSessions;
     store.write({ activeSessionId: sessionId, sessions: next });
@@ -129,7 +161,8 @@ export default function AgentWorkbenchRoute({
     setSession(null);
     setLookup('loading');
     setActiveSessionId(sessionId);
-  }, [recentSessions, store]);
+    onNavigate?.(sessionId);
+  }, [onNavigate, recentSessions, store]);
 
   const startPiSession = useCallback(() => {
     store.write({ activeSessionId: null, sessions: recentSessions });
@@ -137,7 +170,8 @@ export default function AgentWorkbenchRoute({
     setSession(null);
     setLookup('idle');
     setActiveSessionId(null);
-  }, [recentSessions, store]);
+    onNavigate?.(null);
+  }, [onNavigate, recentSessions, store]);
 
   const rememberPiSession = useCallback((sessionId: string) => {
     const summary = recentPiSession(sessionId);
@@ -147,6 +181,19 @@ export default function AgentWorkbenchRoute({
     // Keep the create-intent component mounted until its bind snapshot arrives.
     // The persisted active id is picked up by a fresh route mount/refresh.
   }, [recentSessions, store]);
+
+  const updatePiSession = useCallback((sessionId: string, update: AgentSessionPreferencesUpdate) => {
+    void updateAgentSessionPreferences(sessionId, update).then((value) => {
+      setRecentSessions((current) => {
+        const next = [recentSessionFromFacts(value), ...current.filter((item) => item.id !== value.id)]
+          .sort((left, right) => Number(right.preferences.pinned) - Number(left.preferences.pinned)
+            || right.updatedAt.localeCompare(left.updatedAt));
+        store.write({ activeSessionId, sessions: next });
+        return next;
+      });
+      if (value.id === activeSessionId) setSession(value);
+    }).catch(() => undefined);
+  }, [activeSessionId, store]);
 
   useEffect(() => {
     if (!activeSessionId) {
@@ -199,7 +246,9 @@ export default function AgentWorkbenchRoute({
         sessions={recentSessions}
         onSelectSession={selectPiSession}
         onNewSession={startPiSession}
+        onUpdateSession={updatePiSession}
         onSessionCreated={rememberPiSession}
+        enableExternalReads={serverNavigation}
       />
     );
   }
@@ -225,7 +274,9 @@ export default function AgentWorkbenchRoute({
         sessions={recentSessions}
         onSelectSession={selectPiSession}
         onNewSession={startPiSession}
+        onUpdateSession={updatePiSession}
         onSessionCreated={rememberPiSession}
+        enableExternalReads={serverNavigation}
       />
     );
   }
