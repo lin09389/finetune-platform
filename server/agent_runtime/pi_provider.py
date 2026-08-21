@@ -44,6 +44,8 @@ from .contracts import (
 )
 from .intervention import PiInterventionService
 from .protocol import (
+    AssistantMessageCompletedPayload,
+    AssistantTextDeltaPayload,
     CancelFrame,
     CompactFrame,
     CompactPayload,
@@ -108,6 +110,8 @@ _LIFECYCLE_TYPES: frozenset[FrameType] = frozenset(
         FrameType.TURN_FAILED,
         FrameType.MESSAGE_STARTED,
         FrameType.MESSAGE_COMPLETED,
+        FrameType.ASSISTANT_TEXT_DELTA,
+        FrameType.ASSISTANT_MESSAGE_COMPLETED,
         FrameType.TOOL_STARTED,
         FrameType.TOOL_COMPLETED,
         FrameType.QUEUE_ACCEPTED,
@@ -203,7 +207,7 @@ def _model_grant_capabilities(provider: str, model: str) -> dict[str, Any]:
     if not isinstance(reasoning, bool):
         return baseline
     if (
-        not isinstance(modalities, (list, tuple))
+        not isinstance(modalities, list | tuple)
         or not modalities
         or any(item not in {"text", "image"} for item in modalities)
     ):
@@ -228,7 +232,7 @@ def _model_grant_capabilities(provider: str, model: str) -> dict[str, Any]:
     }
 
 
-def _assemble_model_grant(session: Mapping[str, Any]) -> "ModelGrantData":
+def _assemble_model_grant(session: Mapping[str, Any]) -> ModelGrantData:
     """Build the session-scoped provider grant from persisted authority."""
 
     provider = str(session.get("provider") or "").strip()
@@ -701,13 +705,12 @@ class PiRuntimeProvider:
             capabilities=worker.capabilities.model_dump(mode="json"),
         )
         public_event = {
-            "event_type": "turn.started",
-            "message": "Pi turn started",
+            "event_type": "conversation.user.recorded.v1",
+            "message": "User request",
             "payload": {
+                "message_id": f"pi-user-{turn_id}",
                 "turn_id": turn_id,
-                "runtime": "pi",
-                "session_host": session_host,
-                "tool_count": len(bridge.schemas),
+                "text": _safe_public(prompt_text),
             },
         }
         handle = PiTurnHandle(
@@ -1761,6 +1764,41 @@ class PiRuntimeProvider:
         if frame.type not in _LIFECYCLE_TYPES:
             return
         payload = frame.payload
+        if isinstance(payload, AssistantTextDeltaPayload | AssistantMessageCompletedPayload):
+            self._ensure_handle(
+                session_id=frame.session_id,
+                operation_id=frame.operation_id,
+                turn_id=payload.turn_id,
+                runtime_instance_id=runtime_instance_id,
+            )
+            if isinstance(payload, AssistantTextDeltaPayload):
+                public_type = "conversation.assistant.delta.v1"
+                public_payload = {
+                    "message_id": payload.message_id,
+                    "turn_id": payload.turn_id,
+                    "chunk_index": payload.chunk_index,
+                    "text": payload.text,
+                    "completed": False,
+                }
+                message = "Assistant response"
+            else:
+                public_type = "conversation.assistant.completed.v1"
+                public_payload = {
+                    "message_id": payload.message_id,
+                    "turn_id": payload.turn_id,
+                    "chunk_count": payload.chunk_count,
+                }
+                message = "Assistant response completed"
+            self.repository.append_runtime_event(
+                session_id=frame.session_id,
+                frame_id=frame.frame_id,
+                operation_id=frame.operation_id,
+                event_type=frame.type.value,
+                payload=payload.model_dump(mode="json"),
+                public_event={"event_type": public_type, "message": message, "payload": public_payload},
+            )
+            self._publish_committed(frame.session_id)
+            return
         if not isinstance(payload, LifecyclePayload):
             raise PiRuntimeError("invalid Pi lifecycle payload")
         current_session = self.session_repository.get_session(frame.session_id)
@@ -1821,11 +1859,23 @@ class PiRuntimeProvider:
             session_status = "completed"
         elif frame.type is FrameType.TURN_FAILED:
             session_status = "interrupted" if str(payload.detail or "").lower() == "cancelled" else "failed"
-        public_event = {
-            "event_type": frame.type.value,
-            "message": "Pi runtime event",
-            "payload": event_payload,
-        }
+        if frame.type is FrameType.TURN_COMPLETED:
+            if not payload.turn_id or not payload.final_message_id:
+                raise PiRuntimeError("completed Pi turn is missing its final assistant message")
+            public_event = {
+                "event_type": "conversation.turn.completed.v1",
+                "message": "Turn completed",
+                "payload": {
+                    "turn_id": payload.turn_id,
+                    "final_message_id": payload.final_message_id,
+                },
+            }
+        else:
+            public_event = {
+                "event_type": frame.type.value,
+                "message": "Pi runtime event",
+                "payload": event_payload,
+            }
         write = self.repository.append_runtime_event(
             session_id=frame.session_id,
             frame_id=frame.frame_id,

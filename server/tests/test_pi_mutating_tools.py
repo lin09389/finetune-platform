@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -92,3 +93,68 @@ async def test_execute_and_run_tests_remain_unprojected_when_command_boundary_is
         project_root=tmp_path / "missing-workspace",
     )
     assert bridge.projection.tool_names == ()
+
+
+@pytest.mark.asyncio
+async def test_typed_git_tools_stage_safely_and_require_durable_approval_for_commit(tmp_path: Path) -> None:
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    subprocess.run(["git", "init"], cwd=repository_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "agent@example.test"], cwd=repository_root, check=True)
+    subprocess.run(["git", "config", "user.name", "Agent Test"], cwd=repository_root, check=True)
+    source = repository_root / "app.py"
+    source.write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repository_root, check=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=repository_root, check=True, capture_output=True)
+    source.write_text("changed\n", encoding="utf-8")
+
+    from agent_session.repository import AgentSessionRepository
+
+    db_path = tmp_path / "git-tools.db"
+    AgentSessionRepository(str(db_path)).create_session(
+        {"id": "session-1", "agent_id": "build", "status": "running", "title": "git", "metadata": {}}
+    )
+    repository = AgentRuntimeRepository(str(db_path))
+    bridge = PiToolBridge.for_session(
+        {
+            "id": "session-1",
+            "agent_id": "build",
+            "metadata": {
+                "runtime_provider": "pi",
+                "task_mode": "build",
+                "workspace": {"id": "workspace-1", "path": str(repository_root)},
+                "tool_projection": {
+                    "application": "controlled",
+                    "allowed_tools": ["workspace.git.stage", "workspace.git.commit"],
+                },
+            },
+        },
+        runtime_repository=repository,
+    )
+    assert bridge.projection.tool_names == ("workspace.git.stage", "workspace.git.commit")
+
+    stage = _invocation("workspace.git.stage", {"paths": ["app.py"]}).model_copy(
+        update={"invocation_id": "git-stage-1", "tool_call_id": "git-stage-call", "idempotency_key": "git-stage-1"}
+    )
+    repository.append_runtime_event(
+        session_id="session-1", frame_id="git-stage-requested", operation_id="operation-1",
+        event_type="invocation.requested", payload={"invocation": stage.model_dump(mode="json")},
+        invocation={**stage.model_dump(mode="json"), "status": "running"},
+    )
+    assert (await bridge.invoke(stage)).status == "success"
+
+    commit = _invocation("workspace.git.commit", {"message": "typed commit"}).model_copy(
+        update={"invocation_id": "git-commit-1", "tool_call_id": "git-commit-call", "idempotency_key": "git-commit-1"}
+    )
+    repository.append_runtime_event(
+        session_id="session-1", frame_id="git-commit-requested", operation_id="operation-1",
+        event_type="invocation.requested", payload={"invocation": commit.model_dump(mode="json")},
+        invocation={**commit.model_dump(mode="json"), "status": "running"},
+    )
+    with pytest.raises(PiToolApprovalRequired):
+        await bridge.invoke(commit)
+    result = await bridge.invoke(commit, approved=True)
+    assert result.status == "success"
+    assert subprocess.run(
+        ["git", "log", "-1", "--pretty=%s"], cwd=repository_root, check=True, capture_output=True, text=True
+    ).stdout.strip() == "typed commit"

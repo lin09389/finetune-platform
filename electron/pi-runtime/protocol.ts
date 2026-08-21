@@ -52,6 +52,8 @@ export const FRAME_TYPES = [
   "turn.failed",
   "message.started",
   "message.completed",
+  "assistant.text.delta",
+  "assistant.message.completed",
   "tool.started",
   "tool.completed",
   "queue.accepted",
@@ -1204,6 +1206,7 @@ function requireLifecycle(value: unknown, path: string): JsonObject {
       "kind",
       "state",
       "detail",
+      "final_message_id",
     ]),
     path,
     new Set(),
@@ -1216,6 +1219,7 @@ function requireLifecycle(value: unknown, path: string): JsonObject {
   const idempotencyKey = requireOptionalString(value.idempotency_key, `${path}.idempotency_key`);
   const kind = requireOptionalString(value.kind, `${path}.kind`);
   const state = requireOptionalString(value.state, `${path}.state`);
+  const finalMessageId = requireOptionalString(value.final_message_id, `${path}.final_message_id`);
   if (kind !== null && !["steering", "followup"].includes(kind)) {
     throw new ProtocolError(`${path}.kind is invalid`);
   }
@@ -1235,6 +1239,28 @@ function requireLifecycle(value: unknown, path: string): JsonObject {
     kind,
     state,
     detail: requireOptionalString(value.detail, `${path}.detail`, 10_000),
+    final_message_id: finalMessageId,
+  });
+}
+
+function requireAssistantTextDelta(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) throw new ProtocolError(`${path} must be an object`);
+  assertExactKeys(value, new Set(["turn_id", "message_id", "chunk_index", "text"]), path);
+  return asJsonObject({
+    turn_id: requireString(value.turn_id, `${path}.turn_id`),
+    message_id: requireString(value.message_id, `${path}.message_id`),
+    chunk_index: requireSequence(value.chunk_index, `${path}.chunk_index`),
+    text: requireString(value.text, `${path}.text`, 10_000),
+  });
+}
+
+function requireAssistantMessageCompleted(value: unknown, path: string): JsonObject {
+  if (!isObject(value)) throw new ProtocolError(`${path} must be an object`);
+  assertExactKeys(value, new Set(["turn_id", "message_id", "chunk_count"]), path);
+  return asJsonObject({
+    turn_id: requireString(value.turn_id, `${path}.turn_id`),
+    message_id: requireString(value.message_id, `${path}.message_id`),
+    chunk_count: requireSequence(value.chunk_count, `${path}.chunk_count`),
   });
 }
 
@@ -1411,6 +1437,10 @@ function validatePayload(type: FrameType, payload: unknown): JsonObject {
     case "queue.accepted":
     case "queue.consumed":
       return requireLifecycle(payload, "payload");
+    case "assistant.text.delta":
+      return requireAssistantTextDelta(payload, "payload");
+    case "assistant.message.completed":
+      return requireAssistantMessageCompleted(payload, "payload");
     default: {
       const _exhaustive: never = type;
       throw new ProtocolError(`unknown frame type: ${_exhaustive}`);

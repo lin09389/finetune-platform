@@ -1,6 +1,8 @@
 {
   "schema_version": "agent.pi.runtime.v1",
   "frame_types": [
+    "assistant.message.completed",
+    "assistant.text.delta",
     "message.completed",
     "message.started",
     "model.completion",
@@ -631,6 +633,37 @@
       "sequence": 0,
       "session_id": "sess-1",
       "type": "message.completed"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-assistant-delta-1",
+      "operation_id": "op-1",
+      "payload": {
+        "turn_id": "turn-1",
+        "message_id": "msg-1",
+        "chunk_index": 0,
+        "text": "Hello"
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "assistant.text.delta"
+    },
+    {
+      "correlation_id": "corr-1",
+      "frame_id": "frm-assistant-completed-1",
+      "operation_id": "op-1",
+      "payload": {
+        "turn_id": "turn-1",
+        "message_id": "msg-1",
+        "chunk_count": 1
+      },
+      "schema_version": "agent.pi.runtime.v1",
+      "sent_at": "2026-08-02T04:00:00Z",
+      "sequence": 0,
+      "session_id": "sess-1",
+      "type": "assistant.message.completed"
     },
     {
       "correlation_id": "corr-1",

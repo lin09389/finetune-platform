@@ -41,6 +41,8 @@ const PI_TO_PYTHON_TYPES = new Set([
   "turn.failed",
   "message.started",
   "message.completed",
+  "assistant.text.delta",
+  "assistant.message.completed",
   "tool.started",
   "tool.completed",
   "queue.accepted",

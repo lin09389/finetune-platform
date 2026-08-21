@@ -650,6 +650,7 @@ export class CodingAgentHost {
   private readonly onFinished: Finished;
   private readonly pendingInterventions = new Map<string, QueuedIntervention>();
   private readonly messageIds = new WeakMap<object, string>();
+  private readonly assistantChunkCounts = new Map<string, number>();
   private turn: TurnRecord | null = null;
   private session: AgentSession | null = null;
   private store: PlatformSessionStore | null = null;
@@ -669,6 +670,8 @@ export class CodingAgentHost {
   private modelBoundaryError: Error | null = null;
   private sequence = 0;
   private messageSequence = 0;
+  private lastAssistantMessageId: string | null = null;
+  private currentAssistantMessageId: string | null = null;
   private disposed = false;
   private cancelled = false;
   private finished = false;
@@ -1058,6 +1061,9 @@ export class CodingAgentHost {
     this.cancelled = false;
     this.finished = false;
     this.terminal = null;
+    this.assistantChunkCounts.clear();
+    this.lastAssistantMessageId = null;
+    this.currentAssistantMessageId = null;
     this.runner = null;
     this.toolOperations = null;
   }
@@ -1284,16 +1290,45 @@ export class CodingAgentHost {
     if (event.type === "message_start") {
       const role = messageRole(event.message);
       const messageId = this.messageId(event.message);
+      if (role === "assistant") this.currentAssistantMessageId = messageId;
       this.emitLifecycle("message.started", { turn_id: this.requireTurn().turnId, message_id: messageId });
       if (role === "user") this.markConsumed(messageText(event.message));
       return;
     }
+    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      const delta = event.assistantMessageEvent.delta;
+      if (!delta) return;
+      const messageId = this.currentAssistantMessageId || this.messageId(event.message);
+      const chunkIndex = this.assistantChunkCounts.get(messageId) || 0;
+      this.assistantChunkCounts.set(messageId, chunkIndex + 1);
+      this.lastAssistantMessageId = messageId;
+      this.emitLifecycle("assistant.text.delta", {
+        turn_id: this.requireTurn().turnId,
+        message_id: messageId,
+        chunk_index: chunkIndex,
+        text: delta,
+      });
+      return;
+    }
     if (event.type === "message_end") {
+      const role = messageRole(event.message);
+      const messageId = role === "assistant" && this.currentAssistantMessageId
+        ? this.currentAssistantMessageId
+        : this.messageId(event.message);
       this.emitLifecycle("message.completed", {
         turn_id: this.requireTurn().turnId,
-        message_id: this.messageId(event.message),
+        message_id: messageId,
         detail: safeMessageDetail(event.message),
       });
+      if (role === "assistant") {
+        this.lastAssistantMessageId = messageId;
+        this.emitLifecycle("assistant.message.completed", {
+          turn_id: this.requireTurn().turnId,
+          message_id: messageId,
+          chunk_count: this.assistantChunkCounts.get(messageId) || 0,
+        });
+        this.currentAssistantMessageId = null;
+      }
       return;
     }
     if (event.type === "tool_execution_start") {
@@ -1455,7 +1490,7 @@ export class CodingAgentHost {
   }
 
   private emitLifecycle(
-    type: "turn.started" | "turn.completed" | "turn.failed" | "message.started" | "message.completed" | "tool.started" | "tool.completed" | "queue.accepted" | "queue.consumed",
+    type: "turn.started" | "turn.completed" | "turn.failed" | "message.started" | "message.completed" | "assistant.text.delta" | "assistant.message.completed" | "tool.started" | "tool.completed" | "queue.accepted" | "queue.consumed",
     payload: Record<string, unknown>,
     correlationId?: string,
     operationId?: string,
@@ -1501,6 +1536,7 @@ export class CodingAgentHost {
     this.emitLifecycle(completed ? "turn.completed" : "turn.failed", {
       turn_id: this.requireTurn().turnId,
       detail,
+      ...(completed && this.lastAssistantMessageId ? { final_message_id: this.lastAssistantMessageId } : {}),
     });
   }
 

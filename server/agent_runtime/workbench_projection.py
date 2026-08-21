@@ -42,6 +42,20 @@ _ABSOLUTE_HOST_PATH: Final = re.compile(
     r"(?:[A-Za-z]:[\\/][^\s\"']+|\\\\[^\\\s\"']+\\[^\s\"']+|/(?:Users|home|var|tmp|etc|workspace)/[^\s\"']+)"
 )
 _MAX_SAFE_INTEGER: Final = 9_007_199_254_740_991
+CODING_WORKBENCH_EVENT_TYPES: Final = frozenset(
+    {
+        "conversation.user.recorded.v1",
+        "conversation.assistant.delta.v1",
+        "conversation.assistant.completed.v1",
+        "conversation.turn.completed.v1",
+        "workflow.plan.updated.v1",
+        "command.started.v1",
+        "command.completed.v1",
+        "test.completed.v1",
+        "workspace.diff.changed.v1",
+        "workspace.git.changed.v1",
+    }
+)
 
 
 class WorkbenchProjectionError(ValueError):
@@ -124,6 +138,109 @@ def validate_public_event_payload(value: Any) -> dict[str, Any]:
     return decoded
 
 
+def _bool(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise WorkbenchProjectionError("Workbench event boolean is invalid")
+    return value
+
+
+def _integer(value: Any, *, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= _MAX_SAFE_INTEGER:
+        raise WorkbenchProjectionError("Workbench event integer is invalid")
+    return value
+
+
+def validate_coding_workbench_event(event_type: str, value: Any) -> dict[str, Any]:
+    """Validate one exact, versioned public Coding Workbench event payload."""
+
+    if event_type not in CODING_WORKBENCH_EVENT_TYPES:
+        raise WorkbenchProjectionError("unknown Coding Workbench event type")
+    payload = validate_public_event_payload(value)
+
+    if event_type == "conversation.user.recorded.v1":
+        _exact(payload, {"message_id", "turn_id", "text"})
+        _id(payload["message_id"])
+        _id(payload["turn_id"])
+        _text(payload["text"])
+    elif event_type == "conversation.assistant.delta.v1":
+        _exact(payload, {"message_id", "turn_id", "chunk_index", "text", "completed"})
+        _id(payload["message_id"])
+        _id(payload["turn_id"])
+        _integer(payload["chunk_index"])
+        _text(payload["text"])
+        if _bool(payload["completed"]):
+            raise WorkbenchProjectionError("assistant delta cannot be completed")
+    elif event_type == "conversation.assistant.completed.v1":
+        _exact(payload, {"message_id", "turn_id", "chunk_count"})
+        _id(payload["message_id"])
+        _id(payload["turn_id"])
+        _integer(payload["chunk_count"])
+    elif event_type == "conversation.turn.completed.v1":
+        _exact(payload, {"turn_id", "final_message_id"})
+        _id(payload["turn_id"])
+        _id(payload["final_message_id"])
+    elif event_type == "workflow.plan.updated.v1":
+        _exact(payload, {"plan_id", "steps"})
+        _id(payload["plan_id"])
+        steps = payload["steps"]
+        if not isinstance(steps, list) or len(steps) > 12:
+            raise WorkbenchProjectionError("Workbench plan steps are invalid")
+        active = 0
+        for step in steps:
+            if not isinstance(step, Mapping):
+                raise WorkbenchProjectionError("Workbench plan step must be an object")
+            _exact(step, {"step_id", "text", "status"})
+            _id(step["step_id"])
+            _text(step["text"])
+            if step["status"] not in {"pending", "in_progress", "completed"}:
+                raise WorkbenchProjectionError("Workbench plan step status is invalid")
+            active += int(step["status"] == "in_progress")
+        if active > 1:
+            raise WorkbenchProjectionError("Workbench plan may have at most one active step")
+    elif event_type in {"command.started.v1", "command.completed.v1"}:
+        required = {"command_id", "command", "cwd_label"}
+        if event_type == "command.completed.v1":
+            required |= {"exit_code", "duration_ms"}
+        _exact(payload, required)
+        _id(payload["command_id"])
+        _text(payload["command"])
+        _text(payload["cwd_label"], max_bytes=500)
+        if event_type == "command.completed.v1":
+            _integer(payload["exit_code"])
+            _integer(payload["duration_ms"])
+    elif event_type == "test.completed.v1":
+        _exact(payload, {"test_id", "label", "status", "duration_ms", "summary"})
+        _id(payload["test_id"])
+        _text(payload["label"])
+        _integer(payload["duration_ms"])
+        _text(payload["summary"])
+        if payload["status"] not in {"passed", "failed", "skipped"}:
+            raise WorkbenchProjectionError("Workbench test status is invalid")
+    elif event_type == "workspace.diff.changed.v1":
+        _exact(payload, {"revision", "files", "truncated"})
+        _id(payload["revision"])
+        _bool(payload["truncated"])
+        files = payload["files"]
+        if not isinstance(files, list) or len(files) > 500:
+            raise WorkbenchProjectionError("Workbench diff files are invalid")
+        for item in files:
+            if not isinstance(item, Mapping):
+                raise WorkbenchProjectionError("Workbench diff file must be an object")
+            _exact(item, {"path", "status", "additions", "deletions"})
+            _text(item["path"], max_bytes=1000)
+            _integer(item["additions"])
+            _integer(item["deletions"])
+            if item["status"] not in {"added", "modified", "deleted", "renamed", "untracked"}:
+                raise WorkbenchProjectionError("Workbench diff status is invalid")
+    else:
+        _exact(payload, {"branch", "ahead", "behind", "dirty"})
+        _text(payload["branch"], max_bytes=500)
+        _integer(payload["ahead"])
+        _integer(payload["behind"])
+        _bool(payload["dirty"])
+    return payload
+
+
 def public_event_payload_digest(*, event_type: str, message: str, payload: Mapping[str, Any]) -> str:
     """Digest the exact public event object shared by outbox and timeline."""
 
@@ -171,6 +288,8 @@ def _timeline_item(raw: Any, *, projection_sequence: int) -> dict[str, Any]:
     event_type = _text(raw.get("event_type"), max_bytes=200)
     message = _text(raw.get("message"))
     payload = validate_public_event_payload(raw.get("payload"))
+    if event_type in CODING_WORKBENCH_EVENT_TYPES:
+        payload = validate_coding_workbench_event(event_type, payload)
     digest = _digest(raw.get("payload_digest"))
     if digest != public_event_payload_digest(
         event_type=event_type,
@@ -384,8 +503,10 @@ __all__ = [
     "MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES",
     "WorkbenchProjectionError",
     "build_workbench_timeline",
+    "CODING_WORKBENCH_EVENT_TYPES",
     "normalize_workbench_projection",
     "public_event_payload_digest",
     "validate_public_event_payload",
+    "validate_coding_workbench_event",
     "validate_workbench_projection",
 ]
