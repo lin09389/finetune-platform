@@ -71,7 +71,10 @@ PI_HOST_EXCLUDED = frozenset(
 # the expected baseline is now EMPTY by design: any PI009/PI010/PI011 finding
 # is a blocking regression. Never add an entry here to silence a new
 # residual; reintroducing the core host, a model.sample producer/dispatcher,
-# or incomplete grant teardown must fail the checker outright.
+# or incomplete grant teardown must fail the checker outright. PI010 matches
+# direct frame production too — `type: "model.sample"` in any production
+# pi-runtime host module and `ModelSampleFrame(` construction anywhere in
+# the Python runtime — so a producer cannot hide in a newly added file.
 
 CONVERGENCE_TURN_HOST = "electron/pi-runtime/turn-host.ts"
 CONVERGENCE_SESSION_RUNNER = "electron/pi-runtime/session-runner.ts"
@@ -637,7 +640,8 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
         )
 
     for relative, path in _convergence_host_modules(root_path):
-        for imported in _ts_imports(_read(path)):
+        source = _read(path)
+        for imported in _ts_imports(source):
             if imported.type_only:
                 continue
             if _host_import_target(imported.specifier, "turn-host"):
@@ -660,6 +664,21 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
                         site="session-runner-import",
                     )
                 )
+        # Direct frame production in ANY host module. The reserved protocol
+        # facts never assign a `type:` key (the direction set and the v1
+        # decoder hold bare "model.sample" tokens), so this token shape is
+        # unambiguously a producer and cannot hide in a new file.
+        host_code = _strip_ts_comments(source)
+        for match in re.finditer(r"type\s*:\s*(['\"])model\.sample\1", host_code):
+            findings.append(
+                Finding(
+                    "PI010",
+                    relative,
+                    _line(host_code, match.start()),
+                    "production Pi host emits a model.sample frame",
+                    site="model-sample-producer",
+                )
+            )
 
     runtime_glob = sorted((root_path / "server/agent_runtime").glob("*.py"))
     for path in runtime_glob:
@@ -689,6 +708,14 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
                 r"self\._model_broker\s*=",
                 "broker-wiring",
                 "injected model broker wiring",
+            ),
+            (
+                # Frame construction anywhere in the Python runtime; the
+                # `class ModelSampleFrame(...)` definition in protocol.py is
+                # the reserved decoder and is excluded by the lookbehind.
+                r"(?<!class )ModelSampleFrame\s*\(",
+                "model-sample-producer",
+                "model.sample frame construction",
             ),
         ):
             for match in re.finditer(pattern, source):

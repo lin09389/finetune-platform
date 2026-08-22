@@ -772,3 +772,93 @@ def test_same_line_duplicate_dispatch_tokens_keep_separate_findings(
     assert dispatches[0] == dispatches[1]
     assert expected == []
     assert len([item for item in unexpected if item.site == "broker-dispatch"]) == 2
+
+
+def test_new_host_file_emitting_model_sample_blocks(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/new-producer.ts",
+        'const frame = { type: "model.sample", payload: { request: {} } };\n'
+        "export const producer = frame;\n",
+    )
+
+    findings = scan_repository(root)
+    expected, unexpected, _ = partition_convergence_findings(findings)
+
+    assert expected == []
+    assert any(
+        item.rule_id == "PI010"
+        and item.path == "electron/pi-runtime/new-producer.ts"
+        and item.site == "model-sample-producer"
+        for item in unexpected
+    )
+
+
+def test_worker_direction_declaration_is_not_a_producer(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/worker.ts",
+        'const PI_TO_PYTHON_TYPES = new Set([\n  "model.sample",\n  "tool.invoke",\n]);\n',
+    )
+
+    assert not [
+        item
+        for item in scan_repository(root)
+        if item.rule_id == "PI010" and item.site == "model-sample-producer"
+    ]
+
+
+def test_new_python_module_constructing_model_sample_frame_blocks(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "server/agent_runtime/new_dispatch.py",
+        "from .protocol import ModelSampleFrame\n"
+        "frame = ModelSampleFrame(frame_id='f')\n",
+    )
+
+    findings = scan_repository(root)
+    expected, unexpected, _ = partition_convergence_findings(findings)
+
+    assert expected == []
+    assert any(
+        item.rule_id == "PI010"
+        and item.path == "server/agent_runtime/new_dispatch.py"
+        and item.site == "model-sample-producer"
+        for item in unexpected
+    )
+
+
+def test_protocol_class_definition_is_not_a_producer(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "server/agent_runtime/protocol.py",
+        "class ModelSampleFrame(_FrameBase):\n    pass\n",
+    )
+
+    assert not [
+        item
+        for item in scan_repository(root)
+        if item.rule_id == "PI010" and item.site == "model-sample-producer"
+    ]
+
+
+def test_new_model_sample_producer_fails_the_standard_checker_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/new-producer.ts",
+        'const frame = { type: "model.sample", payload: {} };\n',
+    )
+
+    assert main(["--root", str(root)]) == 1
+    report = capsys.readouterr().out
+    assert "PI010" in report
+    assert "model.sample" in report
