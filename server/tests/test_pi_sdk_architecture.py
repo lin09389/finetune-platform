@@ -6,8 +6,12 @@ from pathlib import Path
 import pytest
 
 from scripts.check_pi_sdk_architecture import (
+    EXPECTED_CONVERGENCE_FINDINGS,
     find_repository_root,
+    main,
+    partition_convergence_findings,
     scan_repository,
+    stale_convergence_expectations,
 )
 
 PINNED_VERSION = "0.83.0"
@@ -444,3 +448,182 @@ def test_findings_have_deterministic_rule_and_path_order(tmp_path: Path) -> None
     second = [(item.rule_id, item.path) for item in scan_repository(root)]
 
     assert first == second == sorted(first)
+
+
+# --- Pi runtime convergence rules (PI009–PI011, Phase A baseline) ----------
+
+
+def test_blocks_core_turn_host_module_existence(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/turn-host.ts", "export class PiTurnHost {}\n")
+
+    findings = scan_repository(root)
+
+    assert any(
+        item.rule_id == "PI009" and item.path == "electron/pi-runtime/turn-host.ts"
+        for item in findings
+    )
+
+
+def test_blocks_new_core_turn_host_importers(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/new-host.ts",
+        "import { PiTurnHost } from './turn-host';\n",
+    )
+
+    findings = scan_repository(root)
+
+    assert any(
+        item.rule_id == "PI009" and item.path == "electron/pi-runtime/new-host.ts"
+        for item in findings
+    )
+
+
+def test_type_only_turn_host_import_is_not_a_runtime_closure(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/coding-agent-host.ts",
+        "import type { AdapterFacts } from './turn-host';\nexport const x = 1;\n",
+    )
+
+    assert not [item for item in scan_repository(root) if item.rule_id == "PI009"]
+
+
+def test_blocks_model_broker_execution_chain(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(root, "server/agent_runtime/model_broker.py", "class ModelBroker: ...\n")
+    _write(
+        root,
+        "server/agent_runtime/websocket.py",
+        "from .model_broker import ModelBroker\n",
+    )
+    _write(root, "server/agent_runtime/pi_provider.py", "self._model_broker = broker\n")
+    _write(
+        root,
+        "electron/pi-runtime/session-runner.ts",
+        "export class PiSessionRunner {}\n",
+    )
+    _write(
+        root,
+        "electron/pi-runtime/coding-agent-host.ts",
+        "import { createPiSessionRunner } from './session-runner';\n",
+    )
+
+    pairs = {(item.rule_id, item.path) for item in scan_repository(root)}
+
+    assert ("PI010", "server/agent_runtime/model_broker.py") in pairs
+    assert ("PI010", "server/agent_runtime/websocket.py") in pairs
+    assert ("PI010", "server/agent_runtime/pi_provider.py") in pairs
+    assert ("PI010", "electron/pi-runtime/session-runner.ts") in pairs
+    assert ("PI010", "electron/pi-runtime/coding-agent-host.ts") in pairs
+
+
+def test_reserved_protocol_decoders_are_not_broker_producers(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/protocol.ts",
+        'export const FRAME_TYPES = ["model.grant", "model.delta", "model.completion"];\n',
+    )
+    _write(
+        root,
+        "server/agent_runtime/protocol.py",
+        "MODEL_SAMPLE = 'model.sample'\n",
+    )
+
+    assert not [item for item in scan_repository(root) if item.rule_id == "PI010"]
+
+
+def test_grant_teardown_rule_blocks_incomplete_release(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/worker.ts",
+        "private readonly modelGrants = new Map();\n"
+        "private removeCodingHost(id) { this.codingHosts.delete(id); }\n"
+        "private closeAllCodingHosts() { this.codingHosts.clear(); }\n",
+    )
+
+    findings = scan_repository(root)
+
+    assert [item for item in findings if item.rule_id == "PI011"]
+
+
+def test_grant_teardown_rule_passes_complete_release(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/worker.ts",
+        "private readonly modelGrants = new Map();\n"
+        "private removeCodingHost(id) { this.codingHosts.delete(id); this.modelGrants.delete(id); }\n"
+        "private closeAllCodingHosts() { this.codingHosts.clear(); this.modelGrants.clear(); }\n",
+    )
+
+    assert not [item for item in scan_repository(root) if item.rule_id == "PI011"]
+
+
+def test_worker_without_grant_map_is_outside_the_teardown_rule(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/worker.ts",
+        "private removeCodingHost(id) { this.codingHosts.delete(id); }\n",
+    )
+
+    assert not [item for item in scan_repository(root) if item.rule_id == "PI011"]
+
+
+def test_expected_convergence_baseline_partitions_and_reports_stale(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/turn-host.ts", "export class PiTurnHost {}\n")
+    _write(
+        root,
+        "electron/pi-runtime/new-host.ts",
+        "import { PiTurnHost } from './turn-host';\n",
+    )
+
+    findings = scan_repository(root)
+    expected, unexpected = partition_convergence_findings(findings)
+    stale = stale_convergence_expectations(findings)
+
+    assert any(
+        item.rule_id == "PI009" and item.path == "electron/pi-runtime/turn-host.ts"
+        for item in expected
+    )
+    assert any(item.path == "electron/pi-runtime/new-host.ts" for item in unexpected)
+    assert ("PI009", "electron/pi-runtime/turn-host.ts") not in stale
+    assert ("PI011", "electron/pi-runtime/worker.ts") in stale
+
+
+def test_expected_baseline_covers_every_documented_residual_pair() -> None:
+    verified_pairs = {
+        ("PI009", "electron/pi-runtime/turn-host.ts"),
+        ("PI009", "electron/pi-runtime/worker.ts"),
+        ("PI009", "electron/pi-runtime/coding-agent-host.ts"),
+        ("PI010", "server/agent_runtime/model_broker.py"),
+        ("PI010", "server/agent_runtime/websocket.py"),
+        ("PI010", "server/agent_runtime/pi_provider.py"),
+        ("PI010", "electron/pi-runtime/session-runner.ts"),
+        ("PI010", "electron/pi-runtime/coding-agent-host.ts"),
+        ("PI010", "electron/pi-runtime/turn-host.ts"),
+        ("PI011", "electron/pi-runtime/worker.ts"),
+    }
+
+    assert verified_pairs == set(EXPECTED_CONVERGENCE_FINDINGS)
+
+
+def test_cli_stays_green_with_expected_residuals_and_red_under_audit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/turn-host.ts", "export class PiTurnHost {}\n")
+
+    assert main(["--root", str(root)]) == 0
+    assert main(["--root", str(root), "--audit"]) == 1
+    report = capsys.readouterr().out
+    assert "expected Phase A residual" in report

@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Non-blocking-ready static inventory for the Pi SDK cutover boundary.
+"""Static inventory for the Pi SDK cutover and runtime convergence boundary.
 
 The checker deliberately inspects a small set of production entrypoints. Tests,
 documentation, generated dependencies, and dormant rollback-only renderer
-modules are classified outside the blocking surface. CI wiring is intentionally
-deferred.
+modules are classified outside the blocking surface.
+
+PI009–PI011 enumerate the runtime convergence residual clusters (legacy core
+turn host, model broker execution chain, incomplete session model grant
+teardown).  On the Phase A baseline every finding they produce matches
+``EXPECTED_CONVERGENCE_FINDINGS``, so the standard CI run stays green; any
+residual beyond that baseline blocks immediately.  ``--audit`` turns the
+expected residuals into blocking findings for an explicit red-light audit run.
 """
 
 from __future__ import annotations
@@ -52,6 +58,37 @@ DORMANT_RENDERER_MODULES = frozenset(
 PI_HOST_GLOB = "electron/pi-runtime/*.ts"
 PI_HOST_EXCLUDED = frozenset(
     {"electron/pi-runtime/sdk-probe.ts", "electron/pi-runtime/ws.d.ts"}
+)
+
+# --- Pi runtime convergence boundaries (Phase A baseline) -------------------
+#
+# The pairs below are the residuals verified by
+# server/tests/test_pi_runtime_convergence.py at
+# codex/agent-coding-workbench@5d53425.  Phase B deletes the underlying code;
+# when a pair stops reproducing, prune it here (the CLI prints STALE lines to
+# make a forgotten entry visible).  Never widen this set to silence a new
+# residual: an unexpected finding must stay blocking.
+
+CONVERGENCE_TURN_HOST = "electron/pi-runtime/turn-host.ts"
+CONVERGENCE_SESSION_RUNNER = "electron/pi-runtime/session-runner.ts"
+CONVERGENCE_MODEL_BROKER = "server/agent_runtime/model_broker.py"
+CONVERGENCE_WORKER = "electron/pi-runtime/worker.ts"
+CONVERGENCE_GRANT_TEARDOWN_METHODS = ("removeCodingHost", "closeAllCodingHosts")
+_GRANT_RELEASE_RE = re.compile(r"\bmodelGrants\s*\.\s*(?:delete|clear)\s*\(")
+
+EXPECTED_CONVERGENCE_FINDINGS = frozenset(
+    {
+        ("PI009", "electron/pi-runtime/turn-host.ts"),
+        ("PI009", "electron/pi-runtime/worker.ts"),
+        ("PI009", "electron/pi-runtime/coding-agent-host.ts"),
+        ("PI010", "server/agent_runtime/model_broker.py"),
+        ("PI010", "server/agent_runtime/websocket.py"),
+        ("PI010", "server/agent_runtime/pi_provider.py"),
+        ("PI010", "electron/pi-runtime/session-runner.ts"),
+        ("PI010", "electron/pi-runtime/coding-agent-host.ts"),
+        ("PI010", "electron/pi-runtime/turn-host.ts"),
+        ("PI011", "electron/pi-runtime/worker.ts"),
+    }
 )
 
 
@@ -260,6 +297,55 @@ def _resolve_ts_import(root: Path, source_relative: str, specifier: str) -> str 
             return None
         return relative
     return None
+
+
+def _ts_method_body(source: str, name: str) -> tuple[str, int] | None:
+    """Slice one TypeScript method body (paren/brace matched) with its line."""
+
+    for match in re.finditer(rf"\b{re.escape(name)}\s*\(", source):
+        if source[: match.start()].rstrip().endswith("."):
+            continue  # a call site, not the definition
+        index = match.end() - 1
+        depth = 0
+        while index < len(source):
+            char = source[index]
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            index += 1
+        brace = source.find("{", index)
+        if brace < 0:
+            return None
+        cursor = brace
+        depth = 0
+        while cursor < len(source):
+            char = source[cursor]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[brace : cursor + 1], _line(source, match.start())
+            cursor += 1
+        return None
+    return None
+
+
+def _convergence_host_modules(root: Path) -> list[tuple[str, Path]]:
+    modules: list[tuple[str, Path]] = []
+    for path in sorted(root.glob(PI_HOST_GLOB)):
+        relative = _relative(root, path)
+        if relative in PI_HOST_EXCLUDED or relative.endswith(".d.ts"):
+            continue
+        modules.append((relative, path))
+    return modules
+
+
+def _host_import_target(specifier: str, stem: str) -> bool:
+    return bool(re.search(rf"(?:^|[./]){re.escape(stem)}$", specifier))
 
 
 def _renderer_dependency_closure(
@@ -512,6 +598,119 @@ def _scan_runtime_dependencies(root: Path, findings: list[Finding]) -> None:
         )
 
 
+def scan_convergence_residuals(root: str | Path) -> list[Finding]:
+    """PI009–PI011: residual clusters the Phase B convergence deletes.
+
+    Producer/dispatcher sites are flagged; the reserved private-protocol
+    ``model.*`` frame decoders (protocol.py / protocol.ts / golden fixture)
+    and the non-production sdk-probe harness are deliberately not flagged.
+    """
+
+    root_path = _portable_path(root).resolve()
+    findings: list[Finding] = []
+
+    if (root_path / CONVERGENCE_TURN_HOST).is_file():
+        findings.append(
+            Finding("PI009", CONVERGENCE_TURN_HOST, 1, "legacy core turn host module still exists")
+        )
+    if (root_path / CONVERGENCE_MODEL_BROKER).is_file():
+        findings.append(
+            Finding("PI010", CONVERGENCE_MODEL_BROKER, 1, "Python model broker execution module still exists")
+        )
+    if (root_path / CONVERGENCE_SESSION_RUNNER).is_file():
+        findings.append(
+            Finding("PI010", CONVERGENCE_SESSION_RUNNER, 1, "Node model.sample producer module still exists")
+        )
+
+    for relative, path in _convergence_host_modules(root_path):
+        for imported in _ts_imports(_read(path)):
+            if imported.type_only:
+                continue
+            if _host_import_target(imported.specifier, "turn-host"):
+                findings.append(
+                    Finding("PI009", relative, imported.line, "production Pi host imports the legacy core turn host")
+                )
+            if _host_import_target(imported.specifier, "session-runner"):
+                findings.append(
+                    Finding("PI010", relative, imported.line, "production Pi host imports the model.sample producer")
+                )
+
+    runtime_glob = sorted((root_path / "server/agent_runtime").glob("*.py"))
+    for path in runtime_glob:
+        relative = _relative(root_path, path)
+        if relative == CONVERGENCE_MODEL_BROKER:
+            continue
+        source = _read(path)
+        for module, line_number in _python_imports(source, relative):
+            if module == "model_broker" or module.endswith(".model_broker"):
+                findings.append(
+                    Finding("PI010", relative, line_number, "production Pi runtime imports the model broker")
+                )
+        for token, reason in (
+            ("handle_model_sample(", "model.sample broker dispatcher"),
+            ("_model_broker", "injected model broker wiring"),
+        ):
+            match = re.search(re.escape(token), source)
+            if match:
+                findings.append(
+                    Finding(
+                        "PI010",
+                        relative,
+                        _line(source, match.start()),
+                        f"production Pi runtime keeps the {reason}",
+                    )
+                )
+
+    worker = root_path / CONVERGENCE_WORKER
+    if worker.is_file():
+        worker_code = _strip_ts_comments(_read(worker))
+        if re.search(r"\bmodelGrants\b", worker_code):
+            for method in CONVERGENCE_GRANT_TEARDOWN_METHODS:
+                located = _ts_method_body(worker_code, method)
+                if located is None:
+                    findings.append(
+                        Finding(
+                            "PI011",
+                            CONVERGENCE_WORKER,
+                            1,
+                            f"coding host teardown '{method}' not found while session model grants exist",
+                        )
+                    )
+                    continue
+                body, line_number = located
+                if not _GRANT_RELEASE_RE.search(body):
+                    findings.append(
+                        Finding(
+                            "PI011",
+                            CONVERGENCE_WORKER,
+                            line_number,
+                            f"coding host teardown '{method}' does not release session model grants",
+                        )
+                    )
+    return findings
+
+
+def partition_convergence_findings(
+    findings: Sequence[Finding],
+) -> tuple[list[Finding], list[Finding]]:
+    """Split findings into expected Phase A residuals and blocking ones."""
+
+    expected = [
+        item for item in findings if (item.rule_id, item.path) in EXPECTED_CONVERGENCE_FINDINGS
+    ]
+    unexpected = [
+        item for item in findings if (item.rule_id, item.path) not in EXPECTED_CONVERGENCE_FINDINGS
+    ]
+    return expected, unexpected
+
+
+def stale_convergence_expectations(findings: Sequence[Finding]) -> list[tuple[str, str]]:
+    """Baseline pairs that no longer reproduce (advisory: prune the baseline)."""
+
+    seen = {(item.rule_id, item.path) for item in findings}
+    return sorted(pair for pair in EXPECTED_CONVERGENCE_FINDINGS if pair not in seen)
+
+
 def scan_repository(root: str | Path) -> list[Finding]:
     root_path = _portable_path(root).resolve()
     findings: list[Finding] = []
@@ -719,6 +918,7 @@ def scan_repository(root: str | Path) -> list[Finding]:
                 )
                 break
 
+    findings.extend(scan_convergence_residuals(root_path))
     _scan_runtime_dependencies(root_path, findings)
     return sorted(set(findings))
 
@@ -760,16 +960,37 @@ def architecture_inventory(root: str | Path) -> list[tuple[str, str, str]]:
     return [row for row in rows if (root_path / row[1]).is_file()]
 
 
-def _print_report(root: Path, findings: Sequence[Finding]) -> None:
+def _print_report(
+    root: Path,
+    findings: Sequence[Finding],
+    *,
+    expected: Sequence[Finding] = (),
+    stale: Sequence[tuple[str, str]] = (),
+    blocking: Sequence[Finding] = (),
+) -> None:
     print(f"Pi SDK architecture inventory: {root}")
     for category, path, reason in architecture_inventory(root):
         print(f"INVENTORY {category}: {path} - {reason}")
+    expected_pairs = {(item.rule_id, item.path) for item in expected}
     if findings:
         for item in findings:
-            print(f"[{item.rule_id}] {item.path}:{item.line} - {item.reason}")
-        print(f"RESULT blocked: {len(findings)} finding(s)")
+            suffix = (
+                " [expected Phase A residual - Phase B deletion candidate]"
+                if (item.rule_id, item.path) in expected_pairs
+                else ""
+            )
+            print(f"[{item.rule_id}] {item.path}:{item.line} - {item.reason}{suffix}")
+    for rule_id, path in stale:
+        print(
+            f"STALE {rule_id} {path} - expected Phase A residual no longer reproduces; "
+            "prune EXPECTED_CONVERGENCE_FINDINGS"
+        )
+    if blocking:
+        print(f"RESULT blocked: {len(blocking)} blocking finding(s)")
     else:
-        print("RESULT pass: 0 blocking findings")
+        print(
+            f"RESULT pass: 0 blocking findings ({len(expected)} expected Phase A residual(s))"
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -782,6 +1003,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="print real findings but return success for inventory collection",
     )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help=(
+            "treat the expected Phase A convergence residuals as blocking findings "
+            "(explicit red-light audit; the standard CI run stays green)"
+        ),
+    )
     args = parser.parse_args(argv)
     try:
         root = find_repository_root(args.root or Path(__file__))
@@ -789,8 +1018,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[PI000] <root>:1 - {exc}", file=sys.stderr)
         return 2
     findings = scan_repository(root)
-    _print_report(root, findings)
-    return 0 if args.report_only or not findings else 1
+    expected, unexpected = partition_convergence_findings(findings)
+    stale = stale_convergence_expectations(findings)
+    blocking = list(unexpected)
+    if args.audit:
+        blocking = blocking + expected
+    _print_report(root, findings, expected=expected, stale=stale, blocking=blocking)
+    return 0 if args.report_only or not blocking else 1
 
 
 if __name__ == "__main__":
