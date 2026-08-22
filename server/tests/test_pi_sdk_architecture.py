@@ -577,7 +577,11 @@ def test_worker_without_grant_map_is_outside_the_teardown_rule(tmp_path: Path) -
 
 def test_new_file_and_stale_baseline_entries_are_separated(tmp_path: Path) -> None:
     root = _repo(tmp_path)
-    _write(root, "electron/pi-runtime/turn-host.ts", "export class PiTurnHost {}\n")
+    _write(
+        root,
+        "server/agent_runtime/websocket.py",
+        "from .model_broker import ModelBroker\n",
+    )
     _write(
         root,
         "electron/pi-runtime/new-host.ts",
@@ -588,16 +592,16 @@ def test_new_file_and_stale_baseline_entries_are_separated(tmp_path: Path) -> No
     expected, unexpected, stale = partition_convergence_findings(findings)
 
     assert any(
-        item.rule_id == "PI009" and item.path == "electron/pi-runtime/turn-host.ts"
+        item.rule_id == "PI010" and item.path == "server/agent_runtime/websocket.py"
         for item in expected
     )
     assert any(item.path == "electron/pi-runtime/new-host.ts" for item in unexpected)
     assert (
-        "PI009",
-        "electron/pi-runtime/turn-host.ts",
-        "turn-host-module",
+        "PI010",
+        "server/agent_runtime/websocket.py",
+        "broker-import",
     ) not in stale
-    assert ("PI009", "electron/pi-runtime/worker.ts", "turn-host-import") in stale
+    assert ("PI010", "server/agent_runtime/pi_provider.py", "broker-wiring") in stale
 
 
 def test_duplicate_broker_import_beyond_baseline_count_blocks(tmp_path: Path) -> None:
@@ -646,12 +650,9 @@ def test_missing_site_in_a_partially_deleted_file_reports_stale(tmp_path: Path) 
 
 
 def test_expected_baseline_records_each_residual_finding_signature() -> None:
-    # PI011 left the baseline in Phase B1: the grant teardown now releases
-    # session grants, so a PI011 finding is always a blocking regression.
+    # PI009 left the baseline in Phase B2 (core host deleted) and PI011 in
+    # B1 (grant teardown fixed): those rules now block on any finding.
     verified_signatures = {
-        ("PI009", "electron/pi-runtime/turn-host.ts", "turn-host-module"),
-        ("PI009", "electron/pi-runtime/worker.ts", "turn-host-import"),
-        ("PI009", "electron/pi-runtime/coding-agent-host.ts", "turn-host-import"),
         ("PI010", "server/agent_runtime/model_broker.py", "broker-module"),
         ("PI010", "server/agent_runtime/websocket.py", "broker-import"),
         ("PI010", "server/agent_runtime/websocket.py", "broker-construction"),
@@ -659,12 +660,11 @@ def test_expected_baseline_records_each_residual_finding_signature() -> None:
         ("PI010", "server/agent_runtime/pi_provider.py", "broker-wiring"),
         ("PI010", "electron/pi-runtime/session-runner.ts", "session-runner-module"),
         ("PI010", "electron/pi-runtime/coding-agent-host.ts", "session-runner-import"),
-        ("PI010", "electron/pi-runtime/turn-host.ts", "session-runner-import"),
     }
 
     assert set(EXPECTED_CONVERGENCE_FINDINGS) == verified_signatures
     assert set(EXPECTED_CONVERGENCE_FINDINGS.values()) == {1}
-    assert sum(EXPECTED_CONVERGENCE_FINDINGS.values()) == 11
+    assert sum(EXPECTED_CONVERGENCE_FINDINGS.values()) == 7
 
 
 def test_real_repository_convergence_baseline_stays_fully_expected(
@@ -674,23 +674,25 @@ def test_real_repository_convergence_baseline_stays_fully_expected(
     findings = scan_repository(root)
     expected, unexpected, stale = partition_convergence_findings(findings)
 
-    assert len(expected) == 11
+    assert len(expected) == 7
     assert unexpected == []
     assert stale == []
     assert main(["--root", str(root)]) == 0
     assert main(["--root", str(root), "--audit"]) == 1
     report = capsys.readouterr().out
-    assert (
-        "RESULT pass: 0 blocking findings (11 expected Phase A residual(s))" in report
-    )
-    assert "RESULT blocked: 11 blocking finding(s)" in report
+    assert "RESULT pass: 0 blocking findings (7 expected Phase A residual(s))" in report
+    assert "RESULT blocked: 7 blocking finding(s)" in report
 
 
 def test_cli_stays_green_with_expected_residuals_and_red_under_audit(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root = _repo(tmp_path)
-    _write(root, "electron/pi-runtime/turn-host.ts", "export class PiTurnHost {}\n")
+    _write(
+        root,
+        "server/agent_runtime/websocket.py",
+        "from .model_broker import ModelBroker\n",
+    )
 
     assert main(["--root", str(root)]) == 0
     assert main(["--root", str(root), "--audit"]) == 1

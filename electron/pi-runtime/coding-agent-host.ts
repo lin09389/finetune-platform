@@ -53,7 +53,7 @@ import {
   createPiSessionRunner,
   PiSessionRunner,
 } from "./session-runner";
-import { PI_RUNTIME_ADAPTER_FACTS_KEY } from "./turn-host";
+import { PI_RUNTIME_ADAPTER_FACTS_KEY } from "./runtime-adapter-facts";
 
 export { PI_RUNTIME_ADAPTER_FACTS_KEY };
 

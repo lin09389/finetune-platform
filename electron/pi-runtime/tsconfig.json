@@ -18,7 +18,6 @@
     "protocol.ts",
     "worker.ts",
     "session-runner.ts",
-    "turn-host.ts",
     "sdk-probe.ts",
     "platform-model-runtime.ts",
     "platform-tool-operations.ts",

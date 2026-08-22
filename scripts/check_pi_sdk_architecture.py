@@ -87,9 +87,6 @@ ConvergenceSignature = tuple[str, str, str]
 
 EXPECTED_CONVERGENCE_FINDINGS: Mapping[ConvergenceSignature, int] = MappingProxyType(
     {
-        ("PI009", "electron/pi-runtime/turn-host.ts", "turn-host-module"): 1,
-        ("PI009", "electron/pi-runtime/worker.ts", "turn-host-import"): 1,
-        ("PI009", "electron/pi-runtime/coding-agent-host.ts", "turn-host-import"): 1,
         ("PI010", "server/agent_runtime/model_broker.py", "broker-module"): 1,
         ("PI010", "server/agent_runtime/websocket.py", "broker-import"): 1,
         ("PI010", "server/agent_runtime/websocket.py", "broker-construction"): 1,
@@ -97,7 +94,6 @@ EXPECTED_CONVERGENCE_FINDINGS: Mapping[ConvergenceSignature, int] = MappingProxy
         ("PI010", "server/agent_runtime/pi_provider.py", "broker-wiring"): 1,
         ("PI010", "electron/pi-runtime/session-runner.ts", "session-runner-module"): 1,
         ("PI010", "electron/pi-runtime/coding-agent-host.ts", "session-runner-import"): 1,
-        ("PI010", "electron/pi-runtime/turn-host.ts", "session-runner-import"): 1,
     }
 )
 
