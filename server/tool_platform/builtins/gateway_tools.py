@@ -30,7 +30,7 @@ from typing import Any
 
 from langchain_core.tools import StructuredTool
 
-from ..adapters.deepagents import DeepAgentsEnforcementCapability
+from ..enforcement import DeepAgentsEnforcementCapability
 from ..gateway import ToolGateway
 from ..models import ToolInvocation, thaw_json_object
 from ..policy import ToolPolicyFacts
@@ -53,7 +53,10 @@ class _ToolCallIdAwareStructuredTool(StructuredTool):
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         args, kwargs = super()._to_args_and_kwargs(tool_input, tool_call_id)
         coroutine = self.coroutine
-        if coroutine is not None and "tool_call_id" in inspect.signature(coroutine).parameters:
+        if (
+            coroutine is not None
+            and "tool_call_id" in inspect.signature(coroutine).parameters
+        ):
             kwargs["tool_call_id"] = tool_call_id
         return args, kwargs
 
@@ -98,7 +101,9 @@ def build_gateway_tool_structures(
     tools: list[Any] = []
 
     for definition in visible:
-        if allowed_tool_names is not None and not _definition_allowed(definition, allowed_tool_names):
+        if allowed_tool_names is not None and not _definition_allowed(
+            definition, allowed_tool_names
+        ):
             continue
         meta = definition.meta
         # The StructuredTool is exposed under its namespaced canonical name
@@ -113,9 +118,7 @@ def build_gateway_tool_structures(
         canonical_name = meta.canonical_name
 
         def _make_handler(name: str) -> Any:
-            async def handler(
-                *, tool_call_id: str | None = None, **kwargs: Any
-            ) -> str:
+            async def handler(*, tool_call_id: str | None = None, **kwargs: Any) -> str:
                 invocation_id = tool_call_id or f"gw_{uuid.uuid4().hex}"
                 invocation = ToolInvocation(
                     invocation_id=invocation_id,
@@ -126,7 +129,9 @@ def build_gateway_tool_structures(
                     invocation, facts, enforcement_capability=enforcement_capability
                 )
                 if outcome.status == "success" and outcome.result is not None:
-                    return json.dumps(thaw_json_object(outcome.result.output), ensure_ascii=False)
+                    return json.dumps(
+                        thaw_json_object(outcome.result.output), ensure_ascii=False
+                    )
                 error_code = outcome.error.code if outcome.error else outcome.status
                 return json.dumps(
                     {"error": error_code, "status": outcome.status},

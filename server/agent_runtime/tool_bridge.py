@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any, Final
 
 from agent_session.permission import policy_facts_for_session
-from tool_platform.adapters.deepagents import DeepAgentsEnforcementCapability
 from tool_platform.builtins import platform_builtin_registry_singleton
 from tool_platform.builtins.execute import make_execute_handlers
 from tool_platform.builtins.filesystem import (
@@ -27,6 +26,7 @@ from tool_platform.builtins.filesystem import (
     make_write_handlers,
 )
 from tool_platform.builtins.git import make_git_handlers
+from tool_platform.enforcement import DeepAgentsEnforcementCapability
 from tool_platform.gateway import ToolGateway
 from tool_platform.models import ToolInvocation, thaw_json_object
 from tool_platform.policy import ToolPolicyFacts
@@ -43,8 +43,15 @@ from .contracts import (
 from .mutation_ledger import MutationLedger
 from .repository import AgentRuntimeRepository, sanitize_public_payload
 from .result_store import ManagedResultError, ManagedResultStore, ManagedResultTooLarge
-from .workbench_projection import WorkbenchProjectionError, validate_coding_workbench_event
-from .workspace_git import WorkspaceGitApprovalRequired, WorkspaceGitError, WorkspaceGitService
+from .workbench_projection import (
+    WorkbenchProjectionError,
+    validate_coding_workbench_event,
+)
+from .workspace_git import (
+    WorkspaceGitApprovalRequired,
+    WorkspaceGitError,
+    WorkspaceGitService,
+)
 
 PI_READ_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
     "workspace.ls",
@@ -177,14 +184,45 @@ _UPDATE_PLAN_SCHEMA: Final[dict[str, Any]] = {
 }
 
 _GIT_TOOL_SCHEMAS: Final[dict[str, dict[str, Any]]] = {
-    "workspace.git.stage": {"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 500}},
-    "workspace.git.unstage": {"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 500}},
-    "workspace.git.branch_create": {"branch": {"type": "string", "minLength": 1, "maxLength": 200}},
-    "workspace.git.branch_switch": {"branch": {"type": "string", "minLength": 1, "maxLength": 200}},
-    "workspace.git.branch_delete": {"branch": {"type": "string", "minLength": 1, "maxLength": 200}},
-    "workspace.git.commit": {"message": {"type": "string", "minLength": 1, "maxLength": 500}},
-    "workspace.git.discard": {"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 500}},
-    "workspace.git.recovery_restore": {"recovery_id": {"type": "string", "minLength": 1, "maxLength": 200}},
+    "workspace.git.stage": {
+        "paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 500,
+        }
+    },
+    "workspace.git.unstage": {
+        "paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 500,
+        }
+    },
+    "workspace.git.branch_create": {
+        "branch": {"type": "string", "minLength": 1, "maxLength": 200}
+    },
+    "workspace.git.branch_switch": {
+        "branch": {"type": "string", "minLength": 1, "maxLength": 200}
+    },
+    "workspace.git.branch_delete": {
+        "branch": {"type": "string", "minLength": 1, "maxLength": 200}
+    },
+    "workspace.git.commit": {
+        "message": {"type": "string", "minLength": 1, "maxLength": 500}
+    },
+    "workspace.git.discard": {
+        "paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 500,
+        }
+    },
+    "workspace.git.recovery_restore": {
+        "recovery_id": {"type": "string", "minLength": 1, "maxLength": 200}
+    },
 }
 
 
@@ -202,7 +240,9 @@ def _git_tool_schema(name: str) -> dict[str, Any]:
     }
 
 
-def compile_pi_tool_projection(session_or_metadata: Mapping[str, Any]) -> PiToolProjection:
+def compile_pi_tool_projection(
+    session_or_metadata: Mapping[str, Any]
+) -> PiToolProjection:
     """Compile a fail-closed, read-only tool image.
 
     An explicit blocked projection or an explicit empty allow-list is never
@@ -245,28 +285,39 @@ def compile_pi_tool_projection(session_or_metadata: Mapping[str, Any]) -> PiTool
         canonical = definition.meta.canonical_name
         if canonical not in _PI_TOOL_SET:
             continue
-        if definition.meta.kind in _PI_MUTATING_KINDS and canonical not in PI_MUTATING_TOOL_NAMES:
+        if (
+            definition.meta.kind in _PI_MUTATING_KINDS
+            and canonical not in PI_MUTATING_TOOL_NAMES
+        ):
             continue
         selected.add(canonical)
     names = tuple(name for name in PI_TOOL_NAMES if name in selected)
     definitions = {name: registry.resolve(name) for name in names}
     schemas = tuple(
-        _UPDATE_PLAN_SCHEMA if name == "workflow.update_plan" else
-        _git_tool_schema(name) if name in PI_GIT_TOOL_NAMES else
-        _schema_for(definitions[name])
+        _UPDATE_PLAN_SCHEMA
+        if name == "workflow.update_plan"
+        else _git_tool_schema(name)
+        if name in PI_GIT_TOOL_NAMES
+        else _schema_for(definitions[name])
         for name in names
-        if name == "workflow.update_plan" or name in PI_GIT_TOOL_NAMES or definitions[name] is not None
+        if name == "workflow.update_plan"
+        or name in PI_GIT_TOOL_NAMES
+        or definitions[name] is not None
     )
     return PiToolProjection(names, schemas)
 
 
-def _bounded_output(value: Mapping[str, Any] | None) -> tuple[dict[str, Any] | None, str | None]:
+def _bounded_output(
+    value: Mapping[str, Any] | None
+) -> tuple[dict[str, Any] | None, str | None]:
     if value is None:
         return None, None
     safe = sanitize_public_payload(dict(value))
     if not isinstance(safe, dict):
         safe = {"value": safe}
-    encoded = json.dumps(safe, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    encoded = json.dumps(
+        safe, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
     if len(encoded.encode("utf-8")) <= MAX_INLINE_TEXT_BYTES:
         return safe, encoded
     return None, encoded
@@ -318,12 +369,24 @@ class PiToolBridge:
         session_id = str(session.get("id") or session.get("session_id") or "").strip()
         if not session_id:
             raise ValueError("Pi tool bridge requires a session id")
-        workspace = metadata.get("workspace") if isinstance(metadata.get("workspace"), Mapping) else {}
-        workspace_id = str(workspace.get("id") or metadata.get("workspace_id") or f"session:{session_id}").strip()
+        workspace = (
+            metadata.get("workspace")
+            if isinstance(metadata.get("workspace"), Mapping)
+            else {}
+        )
+        workspace_id = str(
+            workspace.get("id")
+            or metadata.get("workspace_id")
+            or f"session:{session_id}"
+        ).strip()
         if project_root is None:
             if isinstance(workspace, Mapping):
                 project_root = workspace.get("path")
-            project_root = project_root or metadata.get("project_path") or session.get("project_path")
+            project_root = (
+                project_root
+                or metadata.get("project_path")
+                or session.get("project_path")
+            )
 
         if result_store is None:
             from agent_session.tool_result_limits import (
@@ -361,7 +424,11 @@ class PiToolBridge:
                     with suppress(WorkspaceGitError):
                         git_service = WorkspaceGitService(
                             root,
-                            recovery_root=Path(runtime_repository.db_path).resolve().parent / "agent-git-recovery" / session_id,
+                            recovery_root=Path(runtime_repository.db_path)
+                            .resolve()
+                            .parent
+                            / "agent-git-recovery"
+                            / session_id,
                         )
                     mutation_ledger = MutationLedger(
                         runtime_repository,
@@ -371,11 +438,15 @@ class PiToolBridge:
                     raw_writes = make_write_handlers(root)
 
                     def ledgered(handler: Any, kind: str):
-                        async def wrapped(request: Any, *, _handler=handler, _kind=kind):
+                        async def wrapped(
+                            request: Any, *, _handler=handler, _kind=kind
+                        ):
                             path = str(getattr(request, "file_path", ""))
                             active = _ACTIVE_INVOCATION.get()
                             if active is None:
-                                raise RuntimeError("mutation invocation context is missing")
+                                raise RuntimeError(
+                                    "mutation invocation context is missing"
+                                )
                             record = mutation_ledger.begin_intent(
                                 session_id=active.session_id,
                                 operation_id=active.operation_id,
@@ -383,18 +454,25 @@ class PiToolBridge:
                                 path=path,
                                 mutation_kind=_kind,  # type: ignore[arg-type]
                             )
-                            mutation_ledger.assert_precondition(record.mutation_id, session_id=active.session_id)
+                            mutation_ledger.assert_precondition(
+                                record.mutation_id, session_id=active.session_id
+                            )
                             try:
                                 return await _handler(request)
                             finally:
-                                completed = mutation_ledger.complete(record.mutation_id, session_id=active.session_id)
+                                completed = mutation_ledger.complete(
+                                    record.mutation_id, session_id=active.session_id
+                                )
                                 try:
                                     if completed.status != "applied":
-                                        raise WorkspaceGitError("Workspace did not change")
+                                        raise WorkspaceGitError(
+                                            "Workspace did not change"
+                                        )
                                     git_snapshot = WorkspaceGitService(root).snapshot()
                                     changed = next(
                                         (
-                                            item for item in git_snapshot["files"]
+                                            item
+                                            for item in git_snapshot["files"]
                                             if item.get("path") == record.relative_path
                                         ),
                                         {
@@ -405,32 +483,57 @@ class PiToolBridge:
                                             "deletions": 0,
                                         },
                                     )
-                                    statuses = {str(changed.get("index_status")), str(changed.get("worktree_status"))}
+                                    statuses = {
+                                        str(changed.get("index_status")),
+                                        str(changed.get("worktree_status")),
+                                    }
                                     public_status = (
-                                        "untracked" if "?" in statuses else
-                                        "renamed" if "R" in statuses else
-                                        "deleted" if "D" in statuses else
-                                        "added" if "A" in statuses else
-                                        "modified"
+                                        "untracked"
+                                        if "?" in statuses
+                                        else "renamed"
+                                        if "R" in statuses
+                                        else "deleted"
+                                        if "D" in statuses
+                                        else "added"
+                                        if "A" in statuses
+                                        else "modified"
                                     )
                                     runtime_repository.append_runtime_event(
                                         session_id=active.session_id,
                                         frame_id=f"pi-workspace-diff-{active.invocation_id}",
                                         operation_id=active.operation_id,
                                         event_type="workspace.diff.changed",
-                                        payload={"invocation_id": active.invocation_id, "mutation_id": record.mutation_id},
+                                        payload={
+                                            "invocation_id": active.invocation_id,
+                                            "mutation_id": record.mutation_id,
+                                        },
                                         public_event={
                                             "event_type": "workspace.diff.changed.v1",
                                             "message": "Workspace changes updated",
                                             "payload": {
-                                                "revision": git_snapshot["content_fingerprint"],
-                                                "files": [{
-                                                    "path": record.relative_path,
-                                                    "status": public_status,
-                                                    "additions": int(changed.get("additions") or 0),
-                                                    "deletions": int(changed.get("deletions") or 0),
-                                                }],
-                                                "truncated": bool(git_snapshot["diff_truncated"] or git_snapshot["staged_diff_truncated"]),
+                                                "revision": git_snapshot[
+                                                    "content_fingerprint"
+                                                ],
+                                                "files": [
+                                                    {
+                                                        "path": record.relative_path,
+                                                        "status": public_status,
+                                                        "additions": int(
+                                                            changed.get("additions")
+                                                            or 0
+                                                        ),
+                                                        "deletions": int(
+                                                            changed.get("deletions")
+                                                            or 0
+                                                        ),
+                                                    }
+                                                ],
+                                                "truncated": bool(
+                                                    git_snapshot["diff_truncated"]
+                                                    or git_snapshot[
+                                                        "staged_diff_truncated"
+                                                    ]
+                                                ),
                                             },
                                         },
                                     )
@@ -439,7 +542,10 @@ class PiToolBridge:
                                         frame_id=f"pi-workspace-git-{active.invocation_id}",
                                         operation_id=active.operation_id,
                                         event_type="workspace.git.changed",
-                                        payload={"invocation_id": active.invocation_id, "fingerprint": git_snapshot["fingerprint"]},
+                                        payload={
+                                            "invocation_id": active.invocation_id,
+                                            "fingerprint": git_snapshot["fingerprint"],
+                                        },
                                         public_event={
                                             "event_type": "workspace.git.changed.v1",
                                             "message": "Git status updated",
@@ -458,8 +564,12 @@ class PiToolBridge:
 
                     handlers.update(
                         {
-                            "workspace.write_file": ledgered(raw_writes["workspace.write_file"], "write"),
-                            "workspace.edit_file": ledgered(raw_writes["workspace.edit_file"], "edit"),
+                            "workspace.write_file": ledgered(
+                                raw_writes["workspace.write_file"], "write"
+                            ),
+                            "workspace.edit_file": ledgered(
+                                raw_writes["workspace.edit_file"], "edit"
+                            ),
                         }
                     )
                     try:
@@ -471,7 +581,9 @@ class PiToolBridge:
                         async def run_command(command: str, timeout: int | None):
                             active = _ACTIVE_INVOCATION.get()
                             if active is None:
-                                raise RuntimeError("command invocation context is missing")
+                                raise RuntimeError(
+                                    "command invocation context is missing"
+                                )
                             return await command_boundary.run(
                                 command,
                                 timeout,
@@ -498,7 +610,9 @@ class PiToolBridge:
         }
         if unavailable_commands:
             names = tuple(
-                name for name in projection.tool_names if name not in unavailable_commands
+                name
+                for name in projection.tool_names
+                if name not in unavailable_commands
             )
             schemas = tuple(
                 schema
@@ -527,7 +641,8 @@ class PiToolBridge:
         facts = facts.model_copy(
             update={
                 "agent_id": str(session.get("agent_id") or "build"),
-                "trusted_names": facts.trusted_names - frozenset(PI_MUTATING_TOOL_NAMES),
+                "trusted_names": facts.trusted_names
+                - frozenset(PI_MUTATING_TOOL_NAMES),
                 "require_approval_for": facts.require_approval_for
                 | frozenset(
                     {
@@ -561,10 +676,14 @@ class PiToolBridge:
     def schemas(self) -> tuple[dict[str, Any], ...]:
         return self.projection.schemas
 
-    async def invoke(self, invocation: CanonicalToolInvocation, *, approved: bool = False) -> CanonicalToolResult:
+    async def invoke(
+        self, invocation: CanonicalToolInvocation, *, approved: bool = False
+    ) -> CanonicalToolResult:
         completed_at = datetime.now(UTC)
         if invocation.session_id != self.session_id:
-            return self._error_result(invocation, "session_mismatch", "tool session mismatch", completed_at)
+            return self._error_result(
+                invocation, "session_mismatch", "tool session mismatch", completed_at
+            )
         if invocation.canonical_tool_name not in self.projection.tool_names:
             return self._error_result(
                 invocation,
@@ -608,7 +727,9 @@ class PiToolBridge:
                     completed_at,
                 )
         if invocation.canonical_tool_name in PI_GIT_TOOL_NAMES:
-            return self._invoke_git_tool(invocation, approved=approved, completed_at=completed_at)
+            return self._invoke_git_tool(
+                invocation, approved=approved, completed_at=completed_at
+            )
         try:
             tool_invocation = ToolInvocation(
                 invocation_id=invocation.invocation_id,
@@ -621,7 +742,10 @@ class PiToolBridge:
             facts = self.facts
             if approved:
                 facts = facts.model_copy(
-                    update={"trusted_names": facts.trusted_names | frozenset({invocation.canonical_tool_name})}
+                    update={
+                        "trusted_names": facts.trusted_names
+                        | frozenset({invocation.canonical_tool_name})
+                    }
                 )
             token = _ACTIVE_INVOCATION.set(invocation)
             try:
@@ -688,7 +812,9 @@ class PiToolBridge:
             fallback="tool execution failed",
         )
         status = "cancelled" if outcome.status == "cancelled" else "error"
-        return self._error_result(invocation, str(error_code), error_message, completed_at, status=status)
+        return self._error_result(
+            invocation, str(error_code), error_message, completed_at, status=status
+        )
 
     def _invoke_git_tool(
         self,
@@ -698,19 +824,35 @@ class PiToolBridge:
         completed_at: datetime,
     ) -> CanonicalToolResult:
         if self.git_service is None:
-            return self._error_result(invocation, "git_unavailable", "Workspace Git is unavailable", completed_at)
+            return self._error_result(
+                invocation,
+                "git_unavailable",
+                "Workspace Git is unavailable",
+                completed_at,
+            )
         durable = self.runtime_repository.get_invocation(invocation.invocation_id)
         if (
             not isinstance(durable, Mapping)
             or durable.get("session_id") != invocation.session_id
-            or durable.get("status") not in {"requested", "waiting_approval", "approved", "running"}
+            or durable.get("status")
+            not in {"requested", "waiting_approval", "approved", "running"}
         ):
-            return self._error_result(invocation, "git_action_not_durable", "Git action is not durably admitted", completed_at)
+            return self._error_result(
+                invocation,
+                "git_action_not_durable",
+                "Git action is not durably admitted",
+                completed_at,
+            )
         name = invocation.canonical_tool_name
         arguments = thaw_json_object(invocation.arguments)
         required = set(_GIT_TOOL_SCHEMAS[name])
         if set(arguments) != required:
-            return self._error_result(invocation, "invalid_git_action", "Git action payload is invalid", completed_at)
+            return self._error_result(
+                invocation,
+                "invalid_git_action",
+                "Git action payload is invalid",
+                completed_at,
+            )
         destructive = name in {
             "workspace.git.branch_delete",
             "workspace.git.commit",
@@ -722,33 +864,67 @@ class PiToolBridge:
         before = self.git_service.snapshot()
         try:
             if name == "workspace.git.stage":
-                result: dict[str, Any] = {"snapshot": self.git_service.stage(list(arguments["paths"]))}
+                result: dict[str, Any] = {
+                    "snapshot": self.git_service.stage(list(arguments["paths"]))
+                }
             elif name == "workspace.git.unstage":
-                result = {"snapshot": self.git_service.unstage(list(arguments["paths"]))}
+                result = {
+                    "snapshot": self.git_service.unstage(list(arguments["paths"]))
+                }
             elif name == "workspace.git.branch_create":
-                result = {"snapshot": self.git_service.create_branch(str(arguments["branch"]))}
+                result = {
+                    "snapshot": self.git_service.create_branch(str(arguments["branch"]))
+                }
             elif name == "workspace.git.branch_switch":
-                result = {"snapshot": self.git_service.switch_branch(str(arguments["branch"]), approved=approved)}
+                result = {
+                    "snapshot": self.git_service.switch_branch(
+                        str(arguments["branch"]), approved=approved
+                    )
+                }
             elif name == "workspace.git.branch_delete":
-                result = self.git_service.delete_branch(str(arguments["branch"]), approved=approved)
+                result = self.git_service.delete_branch(
+                    str(arguments["branch"]), approved=approved
+                )
             elif name == "workspace.git.commit":
-                result = {"snapshot": self.git_service.commit(str(arguments["message"]), approved=approved)}
+                result = {
+                    "snapshot": self.git_service.commit(
+                        str(arguments["message"]), approved=approved
+                    )
+                }
             elif name == "workspace.git.discard":
-                result = self.git_service.discard(list(arguments["paths"]), approved=approved)
+                result = self.git_service.discard(
+                    list(arguments["paths"]), approved=approved
+                )
             else:
-                result = self.git_service.restore_recovery(str(arguments["recovery_id"]), approved=approved)
+                result = self.git_service.restore_recovery(
+                    str(arguments["recovery_id"]), approved=approved
+                )
         except WorkspaceGitApprovalRequired:
             raise PiToolApprovalRequired(name) from None
         except (WorkspaceGitError, TypeError, ValueError):
-            return self._error_result(invocation, "git_action_failed", "Git action failed", completed_at)
-        after = result.get("snapshot") if isinstance(result.get("snapshot"), dict) else self.git_service.snapshot()
+            return self._error_result(
+                invocation, "git_action_failed", "Git action failed", completed_at
+            )
+        after = (
+            result.get("snapshot")
+            if isinstance(result.get("snapshot"), dict)
+            else self.git_service.snapshot()
+        )
         self._publish_git_snapshot(invocation, before, after)
         output = {
             "branch": after["branch"],
             "dirty": after["dirty"],
             "changed_files": len(after["files"]),
-            **({"recovery_id": result["recovery_id"]} if result.get("recovery_id") else {}),
-            **({"reverse_recovery_id": result["reverse_recovery_id"]} if result.get("reverse_recovery_id") else {}),
+            **(
+                {"recovery_id": result["recovery_id"]}
+                if result.get("recovery_id")
+                else {}
+            ),
+            **(
+                {"reverse_recovery_id": result["reverse_recovery_id"]}
+                if result.get("reverse_recovery_id")
+                else {}
+            ),
         }
         return CanonicalToolResult(
             invocation_id=invocation.invocation_id,
@@ -773,30 +949,47 @@ class PiToolBridge:
         for item in after.get("files", []):
             if not isinstance(item, Mapping):
                 continue
-            statuses = {str(item.get("index_status") or " "), str(item.get("worktree_status") or " ")}
+            statuses = {
+                str(item.get("index_status") or " "),
+                str(item.get("worktree_status") or " "),
+            }
             public_status = (
-                "untracked" if "?" in statuses else "renamed" if "R" in statuses else
-                "deleted" if "D" in statuses else "added" if "A" in statuses else "modified"
+                "untracked"
+                if "?" in statuses
+                else "renamed"
+                if "R" in statuses
+                else "deleted"
+                if "D" in statuses
+                else "added"
+                if "A" in statuses
+                else "modified"
             )
-            files.append({
-                "path": str(item.get("path") or ""),
-                "status": public_status,
-                "additions": int(item.get("additions") or 0),
-                "deletions": int(item.get("deletions") or 0),
-            })
+            files.append(
+                {
+                    "path": str(item.get("path") or ""),
+                    "status": public_status,
+                    "additions": int(item.get("additions") or 0),
+                    "deletions": int(item.get("deletions") or 0),
+                }
+            )
         self.runtime_repository.append_runtime_event(
             session_id=invocation.session_id,
             frame_id=f"pi-workspace-diff-{invocation.invocation_id}",
             operation_id=invocation.operation_id,
             event_type="workspace.diff.changed",
-            payload={"invocation_id": invocation.invocation_id, "fingerprint": after["fingerprint"]},
+            payload={
+                "invocation_id": invocation.invocation_id,
+                "fingerprint": after["fingerprint"],
+            },
             public_event={
                 "event_type": "workspace.diff.changed.v1",
                 "message": "Workspace changes updated",
                 "payload": {
                     "revision": after["content_fingerprint"],
                     "files": files,
-                    "truncated": bool(after["diff_truncated"] or after["staged_diff_truncated"]),
+                    "truncated": bool(
+                        after["diff_truncated"] or after["staged_diff_truncated"]
+                    ),
                 },
             },
         )
@@ -805,13 +998,18 @@ class PiToolBridge:
             frame_id=f"pi-workspace-git-{invocation.invocation_id}",
             operation_id=invocation.operation_id,
             event_type="workspace.git.changed",
-            payload={"invocation_id": invocation.invocation_id, "fingerprint": after["fingerprint"]},
+            payload={
+                "invocation_id": invocation.invocation_id,
+                "fingerprint": after["fingerprint"],
+            },
             public_event={
                 "event_type": "workspace.git.changed.v1",
                 "message": "Git status updated",
                 "payload": {
-                    "branch": after["branch"], "ahead": after["ahead"],
-                    "behind": after["behind"], "dirty": after["dirty"],
+                    "branch": after["branch"],
+                    "ahead": after["ahead"],
+                    "behind": after["behind"],
+                    "dirty": after["dirty"],
                 },
             },
         )

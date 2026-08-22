@@ -12,15 +12,31 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_serializer,
+    field_validator,
+)
 
 from ..definition import ToolDefinition
-from ..models import CanonicalToolMeta, FrozenJsonObject, freeze_json_object, jsonable, redact_json
+from ..enforcement import DeepAgentsEnforcementCapability
+from ..models import (
+    CanonicalToolMeta,
+    FrozenJsonObject,
+    freeze_json_object,
+    jsonable,
+    redact_json,
+)
 from ..taxonomy import ToolKind, defaults_for_kind
 
 
 class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, validate_default=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, validate_default=True
+    )
 
 
 class LsInput(_StrictModel):
@@ -54,7 +70,9 @@ class GrepInput(_StrictModel):
     pattern: str
     path: str | None = None
     glob: str | None = None
-    output_mode: Literal["files_with_matches", "content", "count"] = "files_with_matches"
+    output_mode: Literal[
+        "files_with_matches", "content", "count"
+    ] = "files_with_matches"
 
 
 class ExecuteInput(_StrictModel):
@@ -80,14 +98,6 @@ class DeepAgentsToolOutput(_StrictModel):
     """Canonical envelope for an opaque DeepAgents tool result."""
 
     value: JsonValue | None = None
-
-
-class DeepAgentsEnforcementCapability(StrEnum):
-    """Strength of the current platform boundary for a DeepAgents tool."""
-
-    HIDDEN_AND_ENFORCED = "hidden_and_enforced"
-    VISIBLE_BUT_ENFORCED = "visible_but_enforced"
-    UNSUPPORTED = "unsupported"
 
 
 class DeepAgentsToolSource(StrEnum):
@@ -126,7 +136,9 @@ class DeepAgentsControlledModeUnsupported(RuntimeError):
 
     def __init__(self, blockers: tuple[str, ...]) -> None:
         self.blockers = blockers
-        super().__init__(f"controlled DeepAgents mode cannot enforce tools: {', '.join(blockers)}")
+        super().__init__(
+            f"controlled DeepAgents mode cannot enforce tools: {', '.join(blockers)}"
+        )
 
 
 _TOOL_SPECS: tuple[
@@ -215,7 +227,9 @@ _TOOL_SPECS: tuple[
 )
 
 
-def _definition(name: str, kind: ToolKind, input_model: type[_StrictModel]) -> ToolDefinition:
+def _definition(
+    name: str, kind: ToolKind, input_model: type[_StrictModel]
+) -> ToolDefinition:
     defaults = defaults_for_kind(kind)
     return ToolDefinition(
         meta=CanonicalToolMeta(
@@ -306,7 +320,9 @@ def verify_controlled_mode_exclusion(excluded: Iterable[str]) -> tuple[str, ...]
     return tuple(sorted(missing))
 
 
-def observe_contract_tools(tools: Iterable[Any]) -> tuple[DeepAgentsContractToolObservation, ...]:
+def observe_contract_tools(
+    tools: Iterable[Any],
+) -> tuple[DeepAgentsContractToolObservation, ...]:
     """Describe explicit ``AgentRuntimeContract.tools`` without invoking them."""
 
     observations: list[DeepAgentsContractToolObservation] = []
@@ -337,7 +353,9 @@ def _tool_value(tool: Any, key: str) -> Any:
 
 def _input_schema(tool: Any) -> Mapping[str, JsonValue]:
     args_schema = _tool_value(tool, "args_schema")
-    if args_schema is not None and callable(getattr(args_schema, "model_json_schema", None)):
+    if args_schema is not None and callable(
+        getattr(args_schema, "model_json_schema", None)
+    ):
         return args_schema.model_json_schema()
     schema = _tool_value(tool, "input_schema")
     if isinstance(schema, Mapping):

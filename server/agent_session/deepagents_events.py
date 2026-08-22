@@ -9,10 +9,10 @@ from agent_training.models import training_activity_from_tool_result
 from tool_platform.models import ToolEvent, thaw_json_object
 
 from .execution_plan_events import apply_execution_event_to_session
+from .failure_guard import content_indicates_tool_failure
 from .session_state_machine import AgentSessionStateMachine
 from .state import ensure_session_state
 from .training_tools import TRAINING_TOOL_NAMES, safe_training_payload
-from .trajectory import content_indicates_tool_failure
 from .work_unit import WorkUnitRunScope
 
 
@@ -31,7 +31,9 @@ class DeepAgentsEventMapper:
     def __post_init__(self) -> None:
         self.state_machine = AgentSessionStateMachine(self.repository)
 
-    def publish(self, event_type: str, message: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def publish(
+        self, event_type: str, message: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         event = self.repository.add_event(
             self.session_id,
             event_type,
@@ -43,7 +45,11 @@ class DeepAgentsEventMapper:
         return event
 
     def session_started(self) -> None:
-        self.publish("session_started", "DeepAgents 已开始执行。", {"session_id": self.session_id, "runtime": "deepagents"})
+        self.publish(
+            "session_started",
+            "DeepAgents 已开始执行。",
+            {"session_id": self.session_id, "runtime": "deepagents"},
+        )
 
     def publish_tool_event(self, event: ToolEvent) -> dict[str, Any]:
         """Project a canonical tool-platform event through the existing event log.
@@ -80,7 +86,13 @@ class DeepAgentsEventMapper:
             return self.publish(
                 "tool.started",
                 f"正在调用工具：{canonical_name}",
-                {**meta, "part_id": part.get("id"), "part_type": "tool_call", "part": part, **payload},
+                {
+                    **meta,
+                    "part_id": part.get("id"),
+                    "part_type": "tool_call",
+                    "part": part,
+                    **payload,
+                },
             )
         if event_type in ("tool.completed", "tool.failed"):
             completed = event_type == "tool.completed"
@@ -134,7 +146,15 @@ class DeepAgentsEventMapper:
         elif kind == "on_chain_stream":
             self._chain_stream(event)
         elif kind == "on_chain_end":
-            self.publish("chain_completed", "DeepAgents 图执行完成。", {"session_id": self.session_id, "runtime": "deepagents", **self._agent_context(event)})
+            self.publish(
+                "chain_completed",
+                "DeepAgents 图执行完成。",
+                {
+                    "session_id": self.session_id,
+                    "runtime": "deepagents",
+                    **self._agent_context(event),
+                },
+            )
 
     def complete_summary(self, content: str) -> dict[str, Any]:
         part = self.repository.add_part(
@@ -245,20 +265,31 @@ class DeepAgentsEventMapper:
         self.publish(
             "model_stream_started",
             "AI 正在思考...",
-            {"session_id": self.session_id, "part_id": self.active_text_part_id, "part_type": "text", "part": part, **agent_context},
+            {
+                "session_id": self.session_id,
+                "part_id": self.active_text_part_id,
+                "part_type": "text",
+                "part": part,
+                **agent_context,
+            },
         )
 
     def _append_text_delta(self, event: dict[str, Any]) -> None:
         chunk = (event.get("data") or {}).get("chunk")
         delta = getattr(chunk, "content", None)
         if isinstance(delta, list):
-            delta = "".join(str(item.get("text", "")) if isinstance(item, dict) else str(item) for item in delta)
+            delta = "".join(
+                str(item.get("text", "")) if isinstance(item, dict) else str(item)
+                for item in delta
+            )
         if not delta:
             return
         if not self.active_text_part_id:
             self._start_text_part(event)
         self.active_text += str(delta)
-        part = self.repository.update_part(self.active_text_part_id, content=self.active_text)
+        part = self.repository.update_part(
+            self.active_text_part_id, content=self.active_text
+        )
         self.publish(
             "part_delta",
             str(delta),
@@ -276,11 +307,19 @@ class DeepAgentsEventMapper:
     def _complete_text_part(self) -> None:
         if not self.active_text_part_id:
             return
-        part = self.repository.update_part(self.active_text_part_id, status="completed", content=self.active_text)
+        part = self.repository.update_part(
+            self.active_text_part_id, status="completed", content=self.active_text
+        )
         self.publish(
             "model_stream_completed",
             "AI 输出完成。",
-            {"session_id": self.session_id, "part_id": self.active_text_part_id, "part_type": "text", "part": part, **self._agent_context_from_part(part)},
+            {
+                "session_id": self.session_id,
+                "part_id": self.active_text_part_id,
+                "part_type": "text",
+                "part": part,
+                **self._agent_context_from_part(part),
+            },
         )
         self.active_text_part_id = None
         self.active_text = ""
@@ -292,7 +331,13 @@ class DeepAgentsEventMapper:
         if name in TRAINING_TOOL_NAMES:
             payload = safe_training_payload(payload)
         agent_context = self._agent_context(event)
-        part_payload = {"tool": name, "input": payload, "runtime": "deepagents", "run_id": run_id, **agent_context}
+        part_payload = {
+            "tool": name,
+            "input": payload,
+            "runtime": "deepagents",
+            "run_id": run_id,
+            **agent_context,
+        }
         part = self.repository.add_part(
             self.session_id,
             "tool_call",
@@ -307,7 +352,14 @@ class DeepAgentsEventMapper:
         self.publish(
             "tool_call_started",
             f"正在调用工具：{name}",
-            {"session_id": self.session_id, "part_id": part.get("id"), "part_type": "tool_call", "tool": name, "part": part, **agent_context},
+            {
+                "session_id": self.session_id,
+                "part_id": part.get("id"),
+                "part_type": "tool_call",
+                "tool": name,
+                "part": part,
+                **agent_context,
+            },
         )
 
     def _tool_end(self, event: dict[str, Any]) -> None:
@@ -354,14 +406,19 @@ class DeepAgentsEventMapper:
                 meta = record_tool_offload_in_metadata(
                     dict(session.get("metadata") or {}),
                     tool=name,
-                    detection={**detection, "truncated": bool(detection.get("truncated") or ui_truncated)},
+                    detection={
+                        **detection,
+                        "truncated": bool(detection.get("truncated") or ui_truncated),
+                    },
                 )
                 self.repository.update_session(self.session_id, metadata=meta)
         except Exception:
             ui_content = content_text
             detection = {}
         if part_id:
-            part = self.repository.update_part(part_id, status=status, content=ui_content, payload=part_payload)
+            part = self.repository.update_part(
+                part_id, status=status, content=ui_content, payload=part_payload
+            )
         else:
             part = self.repository.add_part(
                 self.session_id,
@@ -434,13 +491,20 @@ class DeepAgentsEventMapper:
         name = str(event.get("name") or "tool")
         run_id = str(event.get("run_id") or "")
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
-        error = data.get("error") or data.get("exception") or event.get("error") or "Tool call failed."
+        error = (
+            data.get("error")
+            or data.get("exception")
+            or event.get("error")
+            or "Tool call failed."
+        )
         content = str(error)
         part_id = self.tool_parts.pop(run_id, None)
         self.tool_part_payloads.pop(run_id, None)
         agent_context = self._agent_context(event)
         if part_id:
-            part = self.repository.update_part(part_id, status="failed", content=content)
+            part = self.repository.update_part(
+                part_id, status="failed", content=content
+            )
         else:
             part = self.repository.add_part(
                 self.session_id,
@@ -448,7 +512,12 @@ class DeepAgentsEventMapper:
                 status="failed",
                 title=name,
                 content=content,
-                payload={"tool": name, "runtime": "deepagents", "run_id": run_id, **agent_context},
+                payload={
+                    "tool": name,
+                    "runtime": "deepagents",
+                    "run_id": run_id,
+                    **agent_context,
+                },
             )
         agent_context = self._agent_context_from_part(part) or agent_context
         self._record_last_tool_error(name, content)
@@ -497,7 +566,9 @@ class DeepAgentsEventMapper:
         actions = []
         for index, action in enumerate(action_requests):
             tool_name = str(action.get("name") or "tool")
-            review_config = review_config_map.get(tool_name) or (review_configs[index] if index < len(review_configs) else {})
+            review_config = review_config_map.get(tool_name) or (
+                review_configs[index] if index < len(review_configs) else {}
+            )
             allowed_decisions = (
                 review_config.get("allowed_decisions")
                 or review_config.get("allowedDecisions")
@@ -514,15 +585,24 @@ class DeepAgentsEventMapper:
                 {
                     "index": index,
                     "name": tool_name,
-                    "args": safe_training_payload(action.get("args")) if tool_name in TRAINING_TOOL_NAMES and isinstance(action.get("args"), dict) else action.get("args") if isinstance(action.get("args"), dict) else {},
+                    "args": safe_training_payload(action.get("args"))
+                    if tool_name in TRAINING_TOOL_NAMES
+                    and isinstance(action.get("args"), dict)
+                    else action.get("args")
+                    if isinstance(action.get("args"), dict)
+                    else {},
                     "description": (
                         training_descriptions.get(tool_name)
                         or str(action.get("description") or f"工具 {tool_name} 需要确认后继续。")
                     ),
-                    "allowed_decisions": list(allowed_decisions) if isinstance(allowed_decisions, list | tuple) else ["approve", "reject"],
+                    "allowed_decisions": list(allowed_decisions)
+                    if isinstance(allowed_decisions, list | tuple)
+                    else ["approve", "reject"],
                 }
             )
-        first_action = actions[0] if actions else {"name": "tool", "description": "工具调用需要确认后继续。"}
+        first_action = (
+            actions[0] if actions else {"name": "tool", "description": "工具调用需要确认后继续。"}
+        )
         title = f"确认 {len(actions) or 1} 个工具调用"
         description = str(first_action.get("description") or "工具调用需要确认后继续。")
         if len(actions) > 1:
@@ -544,7 +624,8 @@ class DeepAgentsEventMapper:
                 "actions": actions,
                 "tool": first_action.get("name"),
                 "args": first_action.get("args") or {},
-                "allowed_decisions": first_action.get("allowed_decisions") or ["approve", "reject"],
+                "allowed_decisions": first_action.get("allowed_decisions")
+                or ["approve", "reject"],
                 "decisions": [],
             },
         )
@@ -578,11 +659,19 @@ class DeepAgentsEventMapper:
 
     @staticmethod
     def _agent_context(event: dict[str, Any]) -> dict[str, Any]:
-        metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
-        agent_name = str(metadata.get("lc_agent_name") or metadata.get("agent_name") or "").strip()
+        metadata = (
+            event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+        )
+        agent_name = str(
+            metadata.get("lc_agent_name") or metadata.get("agent_name") or ""
+        ).strip()
         if agent_name.lower() in {"", "none", "null"}:
             agent_name = ""
-        role = "subagent" if agent_name or metadata.get("ls_agent_type") == "subagent" else "parent"
+        role = (
+            "subagent"
+            if agent_name or metadata.get("ls_agent_type") == "subagent"
+            else "parent"
+        )
         context: dict[str, Any] = {"agent_role": role}
         if agent_name:
             context["agent_name"] = agent_name
@@ -605,7 +694,11 @@ class DeepAgentsEventMapper:
         if not interrupts:
             return None
         item = interrupts[0] if isinstance(interrupts, list | tuple) else interrupts
-        value = item.get("value") if isinstance(item, dict) and "value" in item else getattr(item, "value", item)
+        value = (
+            item.get("value")
+            if isinstance(item, dict) and "value" in item
+            else getattr(item, "value", item)
+        )
         return dict(value) if isinstance(value, dict) else None
 
     @staticmethod

@@ -7,13 +7,58 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .state import ensure_session_state
-from .trajectory import content_indicates_tool_failure
 
 DEFAULT_LOOP_GUARD_THRESHOLD = 3
 MAX_RECENT_FAILURES = 8
 FAILURE_WINDOW_SIZE = 6
 MAX_CONSECUTIVE_FAILURES = 4
 NO_PROGRESS_THRESHOLD = 4
+
+
+def content_indicates_tool_failure(
+    content: Any, *, tool: str = "", status: str | None = None
+) -> bool:
+    """Shared classifier for error-like tool payloads (guard + event mapper + trajectory).
+
+    Prefer **prefix / structured** markers so prose like \"Error handling best
+    practices\" or documentation that mentions \"permission denied\" is not
+    flipped to failed. Real DeepAgents FS failures look like
+    ``Error: permission denied for read on ...``.
+
+    Lives in this neutral module (not ``trajectory``) so failure-guard
+    consumers on the Pi path do not load the LangGraph-backed trajectory
+    machinery.
+    """
+    if status == "error":
+        return True
+    text = str(content or "").strip()
+    if not text:
+        return False
+    lower = text.lower()
+    # Require the colon form for "error" so "Error handling…" stays successful.
+    if lower.startswith(("error:", "toolerror:", "failed:", "failure:")):
+        return True
+    # DeepAgents FS soft denials: "permission denied for read on …"
+    # Do not match documentation that merely starts with "permission denied errors…".
+    if re.match(r"permission denied for (read|write|list|access)\b", lower):
+        return True
+    if tool == "execute":
+        exit_code = re.search(r"(?:^|\n)exit code:\s*(-?\d+)(?:\n|$)", lower)
+        if exit_code is not None:
+            return int(exit_code.group(1)) != 0
+        command_exit = re.search(
+            r"command (?:succeeded|failed) with exit code\s+(-?\d+)", lower
+        )
+        if command_exit is not None:
+            return int(command_exit.group(1)) != 0
+        if (
+            lower.startswith("command failed")
+            or "command failed with exit code" in lower
+        ):
+            return True
+    return False
+
+
 MODEL_NO_ACTION_THRESHOLD = 3
 MAX_RECENT_OBSERVATIONS = 10
 MAX_GUARD_HISTORY = 10
@@ -49,7 +94,14 @@ class NoProgressObservation:
 
 
 class AgentFailureGuard:
-    def __init__(self, repository: Any, state_machine: Any, notify_event: Any, *, threshold: int = DEFAULT_LOOP_GUARD_THRESHOLD):
+    def __init__(
+        self,
+        repository: Any,
+        state_machine: Any,
+        notify_event: Any,
+        *,
+        threshold: int = DEFAULT_LOOP_GUARD_THRESHOLD,
+    ):
         self.repository = repository
         self.state_machine = state_machine
         self.notify_event = notify_event
@@ -93,7 +145,9 @@ class AgentFailureGuard:
             if guard.get(key) not in (None, "")
         }
         blocked_snapshot["recovered_at"] = datetime.now(UTC).isoformat()
-        history = [dict(item) for item in guard.get("history") or [] if isinstance(item, dict)]
+        history = [
+            dict(item) for item in guard.get("history") or [] if isinstance(item, dict)
+        ]
         history.append(blocked_snapshot)
         metadata["loop_guard"] = {
             "blocked": False,
@@ -111,7 +165,9 @@ class AgentFailureGuard:
         }
         self.repository.update_session(session_id, metadata=metadata)
 
-    def _observe_failure(self, session_id: str, observation: FailureObservation) -> None:
+    def _observe_failure(
+        self, session_id: str, observation: FailureObservation
+    ) -> None:
         session = self.repository.get_session(session_id)
         if not session:
             return
@@ -125,10 +181,20 @@ class AgentFailureGuard:
         repeat_count = int(guard.get("repeat_count") or 0)
         family_repeat_count = int(guard.get("family_repeat_count") or 0)
         consecutive_failure_count = int(guard.get("consecutive_failure_count") or 0) + 1
-        repeat_count = repeat_count + 1 if previous_signature == observation.signature else 1
-        family_repeat_count = family_repeat_count + 1 if previous_family_signature == observation.family_signature else 1
+        repeat_count = (
+            repeat_count + 1 if previous_signature == observation.signature else 1
+        )
+        family_repeat_count = (
+            family_repeat_count + 1
+            if previous_family_signature == observation.family_signature
+            else 1
+        )
 
-        recent = [dict(item) for item in guard.get("recent_failures") or [] if isinstance(item, dict)]
+        recent = [
+            dict(item)
+            for item in guard.get("recent_failures") or []
+            if isinstance(item, dict)
+        ]
         recent.append(
             {
                 "signature": observation.signature,
@@ -159,7 +225,11 @@ class AgentFailureGuard:
         self.repository.update_session(session_id, metadata=metadata)
 
         recent_window = recent[-FAILURE_WINDOW_SIZE:]
-        recent_family_count = sum(1 for item in recent_window if item.get("family_signature") == observation.family_signature)
+        recent_family_count = sum(
+            1
+            for item in recent_window
+            if item.get("family_signature") == observation.family_signature
+        )
         if repeat_count >= self.threshold:
             reason_code = "repeated_identical_failure"
             reason_count = repeat_count
@@ -167,7 +237,10 @@ class AgentFailureGuard:
                 f"连续 {repeat_count} 次遇到相同工具失败，已停止 Agent 以避免重复无效操作。"
                 f"工具：{observation.tool}；错误摘要：{observation.error_excerpt[:240]}"
             )
-        elif family_repeat_count >= self.threshold or recent_family_count >= self.threshold:
+        elif (
+            family_repeat_count >= self.threshold
+            or recent_family_count >= self.threshold
+        ):
             reason_code = "repeated_failure_family"
             reason_count = max(family_repeat_count, recent_family_count)
             message = (
@@ -184,10 +257,18 @@ class AgentFailureGuard:
         else:
             return
 
-        self._trigger(session_id, message, observation, reason_count=reason_count, reason_code=reason_code)
+        self._trigger(
+            session_id,
+            message,
+            observation,
+            reason_count=reason_count,
+            reason_code=reason_code,
+        )
         raise AgentLoopGuardTriggered(message)
 
-    def _observe_no_progress(self, session_id: str, observation: NoProgressObservation) -> None:
+    def _observe_no_progress(
+        self, session_id: str, observation: NoProgressObservation
+    ) -> None:
         session = self.repository.get_session(session_id)
         if not session:
             return
@@ -198,8 +279,14 @@ class AgentFailureGuard:
 
         previous_signature = str(guard.get("last_no_progress_signature") or "")
         repeat_count = int(guard.get("no_progress_repeat_count") or 0)
-        repeat_count = repeat_count + 1 if previous_signature == observation.signature else 1
-        recent = [dict(item) for item in guard.get("recent_observations") or [] if isinstance(item, dict)]
+        repeat_count = (
+            repeat_count + 1 if previous_signature == observation.signature else 1
+        )
+        recent = [
+            dict(item)
+            for item in guard.get("recent_observations") or []
+            if isinstance(item, dict)
+        ]
         recent.append(
             {
                 "signature": observation.signature,
@@ -233,7 +320,13 @@ class AgentFailureGuard:
             f"连续 {repeat_count} 次重复查看相同信息且没有产生新进展，已停止 Agent 以避免无进展循环。"
             f"工具：{observation.tool}；输入：{observation.input_excerpt[:160]}"
         )
-        self._trigger(session_id, message, observation, reason_count=repeat_count, reason_code="repeated_no_progress")
+        self._trigger(
+            session_id,
+            message,
+            observation,
+            reason_count=repeat_count,
+            reason_code="repeated_no_progress",
+        )
         raise AgentLoopGuardTriggered(message)
 
     def _trigger(
@@ -248,7 +341,11 @@ class AgentFailureGuard:
         session = self.repository.get_session(session_id) or {}
         metadata = ensure_session_state(dict(session.get("metadata") or {}))
         guard = dict(metadata.get("loop_guard") or {})
-        effective_threshold = observation.threshold if isinstance(observation, NoProgressObservation) else self.threshold
+        effective_threshold = (
+            observation.threshold
+            if isinstance(observation, NoProgressObservation)
+            else self.threshold
+        )
         guard.update(
             {
                 "blocked": True,
@@ -287,7 +384,9 @@ class AgentFailureGuard:
                 "signature": observation.signature,
             },
         )
-        self.state_machine.mark_failed(session_id, metadata=metadata, status="needs_manual_review", error=message)
+        self.state_machine.mark_failed(
+            session_id, metadata=metadata, status="needs_manual_review", error=message
+        )
         event = self.repository.add_event(
             session_id,
             "loop_guard_triggered",
@@ -313,7 +412,13 @@ class AgentFailureGuard:
 
     def _reset_on_progress(self, session_id: str, event: dict[str, Any]) -> None:
         event_type = str(event.get("event_type") or "")
-        if event_type not in {"tool_call_completed", "summary_completed", "permission_asked", "node_recovery_started", "node_recovery_completed"}:
+        if event_type not in {
+            "tool_call_completed",
+            "summary_completed",
+            "permission_asked",
+            "node_recovery_started",
+            "node_recovery_completed",
+        }:
             return
         session = self.repository.get_session(session_id)
         if not session:
@@ -339,12 +444,25 @@ class AgentFailureGuard:
 
     def _failure_observation(self, event: dict[str, Any]) -> FailureObservation | None:
         event_type = str(event.get("event_type") or "")
-        if event_type not in {"tool_call_completed", "tool_call_failed", "model_stream_failed", "command_failed", "action_failed"}:
+        if event_type not in {
+            "tool_call_completed",
+            "tool_call_failed",
+            "model_stream_failed",
+            "command_failed",
+            "action_failed",
+        }:
             return None
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
         part = payload.get("part") if isinstance(payload.get("part"), dict) else {}
-        part_payload = part.get("payload") if isinstance(part.get("payload"), dict) else {}
-        tool = str(payload.get("tool") or part_payload.get("tool") or part.get("title") or event_type)
+        part_payload = (
+            part.get("payload") if isinstance(part.get("payload"), dict) else {}
+        )
+        tool = str(
+            payload.get("tool")
+            or part_payload.get("tool")
+            or part.get("title")
+            or event_type
+        )
         error_text = str(
             payload.get("error")
             or payload.get("summary")
@@ -353,9 +471,15 @@ class AgentFailureGuard:
             or event.get("message")
             or ""
         )
-        if event_type == "tool_call_completed" and not content_indicates_tool_failure(error_text, tool=tool):
+        if event_type == "tool_call_completed" and not content_indicates_tool_failure(
+            error_text, tool=tool
+        ):
             return None
-        input_value = part_payload.get("input") if "input" in part_payload else payload.get("input")
+        input_value = (
+            part_payload.get("input")
+            if "input" in part_payload
+            else payload.get("input")
+        )
         error_excerpt = self._normalize_text(error_text, limit=500)
         family = self._error_family(error_excerpt)
         input_excerpt = self._stable_excerpt(input_value, limit=500)
@@ -386,19 +510,31 @@ class AgentFailureGuard:
             family=family,
         )
 
-    def _no_progress_observation(self, event: dict[str, Any]) -> NoProgressObservation | None:
+    def _no_progress_observation(
+        self, event: dict[str, Any]
+    ) -> NoProgressObservation | None:
         event_type = str(event.get("event_type") or "")
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
         part = payload.get("part") if isinstance(payload.get("part"), dict) else {}
-        part_payload = part.get("payload") if isinstance(part.get("payload"), dict) else {}
-        content = str(part.get("content") or payload.get("content") or event.get("message") or "")
-        tool = str(payload.get("tool") or part_payload.get("tool") or part.get("title") or "")
+        part_payload = (
+            part.get("payload") if isinstance(part.get("payload"), dict) else {}
+        )
+        content = str(
+            part.get("content") or payload.get("content") or event.get("message") or ""
+        )
+        tool = str(
+            payload.get("tool") or part_payload.get("tool") or part.get("title") or ""
+        )
         if content_indicates_tool_failure(content, tool=tool):
             return None
         if event_type == "tool_call_completed":
             if tool not in _OBSERVATION_TOOLS:
                 return None
-            input_value = part_payload.get("input") if "input" in part_payload else payload.get("input")
+            input_value = (
+                part_payload.get("input")
+                if "input" in part_payload
+                else payload.get("input")
+            )
             threshold = NO_PROGRESS_THRESHOLD
             signature_event_type = "tool_no_progress"
         elif event_type == "model_stream_completed":
@@ -438,11 +574,21 @@ class AgentFailureGuard:
         normalized = re.sub(r"\b0x[0-9a-f]+\b", "<hex>", normalized)
         normalized = re.sub(r"\b[0-9a-f]{8,}\b", "<id>", normalized)
         normalized = re.sub(r"\b\d+\b", "<num>", normalized)
-        normalized = re.sub(r"[a-z]:\\[^\s]+", "<path>", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(
+            r"[a-z]:\\[^\s]+", "<path>", normalized, flags=re.IGNORECASE
+        )
         normalized = re.sub(r"/[^\s]+", "<path>", normalized)
-        if "no matches" in normalized or "no match" in normalized or "nothing found" in normalized:
+        if (
+            "no matches" in normalized
+            or "no match" in normalized
+            or "nothing found" in normalized
+        ):
             return "no_matches"
-        if "not found" in normalized or "no such file" in normalized or "filenotfounderror" in normalized:
+        if (
+            "not found" in normalized
+            or "no such file" in normalized
+            or "filenotfounderror" in normalized
+        ):
             return "not_found"
         if "syntaxerror" in normalized:
             return "syntax_error"
@@ -452,7 +598,11 @@ class AgentFailureGuard:
             return "permission_denied"
         if "timed out" in normalized or "timeout" in normalized:
             return "timeout"
-        if "exit code" in normalized or "non-zero" in normalized or "command failed" in normalized:
+        if (
+            "exit code" in normalized
+            or "non-zero" in normalized
+            or "command failed" in normalized
+        ):
             return "command_failed"
         return normalized[:240] or "unknown_failure"
 

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from functools import cached_property
 from typing import Any
 
 from agent_session.async_subagents import AsyncSubagentService
-from agent_session.deepagents_runtime import DeepAgentsSessionRunner
 from agent_session.events import AgentSessionEventBus
 from agent_session.failure_guard import AgentFailureGuard
 from agent_session.models import (
@@ -33,6 +33,23 @@ from .services import (
 )
 
 ModelCall = Callable[[list[dict[str, str]]], Awaitable[str]]
+
+
+class _LazyLegacyRunner:
+    """Deferred handle to the legacy DeepAgents runner.
+
+    The orchestrator receives this instead of a constructed runner so a
+    Pi-capable service never builds (or imports) DeepAgents until a legacy
+    path actually runs a work unit.
+    """
+
+    __slots__ = ("_service",)
+
+    def __init__(self, service: AgentSessionService) -> None:
+        self._service = service
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._service.deepagents_runner, name)
 
 
 class AgentSessionService:
@@ -69,25 +86,41 @@ class AgentSessionService:
             model_call=self.model_call,
             interrupt_session=self.background_manager.interrupt_session,
         )
-        self.deepagents_runner = DeepAgentsSessionRunner(
+        self.work_unit_orchestrator = WorkUnitOrchestrator(
+            self.repository,
+            self.async_subagent_service,
+            self.event_service._notify_event,
+            parent_runner=_LazyLegacyRunner(self),
+        )
+        self.workspace_view_service = AgentWorkspaceViewService(self)
+        self.state_machine = AgentSessionStateMachine(self.repository)
+        self.failure_guard = AgentFailureGuard(
+            self.repository, self.state_machine, self.event_service._notify_event
+        )
+
+    @cached_property
+    def deepagents_runner(self) -> Any:
+        """Legacy DeepAgents runner, constructed lazily on legacy paths only.
+
+        Importing and building the runner here (instead of at module import or
+        service init) keeps the Pi Build closure DeepAgents-free while the
+        legacy owner paths (Project Chat / Cloud Chat / legacy sessions)
+        construct it on first use with the current model wiring.
+        """
+
+        from agent_session.deepagents_runtime import DeepAgentsSessionRunner
+
+        return DeepAgentsSessionRunner(
             repository=self.repository,
             notify_event=self.event_service._notify_event,
             model_call=self.model_call,
             async_subagent_service=self.async_subagent_service,
             interrupt_session=self.background_manager.interrupt_session,
         )
-        self.work_unit_orchestrator = WorkUnitOrchestrator(
-            self.repository,
-            self.async_subagent_service,
-            self.event_service._notify_event,
-            parent_runner=self.deepagents_runner,
-        )
-        self.workspace_view_service = AgentWorkspaceViewService(self)
-        self.state_machine = AgentSessionStateMachine(self.repository)
-        self.failure_guard = AgentFailureGuard(self.repository, self.state_machine, self.event_service._notify_event)
 
     def _create_agent_registry(self) -> Any:
         from agent_session.agent_registry import AgentRegistry
+
         return AgentRegistry()
 
     def subscribe_events(self, session_id: str) -> Any:
@@ -108,7 +141,13 @@ class AgentSessionService:
     def _sync_async_service_model_call(self) -> None:
         self.model_call_coordinator._sync_async_service_model_call()
 
-    def _event(self, session_id: str, event_type: str, message: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _event(
+        self,
+        session_id: str,
+        event_type: str,
+        message: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         return self.event_service._event(session_id, event_type, message, payload)
 
     def publish_task_context_initialized(
@@ -132,23 +171,39 @@ class AgentSessionService:
     def _has_running_prompt_task(self, session_id: str) -> bool:
         return self.background_manager._has_running_prompt_task(session_id)
 
-    async def _run_prompt_background(self, session_id: str, request: AgentPromptRequest, prompt_id: str) -> None:
-        await self.background_manager._run_prompt_background(session_id, request, prompt_id)
+    async def _run_prompt_background(
+        self, session_id: str, request: AgentPromptRequest, prompt_id: str
+    ) -> None:
+        await self.background_manager._run_prompt_background(
+            session_id, request, prompt_id
+        )
 
-    def _record_background_failure_fallback(self, session_id: str, original_exc: Exception, failure_exc: Exception) -> None:
-        self.background_manager._record_background_failure_fallback(session_id, original_exc, failure_exc)
+    def _record_background_failure_fallback(
+        self, session_id: str, original_exc: Exception, failure_exc: Exception
+    ) -> None:
+        self.background_manager._record_background_failure_fallback(
+            session_id, original_exc, failure_exc
+        )
 
-    async def start_async_subtask(self, session_id: str, subagent_type: str, description: str) -> dict[str, Any]:
+    async def start_async_subtask(
+        self, session_id: str, subagent_type: str, description: str
+    ) -> dict[str, Any]:
         self.model_call_coordinator._sync_async_service_model_call()
-        return await self.async_subagent_service.start_task(session_id, subagent_type, description)
+        return await self.async_subagent_service.start_task(
+            session_id, subagent_type, description
+        )
 
     def check_async_subtask(self, session_id: str, task_id: str) -> dict[str, Any]:
         return self.async_subagent_service.check_task(session_id, task_id)
 
-    def list_async_subtasks(self, session_id: str, status_filter: str | None = None) -> dict[str, Any]:
+    def list_async_subtasks(
+        self, session_id: str, status_filter: str | None = None
+    ) -> dict[str, Any]:
         return self.async_subagent_service.list_tasks(session_id, status_filter)
 
-    def list_async_subtask_events(self, session_id: str, task_id: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
+    def list_async_subtask_events(
+        self, session_id: str, task_id: str | None = None, limit: int | None = None
+    ) -> list[dict[str, Any]]:
         if task_id:
             return self.async_subagent_service.task_events(session_id, task_id, limit)
         return self.async_subagent_service.parent_events(session_id, limit)
@@ -156,16 +211,28 @@ class AgentSessionService:
     def get_async_subtask_metrics(self, session_id: str) -> dict[str, Any]:
         return self.async_subagent_service.metrics(session_id)
 
-    async def cancel_async_subtask(self, session_id: str, task_id: str, reason: str | None = None) -> dict[str, Any]:
+    async def cancel_async_subtask(
+        self, session_id: str, task_id: str, reason: str | None = None
+    ) -> dict[str, Any]:
         self.model_call_coordinator._sync_async_service_model_call()
-        return await self.async_subagent_service.cancel_task(session_id, task_id, reason)
+        return await self.async_subagent_service.cancel_task(
+            session_id, task_id, reason
+        )
 
-    async def update_async_subtask(self, session_id: str, task_id: str, description: str) -> dict[str, Any]:
+    async def update_async_subtask(
+        self, session_id: str, task_id: str, description: str
+    ) -> dict[str, Any]:
         self.model_call_coordinator._sync_async_service_model_call()
-        return await self.async_subagent_service.update_task(session_id, task_id, description)
+        return await self.async_subagent_service.update_task(
+            session_id, task_id, description
+        )
 
-    def _set_recovery_latch(self, session_id: str, node_id: str, recovery_id: str, action: str) -> None:
-        self.recovery_service._set_recovery_latch(session_id, node_id, recovery_id, action)
+    def _set_recovery_latch(
+        self, session_id: str, node_id: str, recovery_id: str, action: str
+    ) -> None:
+        self.recovery_service._set_recovery_latch(
+            session_id, node_id, recovery_id, action
+        )
 
     def _start_recovery_prompt_background(
         self,
@@ -176,7 +243,9 @@ class AgentSessionService:
         recovery_id: str,
         background_tasks: Any,
     ) -> None:
-        self.recovery_service._start_recovery_prompt_background(session_id, node, action, instruction, recovery_id, background_tasks)
+        self.recovery_service._start_recovery_prompt_background(
+            session_id, node, action, instruction, recovery_id, background_tasks
+        )
 
     async def recover_execution_node(
         self,
@@ -185,7 +254,9 @@ class AgentSessionService:
         request: AgentExecutionPlanRecoverRequest,
         background_tasks: Any,
     ) -> AgentExecutionPlanRecoveryResponse:
-        return await self.recovery_service.recover_execution_node(session_id, node_id, request, background_tasks)
+        return await self.recovery_service.recover_execution_node(
+            session_id, node_id, request, background_tasks
+        )
 
     async def recover_async_subtasks(self) -> dict[str, Any]:
         return await self.recovery_service.recover_async_subtasks()
@@ -219,7 +290,9 @@ class AgentSessionService:
     ) -> AgentSessionResponse:
         return self.lifecycle.update_session_preferences(session_id, request)
 
-    def list_sessions(self, user_id: str, include_all: bool = False, limit: int = 100) -> list[AgentSessionResponse]:
+    def list_sessions(
+        self, user_id: str, include_all: bool = False, limit: int = 100
+    ) -> list[AgentSessionResponse]:
         return self.lifecycle.list_sessions(user_id, include_all, limit)
 
     def get_overview(self, session_id: str) -> AgentSessionOverviewResponse:
@@ -237,16 +310,22 @@ class AgentSessionService:
     def validate_project_path(self, project_path: str | None) -> str:
         return self.lifecycle.validate_project_path(project_path)
 
-    async def prompt(self, session_id: str, request: AgentPromptRequest) -> AgentSessionResponse:
+    async def prompt(
+        self, session_id: str, request: AgentPromptRequest
+    ) -> AgentSessionResponse:
         return await self.background_manager.prompt(session_id, request)
 
     def record_prompt_failure(self, session_id: str, exc: Exception) -> dict[str, Any]:
         return self.background_manager.record_prompt_failure(session_id, exc)
 
-    async def _resume_permission_background(self, session_id: str, decision: dict[str, Any]) -> None:
+    async def _resume_permission_background(
+        self, session_id: str, decision: dict[str, Any]
+    ) -> None:
         await self.approval_service._resume_permission_background(session_id, decision)
 
-    def _stream_part_snapshot(self, event: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
+    def _stream_part_snapshot(
+        self, event: dict[str, Any], payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
         return self.event_service._stream_part_snapshot(event, payload)
 
     def start_prompt_background(
@@ -255,7 +334,9 @@ class AgentSessionService:
         request: AgentPromptRequest,
         background_tasks: Any | None,
     ) -> AgentSessionResponse:
-        return self.background_manager.start_prompt_background(session_id, request, background_tasks)
+        return self.background_manager.start_prompt_background(
+            session_id, request, background_tasks
+        )
 
     async def start_prompt_detached(
         self,
@@ -264,7 +345,9 @@ class AgentSessionService:
     ) -> AgentSessionResponse:
         return await self.background_manager.start_prompt_detached(session_id, request)
 
-    def interrupt_session(self, session_id: str, reason: str | None = None) -> AgentSessionResponse:
+    def interrupt_session(
+        self, session_id: str, reason: str | None = None
+    ) -> AgentSessionResponse:
         return self.background_manager.interrupt_session(session_id, reason)
 
     def approve_permission(self, part_id: str, approved: bool) -> AgentSessionResponse:
@@ -276,10 +359,16 @@ class AgentSessionService:
         approved: bool,
         background_tasks: Any,
     ) -> AgentSessionResponse:
-        return await self.approval_service.approve_permission_async(part_id, approved, background_tasks)
+        return await self.approval_service.approve_permission_async(
+            part_id, approved, background_tasks
+        )
 
-    async def decide_permission_async(self, part_id: str, decisions: list[dict[str, Any]], background_tasks: Any) -> AgentSessionResponse:
-        return await self.approval_service.decide_permission_async(part_id, decisions, background_tasks)
+    async def decide_permission_async(
+        self, part_id: str, decisions: list[dict[str, Any]], background_tasks: Any
+    ) -> AgentSessionResponse:
+        return await self.approval_service.decide_permission_async(
+            part_id, decisions, background_tasks
+        )
 
     def start_permission_resume_background(
         self,
@@ -287,9 +376,13 @@ class AgentSessionService:
         decisions: list[dict[str, Any]],
         background_tasks: Any,
     ) -> AgentSessionResponse:
-        return self.approval_service.start_permission_resume_background(part_id, decisions, background_tasks)
+        return self.approval_service.start_permission_resume_background(
+            part_id, decisions, background_tasks
+        )
 
-    def list_events(self, session_id: str, since_event_id: str | None = None) -> list[dict[str, Any]]:
+    def list_events(
+        self, session_id: str, since_event_id: str | None = None
+    ) -> list[dict[str, Any]]:
         return self.repository.list_events_after(session_id, since_event_id)
 
     def build_stream_chunk(self, event: dict[str, Any]) -> dict[str, Any]:

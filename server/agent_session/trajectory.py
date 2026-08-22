@@ -23,6 +23,7 @@ from .coding_diff import (
     workspace_relative_path,
 )
 from .execution_context import AgentDefinition
+from .failure_guard import content_indicates_tool_failure
 
 try:
     import tomllib
@@ -62,10 +63,16 @@ def trajectory_policy_for_agent(agent: AgentDefinition | None) -> dict[str, Any]
     return {
         "enabled": bool(policy.get("enabled")),
         "require_read_before_write": bool(policy.get("require_read_before_write")),
-        "require_context_before_create": bool(policy.get("require_context_before_create")),
+        "require_context_before_create": bool(
+            policy.get("require_context_before_create")
+        ),
         "validate_after_write": bool(policy.get("validate_after_write")),
-        "rollback_on_validation_failure": bool(policy.get("rollback_on_validation_failure")),
-        "require_verification_after_write": bool(policy.get("require_verification_after_write")),
+        "rollback_on_validation_failure": bool(
+            policy.get("rollback_on_validation_failure")
+        ),
+        "require_verification_after_write": bool(
+            policy.get("require_verification_after_write")
+        ),
         "max_auto_corrections": max(0, int(policy.get("max_auto_corrections") or 0)),
     }
 
@@ -75,47 +82,18 @@ def is_verification_command(command: str) -> bool:
     return any(re.search(pattern, normalized) for pattern in VERIFICATION_PATTERNS)
 
 
-def content_indicates_tool_failure(content: Any, *, tool: str = "", status: str | None = None) -> bool:
-    """Shared classifier for error-like tool payloads (event mapper + trajectory).
-
-    Prefer **prefix / structured** markers so prose like \"Error handling best
-    practices\" or documentation that mentions \"permission denied\" is not
-    flipped to failed. Real DeepAgents FS failures look like
-    ``Error: permission denied for read on ...``.
-    """
-    if status == "error":
-        return True
-    text = str(content or "").strip()
-    if not text:
-        return False
-    lower = text.lower()
-    # Require the colon form for "error" so "Error handling…" stays successful.
-    if lower.startswith(("error:", "toolerror:", "failed:", "failure:")):
-        return True
-    # DeepAgents FS soft denials: "permission denied for read on …"
-    # Do not match documentation that merely starts with "permission denied errors…".
-    if re.match(r"permission denied for (read|write|list|access)\b", lower):
-        return True
-    if tool == "execute":
-        exit_code = re.search(r"(?:^|\n)exit code:\s*(-?\d+)(?:\n|$)", lower)
-        if exit_code is not None:
-            return int(exit_code.group(1)) != 0
-        command_exit = re.search(r"command (?:succeeded|failed) with exit code\s+(-?\d+)", lower)
-        if command_exit is not None:
-            return int(command_exit.group(1)) != 0
-        if lower.startswith("command failed") or "command failed with exit code" in lower:
-            return True
-    return False
-
-
-def is_successful_tool_result(result: ToolMessage | Command[Any], *, tool: str = "") -> bool:
+def is_successful_tool_result(
+    result: ToolMessage | Command[Any], *, tool: str = ""
+) -> bool:
     if isinstance(result, Command):
         return True
     status = getattr(result, "status", None)
     if status == "error":
         return False
     content = getattr(result, "content", result)
-    return not content_indicates_tool_failure(content, tool=tool, status=str(status) if status else None)
+    return not content_indicates_tool_failure(
+        content, tool=tool, status=str(status) if status else None
+    )
 
 
 @dataclass(frozen=True)
@@ -166,7 +144,9 @@ def validate_file_syntax(path: Path, *, project_root: Path) -> StaticValidationR
             column=exc.offset,
         )
     except json.JSONDecodeError as exc:
-        return StaticValidationResult(True, False, "json", exc.msg, line=exc.lineno, column=exc.colno)
+        return StaticValidationResult(
+            True, False, "json", exc.msg, line=exc.lineno, column=exc.colno
+        )
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         return StaticValidationResult(
@@ -254,7 +234,9 @@ def _find_typescript_runtime(path: Path, project_root: Path) -> Path | None:
         candidate = base / "node_modules" / "typescript" / "lib" / "typescript.js"
         if candidate.is_file():
             return candidate
-        client_candidate = base / "client" / "node_modules" / "typescript" / "lib" / "typescript.js"
+        client_candidate = (
+            base / "client" / "node_modules" / "typescript" / "lib" / "typescript.js"
+        )
         if client_candidate.is_file():
             return client_candidate
         if base == project_root:
@@ -314,11 +296,17 @@ def score_trajectory(steps: list[dict[str, Any]]) -> dict[str, Any]:
             elif path:
                 reread_required.add(path)
         elif kind == "verification" and not success:
-            reread_required.update(str(item.get("path") or "") for item in successful_writes if item.get("path"))
+            reread_required.update(
+                str(item.get("path") or "")
+                for item in successful_writes
+                if item.get("path")
+            )
 
     final_verification = True
     if successful_writes:
-        last_write_sequence = max(int(step.get("sequence") or 0) for step in successful_writes)
+        last_write_sequence = max(
+            int(step.get("sequence") or 0) for step in successful_writes
+        )
         non_document_writes = [
             step
             for step in successful_writes
@@ -344,14 +332,18 @@ def score_trajectory(steps: list[dict[str, Any]]) -> dict[str, Any]:
             if bool((step.get("details") or {}).get("document"))
         }
         final_verification = bool(successful_verifications) or (
-            not non_document_writes and bool(documents) and documents <= document_verifications
+            not non_document_writes
+            and bool(documents)
+            and documents <= document_verifications
         )
         if not final_verification:
             violations.append(
                 {
                     "sequence": last_write_sequence,
                     "reason_code": "missing_final_verification",
-                    "paths": sorted(str(step.get("path") or "") for step in successful_writes),
+                    "paths": sorted(
+                        str(step.get("path") or "") for step in successful_writes
+                    ),
                 }
             )
 
@@ -411,7 +403,12 @@ def _workspace_rel_for_refresh(path: str) -> str:
 
 
 class TrajectoryStateStore:
-    def __init__(self, repository: Any, notify_event: Callable[[str, dict[str, Any]], None], session_id: str):
+    def __init__(
+        self,
+        repository: Any,
+        notify_event: Callable[[str, dict[str, Any]], None],
+        session_id: str,
+    ):
         self.repository = repository
         self.notify_event = notify_event
         self.session_id = session_id
@@ -452,7 +449,9 @@ class TrajectoryStateStore:
         }
         if details:
             step["details"] = details
-        steps = [dict(item) for item in state.get("steps") or [] if isinstance(item, dict)]
+        steps = [
+            dict(item) for item in state.get("steps") or [] if isinstance(item, dict)
+        ]
         steps.append(step)
         state["steps"] = steps[-200:]
 
@@ -471,13 +470,20 @@ class TrajectoryStateStore:
             writes = dict(state.get("writes") or {})
             writes[path] = sequence
             state["writes"] = writes
-            successful_write_sequences = list(state.get("successful_write_sequences") or [])
+            successful_write_sequences = list(
+                state.get("successful_write_sequences") or []
+            )
             successful_write_sequences.append(sequence)
             state["successful_write_sequences"] = successful_write_sequences
             state["last_write_sequence"] = sequence
             state["last_verification_sequence"] = 0
             state["verified_paths"] = []
-        elif kind == "write" and not success and path and not bool((details or {}).get("rolled_back_to_absent")):
+        elif (
+            kind == "write"
+            and not success
+            and path
+            and not bool((details or {}).get("rolled_back_to_absent"))
+        ):
             required = set(state.get("reread_required") or [])
             required.add(path)
             state["reread_required"] = sorted(required)
@@ -501,12 +507,17 @@ class TrajectoryStateStore:
     def persist_coding_diff(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Persist immutable review evidence for an already-recorded write."""
         sequence = int(payload.get("write_sequence") or 0)
-        if payload.get("contract_version") != CODING_DIFF_CONTRACT_VERSION or sequence <= 0:
+        if (
+            payload.get("contract_version") != CODING_DIFF_CONTRACT_VERSION
+            or sequence <= 0
+        ):
             raise ValueError("Invalid Coding Agent diff payload")
         if payload.get("review_status") != "ready":
             raise ValueError("Coding Agent diff payload must be ready for review")
         relative_path = workspace_relative_path(str(payload.get("path") or ""))
-        if payload.get("path") != relative_path or payload.get("changed_files") != [relative_path]:
+        if payload.get("path") != relative_path or payload.get("changed_files") != [
+            relative_path
+        ]:
             raise ValueError("Coding Agent diff payload contains an unsafe path")
         state = self.load()
         if sequence not in set(state.get("successful_write_sequences") or []):
@@ -521,7 +532,11 @@ class TrajectoryStateStore:
             ),
             None,
         )
-        if write_step is None or workspace_relative_path(str(write_step.get("path") or "")) != relative_path:
+        if (
+            write_step is None
+            or workspace_relative_path(str(write_step.get("path") or ""))
+            != relative_path
+        ):
             raise ValueError("Coding Agent diff path must match its successful write")
 
         part = self.repository.add_part(
@@ -552,9 +567,15 @@ class TrajectoryStateStore:
         )
         return part
 
-    def block(self, tool: str, path: str, reason_code: str, message: str) -> ToolMessage:
+    def block(
+        self, tool: str, path: str, reason_code: str, message: str
+    ) -> ToolMessage:
         state = self.load()
-        violations = [dict(item) for item in state.get("violations") or [] if isinstance(item, dict)]
+        violations = [
+            dict(item)
+            for item in state.get("violations") or []
+            if isinstance(item, dict)
+        ]
         violation = {
             "tool": tool,
             "path": path,
@@ -705,7 +726,9 @@ class TrajectoryStateStore:
             if int(sequence) > 0
         }
         expected_paths = {
-            int(step.get("sequence") or 0): workspace_relative_path(str(step.get("path") or ""))
+            int(step.get("sequence") or 0): workspace_relative_path(
+                str(step.get("path") or "")
+            )
             for step in state.get("steps") or []
             if step.get("kind") == "write"
             and bool(step.get("success", True))
@@ -714,18 +737,25 @@ class TrajectoryStateStore:
         covered_sequences = {
             sequence
             for part in self.repository.list_parts(self.session_id)
-            for sequence in [int((part.get("payload") or {}).get("write_sequence") or 0)]
+            for sequence in [
+                int((part.get("payload") or {}).get("write_sequence") or 0)
+            ]
             if part.get("type") == "diff"
-            and (part.get("payload") or {}).get("contract_version") == CODING_DIFF_CONTRACT_VERSION
+            and (part.get("payload") or {}).get("contract_version")
+            == CODING_DIFF_CONTRACT_VERSION
             and (part.get("payload") or {}).get("review_status") == "ready"
             and (part.get("payload") or {}).get("path") == expected_paths.get(sequence)
         }
         uncovered_sequences = sorted(successful_write_sequences - covered_sequences)
         last_write = int(state.get("last_write_sequence") or 0)
         verified = int(state.get("last_verification_sequence") or 0)
-        doc_paths = {path for path in writes if Path(path).suffix.lower() in DOCUMENT_EXTENSIONS}
+        doc_paths = {
+            path for path in writes if Path(path).suffix.lower() in DOCUMENT_EXTENSIONS
+        }
         reads = dict(state.get("reads") or {})
-        docs_verified = doc_paths and all(int(reads.get(path) or 0) > int(writes[path]) for path in doc_paths)
+        docs_verified = doc_paths and all(
+            int(reads.get(path) or 0) > int(writes[path]) for path in doc_paths
+        )
         non_doc_paths = set(writes) - doc_paths
         command_verified = verified > last_write
         issues: list[dict[str, Any]] = []
@@ -789,7 +819,9 @@ class TrajectoryStateStore:
             "read_paths": sorted((current.get("reads") or {}).keys()),
             "directory_paths": sorted((current.get("directories") or {}).keys()),
             "written_paths": sorted((current.get("writes") or {}).keys()),
-            "successful_write_sequences": list(current.get("successful_write_sequences") or []),
+            "successful_write_sequences": list(
+                current.get("successful_write_sequences") or []
+            ),
             "diff_write_sequences": list(current.get("diff_write_sequences") or []),
             "verified_paths": list(current.get("verified_paths") or []),
             "reread_required": list(current.get("reread_required") or []),
@@ -866,12 +898,18 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
         tool = str(request.tool_call.get("name") or "")
-        args = request.tool_call.get("args") if isinstance(request.tool_call.get("args"), dict) else {}
+        args = (
+            request.tool_call.get("args")
+            if isinstance(request.tool_call.get("args"), dict)
+            else {}
+        )
         path = self._tool_path(tool, args)
         # Step 2: exploration budget + blind execute retry (before write checks).
         step2_block = self._check_step2_preconditions(tool, args)
         if step2_block is not None:
-            step2_block.tool_call_id = str(request.tool_call.get("id") or "trajectory_guard")
+            step2_block.tool_call_id = str(
+                request.tool_call.get("id") or "trajectory_guard"
+            )
             return step2_block
         try:
             local_path = self._local_path(path) if path else None
@@ -882,20 +920,32 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
                 "invalid_workspace_path",
                 f"{path} 不在当前项目工作区内，已阻止文件操作。",
             )
-            blocked.tool_call_id = str(request.tool_call.get("id") or "trajectory_guard")
+            blocked.tool_call_id = str(
+                request.tool_call.get("id") or "trajectory_guard"
+            )
             return blocked
-        existed_before = bool(local_path and local_path.exists()) if tool in WRITE_TOOLS else False
+        existed_before = (
+            bool(local_path and local_path.exists()) if tool in WRITE_TOOLS else False
+        )
         if tool in WRITE_TOOLS:
             scope_block = self._check_scope_write(path)
             if scope_block is not None:
-                scope_block.tool_call_id = str(request.tool_call.get("id") or "trajectory_guard")
+                scope_block.tool_call_id = str(
+                    request.tool_call.get("id") or "trajectory_guard"
+                )
                 return scope_block
             blocked = self._check_write_preconditions(tool, path)
             if blocked is not None:
-                blocked.tool_call_id = str(request.tool_call.get("id") or "trajectory_guard")
+                blocked.tool_call_id = str(
+                    request.tool_call.get("id") or "trajectory_guard"
+                )
                 return blocked
         try:
-            snapshot = self._snapshot(local_path) if tool in WRITE_TOOLS and local_path is not None else None
+            snapshot = (
+                self._snapshot(local_path)
+                if tool in WRITE_TOOLS and local_path is not None
+                else None
+            )
         except OSError as exc:
             blocked = self.store.block(
                 tool,
@@ -903,7 +953,9 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
                 "snapshot_failed",
                 f"无法创建 {path} 的写前快照：{exc}",
             )
-            blocked.tool_call_id = str(request.tool_call.get("id") or "trajectory_guard")
+            blocked.tool_call_id = str(
+                request.tool_call.get("id") or "trajectory_guard"
+            )
             return blocked
 
         result = await handler(request)
@@ -927,7 +979,9 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
             if static_validation.supported and not static_validation.valid:
                 rollback_success = False
                 if self.policy.get("rollback_on_validation_failure"):
-                    rollback_success = await asyncio.to_thread(self._restore_snapshot, local_path, snapshot)
+                    rollback_success = await asyncio.to_thread(
+                        self._restore_snapshot, local_path, snapshot
+                    )
                 return self.store.static_validation_failed(
                     tool=tool,
                     path=path,
@@ -937,7 +991,9 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
                     tool_call_id=str(request.tool_call.get("id") or "trajectory_guard"),
                 )
         if tool == "read_file" and path:
-            state = self.store.record_step("read", tool=tool, path=path, success=success)
+            state = self.store.record_step(
+                "read", tool=tool, path=path, success=success
+            )
             if success:
                 self._record_document_verification(path, state)
         elif tool == "ls" and path:
@@ -954,9 +1010,15 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
                     "new_file": not existed_before,
                     "context_satisfied": True,
                     "document": Path(path).suffix.lower() in DOCUMENT_EXTENSIONS,
-                    "static_validator": static_validation.validator if static_validation else None,
-                    "static_validation_supported": static_validation.supported if static_validation else False,
-                    "static_validation_passed": static_validation.valid if static_validation else None,
+                    "static_validator": static_validation.validator
+                    if static_validation
+                    else None,
+                    "static_validation_supported": static_validation.supported
+                    if static_validation
+                    else False,
+                    "static_validation_passed": static_validation.valid
+                    if static_validation
+                    else None,
                 },
             )
             if success and snapshot is not None and local_path is not None:
@@ -973,9 +1035,13 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
         elif tool == "execute":
             command = str(args.get("command") or "")
             if is_verification_command(command):
-                self.store.record_step("verification", tool=tool, command=command, success=success)
+                self.store.record_step(
+                    "verification", tool=tool, command=command, success=success
+                )
             else:
-                self.store.record_step("command", tool=tool, command=command, success=success)
+                self.store.record_step(
+                    "command", tool=tool, command=command, success=success
+                )
         return result
 
     def _session_metadata(self) -> dict[str, Any]:
@@ -987,7 +1053,11 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def _check_scope_write(self, path: str) -> ToolMessage | None:
         """Phase B0: block writes outside session task_scope paths."""
-        from agent_session.task_scope import get_task_scope, path_in_scope, workspace_path_to_rel
+        from agent_session.task_scope import (
+            get_task_scope,
+            path_in_scope,
+            workspace_path_to_rel,
+        )
 
         metadata = self._session_metadata()
         scope = get_task_scope(metadata)
@@ -1008,7 +1078,9 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
             ),
         )
 
-    def _check_step2_preconditions(self, tool: str, args: dict[str, Any]) -> ToolMessage | None:
+    def _check_step2_preconditions(
+        self, tool: str, args: dict[str, Any]
+    ) -> ToolMessage | None:
         """Block post-failure execute without observation (Step2+B3) and exploration budget."""
         from agent_session.session_progress import (
             evaluate_execute_blind_retry,
@@ -1061,7 +1133,9 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def _check_write_preconditions(self, tool: str, path: str) -> ToolMessage | None:
         if not path:
-            return self.store.block(tool, path, "invalid_workspace_path", "写入缺少有效的工作区文件路径。")
+            return self.store.block(
+                tool, path, "invalid_workspace_path", "写入缺少有效的工作区文件路径。"
+            )
         state = self.store.load()
         reads = dict(state.get("reads") or {})
         if path in set(state.get("reread_required") or []):
@@ -1122,7 +1196,9 @@ class TrajectoryGuardMiddleware(AgentMiddleware[Any, Any, Any]):
         files = [item for item in parent.iterdir() if item.is_file()]
         if not files:
             return set()
-        same_suffix = [item for item in files if item.suffix.lower() == local_path.suffix.lower()]
+        same_suffix = [
+            item for item in files if item.suffix.lower() == local_path.suffix.lower()
+        ]
         selected = same_suffix or files
         return {self._virtual_path(item) for item in selected}
 
