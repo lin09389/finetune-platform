@@ -391,6 +391,16 @@ def test_frame_type_inventory_matches_fixture_and_enum() -> None:
     assert set(fixture["frame_types"]) == {item.value for item in FrameType}
 
 
+def test_assistant_frames_are_pi_to_python_directed() -> None:
+    # Commit 678758e added the assistant.* frames to the enum and to the
+    # Node worker's direction sets; the registry's direction facts must
+    # cover them too or importing worker_registry fails closed.
+    from agent_runtime.worker_registry import PI_TO_PYTHON_FRAME_TYPES
+
+    assert FrameType.ASSISTANT_TEXT_DELTA in PI_TO_PYTHON_FRAME_TYPES
+    assert FrameType.ASSISTANT_MESSAGE_COMPLETED in PI_TO_PYTHON_FRAME_TYPES
+
+
 def test_unknown_schema_version_and_type_fail_closed() -> None:
     with pytest.raises(ProtocolError, match="schema_version"):
         decode_frame(json.dumps(_envelope(schema_version="agent.pi.runtime.v0")).encode("utf-8"))
