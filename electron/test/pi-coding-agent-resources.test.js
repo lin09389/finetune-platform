@@ -7,9 +7,8 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { createPiSessionRunner } = require('../pi-runtime/dist/session-runner');
-const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
-const { createPlatformModelRuntime } = require('../pi-runtime/dist/platform-model-runtime');
+const { createNativeModelRuntime } = require('../pi-runtime/dist/native-model-runtime');
+const { fakeAssistantStream, testGrantFor } = require('./pi-native-model-helpers');
 const {
   MAX_CANONICAL_REFERENCE_BYTES,
   MAX_SINGLE_RESOURCE_BYTES,
@@ -20,7 +19,6 @@ const {
 } = require('../pi-runtime/dist/platform-resource-loader');
 const { createPlatformSessionStore } = require('../pi-runtime/dist/platform-session-store');
 
-const NOW = '2026-08-09T00:00:00.000Z';
 const RESOURCE_SCHEMA = 'platform.resource-manifest.v1';
 const MODEL_FACT = {
   schemaVersion: 'platform.model.v1',
@@ -57,20 +55,6 @@ function manifest(resources) {
     totalByteSize: resources.reduce((total, resource) => total + resource.byteSize, 0),
   };
   return { ...result, manifestDigest: computePlatformManifestDigest(result) };
-}
-
-function frameForSession(sessionId, type, sequence, correlationId, payload, operationId) {
-  return decodeFrame(encodeFrame({
-    schema_version: 'agent.pi.runtime.v1',
-    frame_id: `python-${sequence}-${type}`,
-    correlation_id: correlationId,
-    session_id: sessionId,
-    operation_id: operationId,
-    sequence,
-    type,
-    sent_at: NOW,
-    payload,
-  }));
 }
 
 test('empty legacy manifest keeps Task 10 resource behavior', async () => {
@@ -198,54 +182,11 @@ test('manifest resource loader composes public Pi prompt APIs in a real AgentSes
     assert.match(resourceLoader.getSkillsPrompt(), /declarative-skill/);
     assert.equal(JSON.stringify(resourceLoader.getProvenance()).includes(root), false);
 
-    const sent = [];
-    let runner;
-    runner = createPiSessionRunner({
-      sessionId: 'session-resource-compose',
-      operationId: 'operation-resource-compose',
-      turnId: 'turn-resource-compose',
-      modelRef: 'server-authoritative-model',
-      sendFrame: (frame) => {
-        sent.push(frame);
-        if (frame.type !== 'model.sample') return;
-        const request = frame.payload.request;
-        runner.handleFrame(frameForSession(
-          'session-resource-compose',
-          'model.completion',
-          request.sequence + 1,
-          request.request_id,
-          {
-            completion: {
-              contract_kind: 'result',
-              request_id: request.request_id,
-              operation_id: request.operation_id,
-              session_id: 'session-resource-compose',
-              stop_reason: 'stop',
-              assistant_message: {
-                role: 'assistant',
-                content: [{ type: 'text', text: 'broker response' }],
-              },
-              usage: {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-              },
-              completed_at: NOW,
-            },
-          },
-          request.operation_id,
-        ));
-      },
-    });
     let capturedContext;
-    const modelRuntime = createPlatformModelRuntime({
-      fact: MODEL_FACT,
-      streamFn: (model, context, options) => {
+    const handle = await createNativeModelRuntime(testGrantFor(MODEL_FACT), {
+      streamSimple: (model, context, options) => {
         capturedContext = context;
-        return runner.streamFn(model, context, options);
+        return fakeAssistantStream(model, { text: 'native resource response' }, options);
       },
     });
     const store = await createPlatformSessionStore({
@@ -259,13 +200,13 @@ test('manifest resource loader composes public Pi prompt APIs in a real AgentSes
       services: {
         cwd: '/workspace',
         agentDir: '/agent',
-        modelRuntime,
+        modelRuntime: handle.runtime,
         settingsManager: sdk.SettingsManager.inMemory(),
         resourceLoader,
         diagnostics: [],
       },
       sessionManager: store.sessionManager,
-      model: modelRuntime.model,
+      model: handle.model,
       noTools: 'all',
       tools: ['workspace.read_file'],
       customTools: [{
@@ -278,14 +219,13 @@ test('manifest resource loader composes public Pi prompt APIs in a real AgentSes
     });
     assert.deepEqual(result.session.getActiveToolNames(), ['workspace.read_file']);
     await result.session.prompt('/review reviewer');
-    const request = sent.find((frame) => frame.type === 'model.sample').payload.request;
     const serializedContext = JSON.stringify(capturedContext);
     assert.match(serializedContext, /context from manifest/);
     assert.match(serializedContext, /platform append from manifest/);
     assert.match(serializedContext, /declarative-skill/);
     assert.match(serializedContext, /Review reviewer/);
     assert.equal(serializedContext.includes(root), false);
-    assert.deepEqual(request.tools.map((tool) => tool.name), ['workspace.read_file']);
+    assert.deepEqual((capturedContext.tools || []).map((tool) => tool.name), ['workspace.read_file']);
     result.session.dispose();
   } finally {
     await rm(root, { recursive: true, force: true });

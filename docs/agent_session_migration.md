@@ -7,7 +7,7 @@ The development-agent path is centered on `AgentSessionService` and the
 
 - Create a run: `POST /agent-sessions`
 - Advance a run: `POST /agent-sessions/{session_id}/prompt`
-- Stream run state: `GET /agent-sessions/{session_id}/events/stream`
+- Pi Build stream run state: authenticated `agent.client.v2` WebSocket; the former Agent Session SSE endpoint was removed in Task 17.
 - Approve HITL tool calls: `POST /agent-permissions/{id}/approve|reject`
 - Runtime output: `AgentPart` transcript plus session `metadata.state`
 
@@ -17,7 +17,8 @@ create runs, persist workflow state, approve actions, or execute tools.
 
 ## Ownership
 
-- **Agent Session** owns agent lifecycle, background tasks, recovery, SSE events,
+- **Agent Session** owns agent lifecycle, background tasks, recovery, persisted
+  projection events,
   transcript parts, HITL decisions, and runtime policy.
 - **Chat Agent** owns intent routing only.
 - **Chat UI** decides whether to send ordinary chat or create an Agent Session.

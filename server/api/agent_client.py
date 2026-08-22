@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import threading
 import time
 from collections import deque
 from contextlib import suppress
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from agent_runtime.client_gateway import (
@@ -29,9 +32,22 @@ from agent_runtime.client_protocol import (
     encode_client_frame,
 )
 from agent_runtime.repository import AgentClientTicketError, AgentRuntimeRepository
+from agent_runtime.workspace_git import (
+    WorkspaceGitApprovalRequired,
+    WorkspaceGitError,
+    WorkspaceGitService,
+)
 from agent_session.diagnostics import AgentFrontendDiagnosticsRepository
 from agent_session.service import AgentSessionService
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -60,6 +76,22 @@ class AgentClientTicketRequest(_StrictModel):
     intent: Literal["bind", "create"]
     workspace_id: Annotated[str, Field(min_length=1, max_length=200)]
     session_id: Annotated[str, Field(min_length=1, max_length=200)] | None = None
+
+
+class AgentClientGitActionRequest(_StrictModel):
+    action: Literal[
+        "stage", "unstage", "branch_create", "branch_switch", "branch_delete",
+        "commit", "discard", "recovery_restore",
+    ]
+    paths: list[Annotated[str, Field(min_length=1, max_length=1000)]] = Field(default_factory=list, max_length=500)
+    branch: Annotated[str, Field(min_length=1, max_length=200)] | None = None
+    message: Annotated[str, Field(min_length=1, max_length=500)] | None = None
+    recovery_id: Annotated[str, Field(min_length=1, max_length=200)] | None = None
+    approval_part_id: Annotated[str, Field(min_length=1, max_length=200)] | None = None
+
+
+class AgentClientGitApprovalDecision(_StrictModel):
+    approved: bool
 
 
 class _SlidingWindowLimiter:
@@ -168,6 +200,146 @@ def _authorize_bound_session(
         raise HTTPException(status_code=409, detail="agent.client.v2 requires a Pi Build Session")
 
 
+def _git_context(
+    service: AgentSessionService,
+    *,
+    session_id: str,
+    user: TokenPayload,
+) -> tuple[Any, WorkspaceGitService]:
+    try:
+        session = service.get_session(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Agent Session not found") from exc
+    _owner, workspace_id, _agent_id, _runtime_mode = _session_scope(session)
+    if not workspace_id:
+        raise HTTPException(status_code=409, detail="Agent Session Workspace is unavailable")
+    _authorize_bound_session(
+        service,
+        session_id=session_id,
+        workspace_id=workspace_id,
+        user=user,
+    )
+    value = session.model_dump(mode="python") if hasattr(session, "model_dump") else session
+    value = value if isinstance(value, dict) else {}
+    metadata = value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
+    workspace = metadata.get("workspace") if isinstance(metadata.get("workspace"), dict) else {}
+    project_path = str(value.get("project_path") or workspace.get("path") or "").strip()
+    if not project_path:
+        raise HTTPException(status_code=409, detail="Agent Session repository is unavailable")
+    recovery_root = Path(service.repository.db_path).resolve().parent / "agent-git-recovery" / session_id
+    try:
+        git = WorkspaceGitService(project_path, recovery_root=recovery_root)
+    except WorkspaceGitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return session, git
+
+
+def _canonical_git_action(request: AgentClientGitActionRequest, git: WorkspaceGitService) -> dict[str, Any]:
+    value: dict[str, Any] = {"action": request.action}
+    if request.action in {"stage", "unstage", "discard"}:
+        value["paths"] = list(git.normalize_paths(request.paths))
+    elif request.paths:
+        raise HTTPException(status_code=422, detail="Git action does not accept paths")
+    if request.action in {"branch_create", "branch_switch", "branch_delete"}:
+        if not request.branch:
+            raise HTTPException(status_code=422, detail="Git action requires branch")
+        value["branch"] = request.branch.strip()
+    elif request.branch is not None:
+        raise HTTPException(status_code=422, detail="Git action does not accept branch")
+    if request.action == "commit":
+        if not request.message:
+            raise HTTPException(status_code=422, detail="Git commit requires message")
+        value["message"] = request.message.strip()
+    elif request.message is not None:
+        raise HTTPException(status_code=422, detail="Git action does not accept message")
+    if request.action == "recovery_restore":
+        if not request.recovery_id:
+            raise HTTPException(status_code=422, detail="Git restore requires recovery_id")
+        value["recovery_id"] = request.recovery_id
+    elif request.recovery_id is not None:
+        raise HTTPException(status_code=422, detail="Git action does not accept recovery_id")
+    return value
+
+
+def _git_action_digest(value: dict[str, Any]) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _pending_git_actions(service: AgentSessionService, session_id: str) -> list[dict[str, Any]]:
+    pending: list[dict[str, Any]] = []
+    for part in service.repository.list_parts(session_id):
+        payload = part.get("payload") if isinstance(part.get("payload"), dict) else {}
+        if payload.get("kind") != "workspace.git.approval.v1" or part.get("status") not in {"pending", "approved"}:
+            continue
+        pending.append(
+            {
+                "part_id": str(part["id"]),
+                "status": str(part["status"]),
+                "action": str(payload.get("request", {}).get("action") or ""),
+                "summary": str(payload.get("public_summary") or "Git action requires approval"),
+                "request": payload.get("request") if isinstance(payload.get("request"), dict) else {},
+            }
+        )
+    return pending
+
+
+def _request_git_approval(
+    service: AgentSessionService,
+    *,
+    session_id: str,
+    action: dict[str, Any],
+    fingerprint: str,
+) -> dict[str, Any]:
+    digest = _git_action_digest(action)
+    for part in service.repository.list_parts(session_id):
+        payload = part.get("payload") if isinstance(part.get("payload"), dict) else {}
+        if (
+            payload.get("kind") == "workspace.git.approval.v1"
+            and payload.get("action_digest") == digest
+            and payload.get("git_fingerprint") == fingerprint
+            and part.get("status") in {"pending", "approved"}
+        ):
+            return part
+    label = action["action"].replace("_", " ")
+    return service.repository.add_part(
+        session_id,
+        "summary",
+        status="pending",
+        title="Git approval",
+        content=f"Approve Git {label}",
+        payload={
+            "kind": "workspace.git.approval.v1",
+            "action_digest": digest,
+            "git_fingerprint": fingerprint,
+            "request": action,
+            "tool": f"workspace.git.{action['action']}",
+            "public_summary": f"Git {label} requires approval",
+        },
+    )
+
+
+def _execute_git_action(git: WorkspaceGitService, action: dict[str, Any], *, approved: bool) -> dict[str, Any]:
+    kind = action["action"]
+    if kind == "stage":
+        return {"snapshot": git.stage(action["paths"])}
+    if kind == "unstage":
+        return {"snapshot": git.unstage(action["paths"])}
+    if kind == "branch_create":
+        return {"snapshot": git.create_branch(action["branch"])}
+    if kind == "branch_switch":
+        return {"snapshot": git.switch_branch(action["branch"], approved=approved)}
+    if kind == "branch_delete":
+        return git.delete_branch(action["branch"], approved=approved)
+    if kind == "commit":
+        return {"snapshot": git.commit(action["message"], approved=approved)}
+    if kind == "discard":
+        return git.discard(action["paths"], approved=approved)
+    if kind == "recovery_restore":
+        return git.restore_recovery(action["recovery_id"], approved=approved)
+    raise WorkspaceGitError("Git action is unavailable")
+
+
 @router.post("/tickets")
 async def issue_agent_client_ticket(
     request: Request,
@@ -213,6 +385,176 @@ async def issue_agent_client_ticket(
         },
         headers={"Cache-Control": "no-store"},
     )
+
+
+@router.get("/sessions/{session_id}/timeline")
+async def get_agent_client_timeline(
+    session_id: str,
+    before_sequence: Annotated[int | None, Query(ge=0)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    service: AgentSessionService = Depends(get_agent_session_service),
+    gateway: AgentClientGateway = Depends(get_agent_client_gateway),
+    current_user: TokenPayload = Depends(get_agent_session_user),
+) -> JSONResponse:
+    """Return backwards history from the canonical public outbox only."""
+
+    try:
+        session = await run_sync(service.get_session, session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Agent Session not found") from exc
+    _owner, workspace_id, _agent_id, _runtime_mode = _session_scope(session)
+    if not workspace_id:
+        raise HTTPException(status_code=409, detail="Agent Session Workspace is unavailable")
+    await run_sync(
+        _authorize_bound_session,
+        service,
+        session_id=session_id,
+        workspace_id=workspace_id,
+        user=current_user,
+    )
+    page = await run_sync(
+        gateway.repository.list_public_timeline_before,
+        session_id,
+        before_sequence=before_sequence,
+        limit=limit,
+    )
+    return JSONResponse(page, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/sessions/{session_id}/git")
+async def get_agent_client_git_snapshot(
+    session_id: str,
+    path: str | None = None,
+    service: AgentSessionService = Depends(get_agent_session_service),
+    current_user: TokenPayload = Depends(get_agent_session_user),
+) -> JSONResponse:
+    """Read bounded Git truth from the authorized Session Workspace."""
+
+    try:
+        _session, git = await run_sync(_git_context, service, session_id=session_id, user=current_user)
+        snapshot = await run_sync(git.snapshot, diff_path=path)
+        snapshot["pending_actions"] = await run_sync(_pending_git_actions, service, session_id)
+    except WorkspaceGitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/sessions/{session_id}/git/actions")
+async def run_agent_client_git_action(
+    session_id: str,
+    request: AgentClientGitActionRequest,
+    service: AgentSessionService = Depends(get_agent_session_service),
+    current_user: TokenPayload = Depends(get_agent_session_user),
+) -> JSONResponse:
+    """Run one typed Workspace Git action or create its persisted approval."""
+
+    _session, git = await run_sync(_git_context, service, session_id=session_id, user=current_user)
+    try:
+        action = _canonical_git_action(request, git)
+        snapshot = await run_sync(git.snapshot)
+    except WorkspaceGitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    destructive = action["action"] in {"branch_delete", "commit", "discard", "recovery_restore"}
+
+    if request.approval_part_id:
+        part = await run_sync(service.repository.get_part, request.approval_part_id)
+        payload = part.get("payload") if isinstance(part, dict) and isinstance(part.get("payload"), dict) else {}
+        if (
+            not isinstance(part, dict)
+            or part.get("session_id") != session_id
+            or part.get("type") != "summary"
+            or part.get("status") != "approved"
+            or payload.get("kind") != "workspace.git.approval.v1"
+            or payload.get("action_digest") != _git_action_digest(action)
+            or payload.get("request") != action
+            or payload.get("git_fingerprint") != snapshot["fingerprint"]
+        ):
+            raise HTTPException(status_code=409, detail="Git approval is stale or unavailable")
+        claimed = await run_sync(
+            service.repository.update_part_if_status,
+            request.approval_part_id,
+            "approved",
+            status="running",
+        )
+        if claimed is None:
+            raise HTTPException(status_code=409, detail="Git approval was already consumed")
+        try:
+            result = await run_sync(_execute_git_action, git, action, approved=True)
+        except WorkspaceGitError as exc:
+            await run_sync(service.repository.update_part, request.approval_part_id, status="approved")
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        await run_sync(
+            service.repository.update_part,
+            request.approval_part_id,
+            status="executed",
+            payload={**payload, "result": {key: value for key, value in result.items() if key != "snapshot"}},
+        )
+        return JSONResponse({"state": "executed", **result}, headers={"Cache-Control": "no-store"})
+
+    if destructive:
+        part = await run_sync(
+            _request_git_approval,
+            service,
+            session_id=session_id,
+            action=action,
+            fingerprint=snapshot["fingerprint"],
+        )
+        return JSONResponse(
+            {"state": "approval_required", "part_id": part["id"], "action": action["action"]},
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    try:
+        result = await run_sync(_execute_git_action, git, action, approved=False)
+    except WorkspaceGitApprovalRequired:
+        part = await run_sync(
+            _request_git_approval,
+            service,
+            session_id=session_id,
+            action=action,
+            fingerprint=snapshot["fingerprint"],
+        )
+        return JSONResponse(
+            {"state": "approval_required", "part_id": part["id"], "action": action["action"]},
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
+        )
+    except WorkspaceGitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JSONResponse({"state": "executed", **result}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/sessions/{session_id}/git/actions/{part_id}/resolve")
+async def resolve_agent_client_git_action(
+    session_id: str,
+    part_id: str,
+    decision: AgentClientGitApprovalDecision,
+    service: AgentSessionService = Depends(get_agent_session_service),
+    current_user: TokenPayload = Depends(get_agent_session_user),
+) -> JSONResponse:
+    await run_sync(_git_context, service, session_id=session_id, user=current_user)
+    part = await run_sync(service.repository.get_part, part_id)
+    payload = part.get("payload") if isinstance(part, dict) and isinstance(part.get("payload"), dict) else {}
+    if (
+        not isinstance(part, dict)
+        or part.get("session_id") != session_id
+        or part.get("type") != "summary"
+        or part.get("status") != "pending"
+        or payload.get("kind") != "workspace.git.approval.v1"
+    ):
+        raise HTTPException(status_code=409, detail="Git approval is unavailable")
+    status = "approved" if decision.approved else "failed"
+    updated = await run_sync(
+        service.repository.update_part_if_status,
+        part_id,
+        "pending",
+        status=status,
+        payload={**payload, "decision": "approved" if decision.approved else "rejected"},
+    )
+    if updated is None:
+        raise HTTPException(status_code=409, detail="Git approval was already resolved")
+    return JSONResponse({"state": status, "part_id": part_id}, headers={"Cache-Control": "no-store"})
 
 
 def _ticket_from_subprotocol(websocket: WebSocket) -> str | None:

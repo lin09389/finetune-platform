@@ -1,20 +1,28 @@
 import { Button } from 'antd';
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
-import { getAgentSession, type AgentSession } from '../../services/api';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  getAgentSession,
+  listAgentSessions,
+  updateAgentSessionPreferences,
+  type AgentSession,
+  type AgentSessionPreferencesUpdate,
+} from '../../services/api';
 import type { RecentAgentSession } from '../runtime/agentRuntime';
 import type { PiWorkbenchController } from '../runtime/piWorkbenchController';
-import type { AgentRuntimePersistence } from '../runtime/useAgentWorkbench';
-import { persistAgentRuntime, readPersistedAgentRuntime } from '../runtime/sessionPersistence';
-import type { AgentTransport } from '../transport/agentTransport';
+import {
+  persistAgentRuntime,
+  readPersistedAgentRuntime,
+  type AgentRuntimePersistence,
+} from '../runtime/sessionPersistence';
 import PiAgentWorkbench from './PiAgentWorkbench';
 import styles from './AgentWorkbench.module.css';
 
-const AgentWorkbenchPage = lazy(() => import('./AgentWorkbenchPage'));
-
 export interface AgentWorkbenchRouteProps {
-  transport?: AgentTransport;
   persistence?: AgentRuntimePersistence;
   piController?: PiWorkbenchController;
+  routeSessionId?: string | null;
+  serverNavigation?: boolean;
+  onNavigate?: (sessionId: string | null) => void;
 }
 
 export type WorkbenchIdentity = 'pi' | 'legacy' | 'ambiguous';
@@ -103,16 +111,18 @@ function recentPiSession(sessionId: string): RecentAgentSession {
 }
 
 export default function AgentWorkbenchRoute({
-  transport,
   persistence,
   piController,
+  routeSessionId = null,
+  serverNavigation = false,
+  onNavigate,
 }: AgentWorkbenchRouteProps) {
   const store = useMemo<AgentRuntimePersistence>(
     () => persistence ?? { read: readPersistedAgentRuntime, write: persistAgentRuntime },
     [persistence],
   );
   const [activeSessionId, setActiveSessionId] = useState<string | null>(
-    () => store.read().activeSessionId,
+    () => routeSessionId || store.read().activeSessionId,
   );
   const [recentSessions, setRecentSessions] = useState<RecentAgentSession[]>(
     () => store.read().sessions,
@@ -124,16 +134,25 @@ export default function AgentWorkbenchRoute({
   );
   const [retry, setRetry] = useState(0);
 
-  const boundPersistence = useMemo<AgentRuntimePersistence>(() => ({
-    read: store.read,
-    write: (value) => {
-      store.write(value);
-      setRecentSessions(value.sessions);
-      setActiveSessionId(value.activeSessionId);
-      setSession(null);
-      setLookup(value.activeSessionId ? 'loading' : 'idle');
-    },
-  }), [store]);
+  useEffect(() => {
+    if (routeSessionId && routeSessionId !== activeSessionId) setActiveSessionId(routeSessionId);
+  }, [activeSessionId, routeSessionId]);
+
+  useEffect(() => {
+    if (!serverNavigation) return undefined;
+    let cancelled = false;
+    void listAgentSessions(200).then((items) => {
+      if (cancelled) return;
+      const visible = items
+        .filter((item) => classifyPiBuildSession(item) === 'pi')
+        .map(recentSessionFromFacts)
+        .sort((left, right) => Number(right.preferences.pinned) - Number(left.preferences.pinned)
+          || right.updatedAt.localeCompare(left.updatedAt));
+      setRecentSessions(visible);
+      store.write({ activeSessionId, sessions: visible });
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [activeSessionId, serverNavigation, store]);
 
   const selectPiSession = useCallback((sessionId: string) => {
     const next = recentSessions;
@@ -142,7 +161,8 @@ export default function AgentWorkbenchRoute({
     setSession(null);
     setLookup('loading');
     setActiveSessionId(sessionId);
-  }, [recentSessions, store]);
+    onNavigate?.(sessionId);
+  }, [onNavigate, recentSessions, store]);
 
   const startPiSession = useCallback(() => {
     store.write({ activeSessionId: null, sessions: recentSessions });
@@ -150,7 +170,8 @@ export default function AgentWorkbenchRoute({
     setSession(null);
     setLookup('idle');
     setActiveSessionId(null);
-  }, [recentSessions, store]);
+    onNavigate?.(null);
+  }, [onNavigate, recentSessions, store]);
 
   const rememberPiSession = useCallback((sessionId: string) => {
     const summary = recentPiSession(sessionId);
@@ -160,6 +181,19 @@ export default function AgentWorkbenchRoute({
     // Keep the create-intent component mounted until its bind snapshot arrives.
     // The persisted active id is picked up by a fresh route mount/refresh.
   }, [recentSessions, store]);
+
+  const updatePiSession = useCallback((sessionId: string, update: AgentSessionPreferencesUpdate) => {
+    void updateAgentSessionPreferences(sessionId, update).then((value) => {
+      setRecentSessions((current) => {
+        const next = [recentSessionFromFacts(value), ...current.filter((item) => item.id !== value.id)]
+          .sort((left, right) => Number(right.preferences.pinned) - Number(left.preferences.pinned)
+            || right.updatedAt.localeCompare(left.updatedAt));
+        store.write({ activeSessionId, sessions: next });
+        return next;
+      });
+      if (value.id === activeSessionId) setSession(value);
+    }).catch(() => undefined);
+  }, [activeSessionId, store]);
 
   useEffect(() => {
     if (!activeSessionId) {
@@ -212,7 +246,9 @@ export default function AgentWorkbenchRoute({
         sessions={recentSessions}
         onSelectSession={selectPiSession}
         onNewSession={startPiSession}
+        onUpdateSession={updatePiSession}
         onSessionCreated={rememberPiSession}
+        enableExternalReads={serverNavigation}
       />
     );
   }
@@ -238,17 +274,18 @@ export default function AgentWorkbenchRoute({
         sessions={recentSessions}
         onSelectSession={selectPiSession}
         onNewSession={startPiSession}
+        onUpdateSession={updatePiSession}
         onSessionCreated={rememberPiSession}
+        enableExternalReads={serverNavigation}
       />
     );
   }
   if (identity === 'legacy') {
     return (
-      <div data-testid="legacy-agent-workbench">
-        <Suspense fallback={<RouteStatus testId="workbench-route-loading" message="正在打开工作台" />}>
-          <AgentWorkbenchPage transport={transport} persistence={boundPersistence} />
-        </Suspense>
-      </div>
+      <RouteStatus
+        testId="workbench-route-legacy-disabled"
+        message="旧版 Agent 会话已停用，请创建新的 Pi Build 任务"
+      />
     );
   }
   return (

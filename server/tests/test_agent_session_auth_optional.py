@@ -8,13 +8,13 @@ from urllib.parse import quote
 import pytest
 from agent_session.repository import AgentSessionRepository
 from agent_session.service import AgentSessionService
+from agent_session.services import session_lifecycle as session_lifecycle_module
 from agent_session.terminal_manager import TerminalSession, terminal_manager
 from fastapi.testclient import TestClient
 from main import app
 from starlette.websockets import WebSocketDisconnect
 
 from api.agent_sessions import get_agent_session_service, get_agent_session_user
-from agent_session.services import session_lifecycle as session_lifecycle_module
 from core.config import settings
 from memory.memory_service import reset_memory_service
 from security.jwt_auth import Role, TokenPayload
@@ -61,7 +61,7 @@ def test_agent_sessions_allow_desktop_optional_auth_without_token(tmp_path: Path
     monkeypatch.setattr(
         session_lifecycle_module.cloud_provider_repository,
         "get",
-        lambda provider_id: None,
+        lambda _provider_id: None,
     )
     client, service = _client_with_service(tmp_path)
     workspace = _workspace_root()
@@ -91,11 +91,10 @@ def test_agent_sessions_allow_desktop_optional_auth_without_token(tmp_path: Path
         events = client.get(f"/agent-sessions/{body['id']}/events")
         assert events.status_code == 200
 
-        # Keep the streaming authorization probe bounded even though the
-        # deliberately unconfigured prompt did not start a terminal run.
+        # Agent SSE was removed at the Task 17 cutover; the public Workbench
+        # uses the authenticated agent.client.v2 WebSocket instead.
         service.repository.update_session(body["id"], status="failed")
-        with client.stream("GET", f"/agent-sessions/{body['id']}/events/stream") as stream:
-            assert stream.status_code == 200
+        assert client.get(f"/agent-sessions/{body['id']}/events/stream").status_code == 404
     finally:
         app.dependency_overrides.clear()
 
@@ -167,7 +166,7 @@ def test_agent_session_endpoints_enforce_session_owner(tmp_path: Path):
         _override_agent_user("bob")
         assert client.get(f"/agent-sessions/{session_id}").status_code == 403
         assert client.get(f"/agent-sessions/{session_id}/events").status_code == 403
-        assert client.get(f"/agent-sessions/{session_id}/events/stream").status_code == 403
+        assert client.get(f"/agent-sessions/{session_id}/events/stream").status_code == 404
         assert client.post(f"/agent-sessions/{session_id}/prompt", json={"content": "hi"}).status_code == 403
         assert client.post(f"/agent-permissions/{permission['id']}/approve").status_code == 403
         assert service.repository.get_part(permission["id"])["status"] == "pending"
@@ -220,7 +219,7 @@ def test_agent_terminal_websocket_enforces_session_owner(tmp_path: Path):
         app.dependency_overrides.clear()
 
 
-def test_agent_session_stream_returns_404_for_missing_session(tmp_path: Path):
+def test_agent_session_sse_route_is_removed(tmp_path: Path):
     client, _ = _client_with_service(tmp_path)
     try:
         response = client.get("/agent-sessions/missing-session/events/stream")
@@ -229,38 +228,14 @@ def test_agent_session_stream_returns_404_for_missing_session(tmp_path: Path):
         app.dependency_overrides.clear()
 
 
-def test_agent_session_stream_emits_sse_ids_and_accepts_last_event_id(tmp_path: Path):
-    client, service = _client_with_service(tmp_path)
+def test_agent_session_sse_resume_route_is_removed(tmp_path: Path):
+    client, _ = _client_with_service(tmp_path)
     try:
-        session = service.repository.create_session(
-            {
-                "agent_id": "build",
-                "title": "stream resume",
-                "project_path": str(tmp_path),
-                "status": "completed",
-                "metadata": {},
-            }
+        response = client.get(
+            "/agent-sessions/session-1/events/stream",
+            headers={"Last-Event-ID": "event-1"},
         )
-        first = service.repository.add_event(session["id"], "phase_change", "first", {"phase": "inspect"})
-        second = service.repository.add_event(session["id"], "phase_change", "second", {"phase": "verify"})
-
-        lines: list[str] = []
-        with client.stream(
-            "GET",
-            f"/agent-sessions/{session['id']}/events/stream",
-            headers={"Last-Event-ID": first["id"]},
-        ) as response:
-            assert response.status_code == 200
-            for line in response.iter_lines():
-                lines.append(line)
-                if line == "event: agent_session_done":
-                    break
-
-        body = "\n".join(lines) + "\n"
-        assert f"id: snap_{session['id']}\n" in body
-        assert f"id: {first['id']}\n" not in body
-        assert f"id: {second['id']}\n" in body
-        assert "event: agent_session_done\n" in body
+        assert response.status_code == 404
     finally:
         app.dependency_overrides.clear()
 

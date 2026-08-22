@@ -391,6 +391,16 @@ def test_frame_type_inventory_matches_fixture_and_enum() -> None:
     assert set(fixture["frame_types"]) == {item.value for item in FrameType}
 
 
+def test_assistant_frames_are_pi_to_python_directed() -> None:
+    # Commit 678758e added the assistant.* frames to the enum and to the
+    # Node worker's direction sets; the registry's direction facts must
+    # cover them too or importing worker_registry fails closed.
+    from agent_runtime.worker_registry import PI_TO_PYTHON_FRAME_TYPES
+
+    assert FrameType.ASSISTANT_TEXT_DELTA in PI_TO_PYTHON_FRAME_TYPES
+    assert FrameType.ASSISTANT_MESSAGE_COMPLETED in PI_TO_PYTHON_FRAME_TYPES
+
+
 def test_unknown_schema_version_and_type_fail_closed() -> None:
     with pytest.raises(ProtocolError, match="schema_version"):
         decode_frame(json.dumps(_envelope(schema_version="agent.pi.runtime.v0")).encode("utf-8"))
@@ -480,6 +490,17 @@ def test_value_domain_parity_cases_match_python_contract() -> None:
             normalized = json.loads(encode_frame(decoded).decode("utf-8"))
             if "expected_value" in case:
                 assert _get_json_path(normalized, case["path"]) == case["expected_value"], case["name"]
+
+
+def test_model_grant_requires_explicit_nullable_base_url_on_wire() -> None:
+    """The Python decoder must match TypeScript's exact grant shape guard."""
+
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    grant = next(frame for frame in fixture["accepted_frames"] if frame["type"] == FrameType.MODEL_GRANT.value)
+    grant["payload"]["grant"].pop("base_url")
+
+    with pytest.raises(ProtocolError):
+        decode_frame(json.dumps(grant, separators=(",", ":")).encode("utf-8"))
 
 
 @pytest.mark.parametrize(
@@ -726,7 +747,7 @@ def test_golden_fixture_covers_all_frame_types() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     accepted_types = {frame["type"] for frame in fixture["accepted_frames"]}
     assert accepted_types == FRAME_TYPES
-    assert len(fixture["accepted_frames"]) == 30
+    assert len(fixture["accepted_frames"]) == 32
 
 
 def test_nan_text_in_prompt_is_accepted() -> None:

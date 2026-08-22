@@ -126,6 +126,8 @@ class FrameType(StrEnum):
     TURN_FAILED = "turn.failed"
     MESSAGE_STARTED = "message.started"
     MESSAGE_COMPLETED = "message.completed"
+    ASSISTANT_TEXT_DELTA = "assistant.text.delta"
+    ASSISTANT_MESSAGE_COMPLETED = "assistant.message.completed"
     TOOL_STARTED = "tool.started"
     TOOL_COMPLETED = "tool.completed"
     QUEUE_ACCEPTED = "queue.accepted"
@@ -284,7 +286,9 @@ class ModelGrantData(BaseModel):
     api: Literal["openai-completions", "anthropic-messages"]
     # Optional: a provider id known to the worker's builtin catalog falls
     # back to its canonical endpoint; custom providers must send one.
-    base_url: Annotated[str | None, Field(min_length=8, max_length=2048)] = None
+    # The field is nullable but still required on the wire so Python matches
+    # the TypeScript exact-key guard (builtin providers use an explicit null).
+    base_url: Annotated[str | None, Field(min_length=8, max_length=2048)]
     api_key: Annotated[str, Field(min_length=1, max_length=4096)]
     name: NonEmptyId
     reasoning: bool
@@ -304,7 +308,7 @@ class ModelGrantData(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def require_consistent_token_budget(self) -> "ModelGrantData":
+    def require_consistent_token_budget(self) -> ModelGrantData:
         if self.max_tokens > self.context_window:
             raise ValueError("model grant max_tokens must fit within context_window")
         return self
@@ -332,6 +336,7 @@ class LifecyclePayload(RuntimeDomainModel):
     kind: Literal["steering", "followup"] | None = None
     state: Literal["accepted", "consumed", "cancelled"] | None = None
     detail: Annotated[str, Field(max_length=10_000)] | None = None
+    final_message_id: NonEmptyId | None = None
 
     @model_validator(mode="after")
     def require_one_lifecycle_id(self) -> LifecyclePayload:
@@ -491,6 +496,29 @@ class MessageCompletedFrame(_FrameBase):
     payload: LifecyclePayload
 
 
+class AssistantTextDeltaPayload(RuntimeDomainModel):
+    turn_id: NonEmptyId
+    message_id: NonEmptyId
+    chunk_index: NonNegativeSequence
+    text: Annotated[str, Field(min_length=1, max_length=10_000)]
+
+
+class AssistantMessageCompletedPayload(RuntimeDomainModel):
+    turn_id: NonEmptyId
+    message_id: NonEmptyId
+    chunk_count: NonNegativeSequence
+
+
+class AssistantTextDeltaFrame(_FrameBase):
+    type: Literal[FrameType.ASSISTANT_TEXT_DELTA] = FrameType.ASSISTANT_TEXT_DELTA
+    payload: AssistantTextDeltaPayload
+
+
+class AssistantMessageCompletedFrame(_FrameBase):
+    type: Literal[FrameType.ASSISTANT_MESSAGE_COMPLETED] = FrameType.ASSISTANT_MESSAGE_COMPLETED
+    payload: AssistantMessageCompletedPayload
+
+
 class ToolStartedFrame(_FrameBase):
     type: Literal[FrameType.TOOL_STARTED] = FrameType.TOOL_STARTED
     payload: LifecyclePayload
@@ -538,6 +566,8 @@ RuntimeFrame = Annotated[
     | TurnFailedFrame
     | MessageStartedFrame
     | MessageCompletedFrame
+    | AssistantTextDeltaFrame
+    | AssistantMessageCompletedFrame
     | ToolStartedFrame
     | ToolCompletedFrame
     | QueueAcceptedFrame

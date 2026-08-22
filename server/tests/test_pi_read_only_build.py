@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 from agent_runtime.contracts import CanonicalToolInvocation
+from agent_runtime.repository import AgentRuntimeRepository
 from agent_runtime.tool_bridge import PiToolBridge
+from agent_session.repository import AgentSessionRepository
 
 NOW = datetime(2026, 8, 4, 4, 0, tzinfo=UTC)
 
@@ -87,6 +89,50 @@ async def test_git_read_is_gateway_bound_and_does_not_expose_project_root() -> N
     assert result.status == "success"
     assert result.output is not None
     assert str(project_root) not in repr(result)
+
+
+@pytest.mark.asyncio
+async def test_update_plan_is_a_canonical_session_tool_and_persists_one_public_event(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "plan.db")
+    AgentSessionRepository(db_path).create_session(
+        {
+            "id": "session-1",
+            "agent_id": "build",
+            "status": "running",
+            "title": "plan",
+            "metadata": {"workspace": {"id": "workspace-1"}},
+        }
+    )
+    repository = AgentRuntimeRepository(db_path)
+    bridge = PiToolBridge.for_session(
+        {
+            "id": "session-1",
+            "agent_id": "build",
+            "metadata": {"runtime_provider": "pi", "task_mode": "build"},
+        },
+        project_root=tmp_path,
+        runtime_repository=repository,
+    )
+
+    assert "workflow.update_plan" in bridge.projection.tool_names
+    result = await bridge.invoke(
+        _invocation(
+            "workflow.update_plan",
+            {
+                "plan_id": "plan-1",
+                "steps": [
+                    {"step_id": "step-1", "text": "Inspect", "status": "completed"},
+                    {"step_id": "step-2", "text": "Implement", "status": "in_progress"},
+                ],
+            },
+            invocation_id="plan-1",
+        )
+    )
+
+    assert result.status == "success"
+    outbox = repository.list_public_outbox("session-1")
+    assert [item["event_type"] for item in outbox] == ["workflow.plan.updated.v1"]
+    assert outbox[0]["payload"]["steps"][1]["status"] == "in_progress"
 
 
 @pytest.mark.asyncio

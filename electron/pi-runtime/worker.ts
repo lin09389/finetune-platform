@@ -18,7 +18,6 @@ import {
 } from "./protocol";
 import { CodingAgentHost } from "./coding-agent-host";
 import { modelGrantFromPayload, type ModelGrant } from "./native-model-runtime";
-import { PiTurnHost } from "./turn-host";
 
 const HANDSHAKE_SCHEMA_VERSION = "agent.pi.runtime.handshake.v1" as const;
 const PI_RUNTIME_VERSION = "0.83.0" as const;
@@ -41,6 +40,8 @@ const PI_TO_PYTHON_TYPES = new Set([
   "turn.failed",
   "message.started",
   "message.completed",
+  "assistant.text.delta",
+  "assistant.message.completed",
   "tool.started",
   "tool.completed",
   "queue.accepted",
@@ -81,8 +82,6 @@ const ALLOWED_PI_RUNTIME_ENV_KEYS = new Set([
   "PI_RUNTIME_RECONNECT_MAX_MS",
 ]);
 
-type SessionHostName = "core" | "coding-agent";
-
 type ParentPortLike = {
   on(event: "message", listener: (message: unknown) => void): void;
   postMessage(message: unknown): void;
@@ -109,10 +108,13 @@ function requiredEnv(name: string): string {
   return value;
 }
 
-function sessionHostFromEnvironment(): SessionHostName {
-  const value = (runtimeProcess.PI_SESSION_HOST || "core").trim().toLowerCase();
-  if (value === "core" || value === "coding-agent") return value;
-  throw Object.assign(new Error("invalid Pi session host"), { code: "PI_SESSION_HOST_INVALID" });
+function assertCodingAgentSessionHost(): void {
+  const value = (runtimeProcess.PI_SESSION_HOST || "coding-agent").trim().toLowerCase();
+  if (value !== "coding-agent") {
+    throw Object.assign(new Error("Pi session host selection is invalid; only Coding Agent SDK is supported"), {
+      code: "PI_SESSION_HOST_INVALID",
+    });
+  }
 }
 
 function providerCredentialKey(key: string): boolean {
@@ -252,17 +254,15 @@ class PiTransportWorker {
   private closing = false;
   private fatal = false;
   private exited = false;
-  private activeTurnHost: PiTurnHost | null = null;
   private readonly codingHosts = new Map<string, CodingAgentHost>();
   private activeCodingSessionId: string | null = null;
   private readonly modelGrants = new Map<string, ModelGrant>();
   private codingHostTeardown: Promise<void> | null = null;
-  private readonly sessionHost: SessionHostName;
   private activeRestoreReady: Promise<void> | null = null;
 
   constructor() {
     assertMinimalEnvironment();
-    this.sessionHost = sessionHostFromEnvironment();
+    assertCodingAgentSessionHost();
     this.websocketUrl = requiredEnv("PI_RUNTIME_WS_URL");
     this.token = requiredEnv("PI_RUNTIME_TOKEN");
     delete runtimeProcess.PI_RUNTIME_TOKEN;
@@ -301,8 +301,6 @@ class PiTransportWorker {
   close(): void {
     if (this.closing) return;
     this.closing = true;
-    this.closeActiveTurnHost();
-    this.activeTurnHost = null;
     const codingTeardown = this.closeAllCodingHosts();
     this.activeRestoreReady = null;
     this.clearReconnectTimer();
@@ -401,8 +399,6 @@ class PiTransportWorker {
         void this.closeAllCodingHosts().then(() => this.finish(this.fatal ? 1 : 0));
         return;
       }
-      this.closeActiveTurnHost();
-      this.activeTurnHost = null;
       void this.closeAllCodingHosts();
       this.activeRestoreReady = null;
       status({ type: "disconnected", close_code: code });
@@ -430,7 +426,7 @@ class PiTransportWorker {
             this.safeProtocolFailure(new ProtocolError(`runtime frame direction is invalid: ${frame.type}`), "inbound");
             return;
           }
-          this.handleInboundFrame(frame);
+          this.handleCodingAgentFrame(frame);
         } catch (error) {
           this.safeProtocolFailure(error, "inbound");
           return;
@@ -439,119 +435,6 @@ class PiTransportWorker {
     } finally {
       this.processingInbound = false;
     }
-  }
-
-  private handleInboundFrame(frame: RuntimeFrame): void {
-    if (this.sessionHost === "coding-agent") {
-      this.handleCodingAgentFrame(frame);
-      return;
-    }
-    if (frame.type === "runtime.start_turn") {
-      if (this.activeTurnHost) {
-        status({ type: "rejected", code: "PI_RUNTIME_TURN_BUSY", retryable: false });
-        return;
-      }
-      const host = this.createCoreTurnHost(() => {
-        if (this.activeTurnHost === host) {
-          this.activeTurnHost = null;
-          this.activeRestoreReady = null;
-        }
-      });
-      this.activeTurnHost = host;
-      void host.start(frame).catch(() => {
-        status({ type: "rejected", code: this.sessionHost === "coding-agent" ? "PI_RUNTIME_CODING_AGENT_FAILED" : "PI_RUNTIME_TURN_FAILED", retryable: false });
-        if (this.activeTurnHost === host) this.activeTurnHost = null;
-      });
-      return;
-    }
-    if (frame.type === "runtime.restore") {
-      if (this.activeTurnHost) {
-        status({ type: "rejected", code: "PI_RUNTIME_TURN_BUSY", retryable: false });
-        return;
-      }
-      const host = this.createCoreTurnHost(() => {
-        if (this.activeTurnHost === host) {
-          this.activeTurnHost = null;
-          this.activeRestoreReady = null;
-        }
-      });
-      this.activeTurnHost = host;
-      const restoreReady = host.restore(frame);
-      this.activeRestoreReady = restoreReady;
-      void restoreReady.catch(() => {
-        status({ type: "rejected", code: this.sessionHost === "coding-agent" ? "PI_RUNTIME_CODING_AGENT_RESTORE_FAILED" : "PI_RUNTIME_RESTORE_FAILED", retryable: false });
-        if (this.activeTurnHost === host) {
-          this.activeTurnHost = null;
-          this.activeRestoreReady = null;
-        }
-      });
-      return;
-    }
-    if (frame.type === "runtime.cancel") {
-      if (!this.activeTurnHost) {
-        status({ type: "rejected", code: "PI_RUNTIME_TURN_NOT_ACTIVE", retryable: false });
-      } else {
-        try {
-          this.activeTurnHost.cancel(frame);
-        } catch (_error) {
-          status({ type: "rejected", code: "PI_RUNTIME_CANCELLATION_REJECTED", retryable: false });
-        }
-      }
-      return;
-    }
-    if (frame.type === "runtime.close_session") {
-      if (this.activeTurnHost) this.closeActiveTurnHost();
-      else status({ type: "rejected", code: "PI_RUNTIME_TURN_NOT_ACTIVE", retryable: false });
-      return;
-    }
-    if (frame.type === "runtime.resolve_approval") {
-      status({
-        type: "frame",
-        frame_type: frame.type,
-        frame_id: frame.frame_id,
-        session_id: frame.session_id,
-        operation_id: frame.operation_id,
-      });
-      return;
-    }
-    if (frame.type === "runtime.enqueue_steering" || frame.type === "runtime.enqueue_followup") {
-      const host = this.activeTurnHost;
-      if (!host) {
-        status({ type: "rejected", code: "PI_RUNTIME_TURN_NOT_ACTIVE", retryable: false });
-        return;
-      }
-      const ready = this.activeRestoreReady || Promise.resolve();
-      void ready.then(async () => { await host.enqueue(frame); }).catch(() => {
-        status({ type: "rejected", code: "PI_RUNTIME_INTERVENTION_REJECTED", retryable: false });
-      });
-      return;
-    }
-    if (frame.type === "runtime.navigate_tree" || frame.type === "runtime.compact") {
-      // Session-tree maintenance is native to the coding-agent host only.
-      status({ type: "rejected", code: "PI_RUNTIME_SESSION_HOST_UNSUPPORTED", retryable: false });
-      return;
-    }
-    if (
-      frame.type === "model.delta"
-      || frame.type === "model.completion"
-      || frame.type === "model.error"
-      || frame.type === "tool.result"
-      || frame.type === "tool.error"
-    ) {
-      const host = this.activeTurnHost;
-      if (host) {
-        const ready = this.activeRestoreReady || Promise.resolve();
-        void ready.then(async () => { await host.handleFrame(frame); }).catch(() => host.cancel());
-      }
-      return;
-    }
-    status({
-      type: "frame",
-      frame_type: frame.type,
-      frame_id: frame.frame_id,
-      session_id: frame.session_id,
-      operation_id: frame.operation_id,
-    });
   }
 
   private handleCodingAgentFrame(frame: RuntimeFrame): void {
@@ -740,6 +623,10 @@ class PiTransportWorker {
   private removeCodingHost(sessionId: string, host: CodingAgentHost): void {
     if (this.codingHosts.get(sessionId) !== host) return;
     this.codingHosts.delete(sessionId);
+    // The grant is session-scoped and issued for this host's lifetime: once
+    // the authoritative host identity is gone, the credential must go with
+    // it. A replacement host requires a fresh Python-issued model.grant.
+    this.modelGrants.delete(sessionId);
     if (this.activeCodingSessionId === sessionId) {
       this.activeCodingSessionId = null;
       this.activeRestoreReady = null;
@@ -751,6 +638,10 @@ class PiTransportWorker {
     if (this.codingHostTeardown) return this.codingHostTeardown;
     const hosts = [...this.codingHosts.entries()];
     this.codingHosts.clear();
+    // Release every grant before awaiting host shutdown so a disconnect,
+    // fatal failure, or worker close can never leave a usable credential in
+    // memory across a reconnect.
+    this.modelGrants.clear();
     this.activeCodingSessionId = null;
     this.activeRestoreReady = null;
     const teardown = Promise.all(hosts.map(async ([, host]) => {
@@ -761,22 +652,6 @@ class PiTransportWorker {
       if (this.codingHostTeardown === teardown) this.codingHostTeardown = null;
     });
     return teardown;
-  }
-
-  private createCoreTurnHost(onFinished: () => void): PiTurnHost {
-    return new PiTurnHost(this.sendFrame.bind(this), onFinished);
-  }
-
-  private closeActiveTurnHost(): void {
-    const host = this.activeTurnHost;
-    if (!host) return;
-    try {
-      host.cancel();
-    } catch (_error) {
-      // Worker shutdown/disconnect is already authoritative in Python.
-    }
-    this.activeTurnHost = null;
-    this.activeRestoreReady = null;
   }
 
   private flushOutbound(): void {

@@ -36,6 +36,104 @@ def _repository(tmp_path: Path) -> AgentRuntimeRepository:
     return AgentRuntimeRepository(db_path)
 
 
+def test_coding_workbench_events_have_versioned_exact_public_payloads() -> None:
+    from agent_runtime import workbench_projection  # noqa: PLC0415 - contract-first test
+
+    validator = getattr(workbench_projection, "validate_coding_workbench_event", None)
+    assert callable(validator), "the versioned Coding Workbench event validator is missing"
+
+    delta = validator(
+        "conversation.assistant.delta.v1",
+        {
+            "message_id": "message-1",
+            "turn_id": "turn-1",
+            "chunk_index": 0,
+            "text": "正在检查代码。",
+            "completed": False,
+        },
+    )
+    assert delta["text"] == "正在检查代码。"
+
+    plan = validator(
+        "workflow.plan.updated.v1",
+        {
+            "plan_id": "plan-1",
+            "steps": [
+                {"step_id": "step-1", "text": "Inspect", "status": "completed"},
+                {"step_id": "step-2", "text": "Implement", "status": "in_progress"},
+            ],
+        },
+    )
+    assert [step["status"] for step in plan["steps"]] == ["completed", "in_progress"]
+
+    with pytest.raises(Exception):
+        validator(
+            "conversation.assistant.delta.v1",
+            {
+                "message_id": "message-1",
+                "turn_id": "turn-1",
+                "chunk_index": 0,
+                "text": "visible",
+                "completed": False,
+                "reasoning": "private",
+            },
+        )
+    with pytest.raises(Exception):
+        validator(
+            "workflow.plan.updated.v1",
+            {
+                "plan_id": "plan-too-large",
+                "steps": [
+                    {"step_id": f"step-{index}", "text": "Bounded", "status": "pending"}
+                    for index in range(13)
+                ],
+            },
+        )
+    with pytest.raises(Exception):
+        validator(
+            "workflow.plan.updated.v1",
+            {
+                "plan_id": "plan-1",
+                "steps": [
+                    {"step_id": "step-1", "text": "A", "status": "in_progress"},
+                    {"step_id": "step-2", "text": "B", "status": "in_progress"},
+                ],
+            },
+        )
+
+
+def test_public_timeline_history_pages_backwards_without_a_second_store(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    for sequence in range(6):
+        repository.append_runtime_event(
+            session_id="session-1",
+            frame_id=f"history-frame-{sequence}",
+            operation_id="history-operation",
+            event_type="conversation.assistant.delta.v1",
+            payload={"sequence": sequence},
+            public_event={
+                "event_type": "conversation.assistant.delta.v1",
+                "message": "Assistant update",
+                "payload": {
+                    "message_id": "message-1",
+                    "turn_id": "turn-1",
+                    "chunk_index": sequence,
+                    "text": f"chunk-{sequence}",
+                    "completed": False,
+                },
+            },
+        )
+
+    pager = getattr(repository, "list_public_timeline_before", None)
+    assert callable(pager), "public-outbox history paging is missing"
+    page = pager("session-1", before_sequence=5, limit=2)
+
+    assert [item["sequence"] for item in page["items"]] == [3, 4]
+    assert page["before_sequence"] == 3
+    assert page["has_more"] is True
+    assert all(item["event_type"] == "conversation.assistant.delta.v1" for item in page["items"])
+
+
 def test_public_projection_is_versioned_exact_and_fail_closed() -> None:
     from agent_runtime.workbench_projection import (  # noqa: PLC0415 - TDD contract
         WORKBENCH_PROJECTION_SCHEMA_VERSION,

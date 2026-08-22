@@ -56,10 +56,9 @@ test('SDK probe proves model, tool, resource, and session boundaries through pub
   const { runSdkBoundaryProbe } = await loadProbe();
   const result = await runSdkBoundaryProbe();
 
-  assert.deepEqual(result.model.forbiddenReads, []);
-  assert.equal(result.model.receivedCredential, false);
-  assert.equal(result.model.brokerRequests, 1);
-  assert.equal(result.model.streamedText, 'broker response');
+  assert.equal(result.model.grantLeakedToSession, false);
+  assert.equal(result.model.modelRequests, 1);
+  assert.equal(result.model.streamedText, 'native gate response');
 
   assert.equal(result.tools.noToolsAll, true);
   assert.deepEqual(result.tools.exposedNames, ['gateway_read']);

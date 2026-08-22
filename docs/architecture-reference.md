@@ -216,7 +216,7 @@ client/src/
 │   ├── agentEvalApi.ts           # 本地 Agent 能力概览（不触发真实模型运行）
 │   └── StreamManager.ts          # 流式传输（chat stream 等可直接拼 API_BASE_URL，属允许例外）
 ├── store/                        # Zustand（appStore / chatStore / chatExperimentState）
-├── utils/                        # agentSessionStream、errorHandler、diffHunks 等
+├── utils/                        # errorHandler、diffHunks 等（Agent 流式状态走 agent.client.v2）
 ├── theme/                        # ThemeProvider + motion-tokens
 ├── styles/                       # 全局 CSS 与设计 token（唯一入口 styles/index.css）
 ├── types/
@@ -260,10 +260,10 @@ client/src/
 - RAG/context/memory/chat session 等在 lifespan shutdown 时 `close()` 释放资源
 - checkpoint metadata 原子写（tmp + fsync + replace）
 
-**8. SSE 进度流式传输**
-- 训练进度：`GET /training/progress/stream`
-- Agent Session 事件：`GET /agent-sessions/{id}/events/stream`
-- 前端 EventSource 消费，断线退避重连（`utils/agentSessionStream.ts`）
+**8. 领域流式传输**
+- 训练进度：`GET /training/progress/stream`（仍使用 SSE）
+- Pi Build Agent 状态：`agent.client.v2` 认证 WebSocket，快照/批次/ACK/resync 由 Workbench 控制器处理
+- Agent Session SSE 与前端 `agentSessionStream.ts` 已在 Task 17 移除；Training/Evaluation SSE 不受影响
 
 **9. 检查点恢复**
 - 训练：`POST /training/resume/{task_id}/{checkpoint}`
@@ -284,11 +284,11 @@ client/src/
 **14. 三层记忆系统**
 - 短期（Attention Context）/ 中期（Episodic）/ 长期（Semantic）
 
-**15. Agent Session 生命周期 + SSE**
+**15. Agent Session 生命周期 + public WebSocket projection**
 - 门面：`agent_session.service.AgentSessionService`；实现拆分在 `agent_session/services/*`
 - `POST /agent-sessions` 创建，`POST /agent-sessions/{id}/prompt` 触发 background 任务
-- `GET /agent-sessions/{id}/events/stream` 通过 SSE 推送 part / status / done
-- SSE 端点必须关闭代理缓冲并维持心跳；前端连接逻辑集中在 `client/src/utils/agentSessionStream.ts`
+- Pi Build 的 part/status/done 投影通过 `agent.client.v2` WebSocket 推送；历史事件仍可经 REST 查询
+- Training/Evaluation SSE 端点必须关闭代理缓冲并维持心跳；Agent Workbench 不创建 EventSource
 - 终态：`completed/failed/interrupted/needs_manual_review/waiting_approval/waiting_permission`
 
 **16. 审批门控（DeepAgents interrupt 包装）**
@@ -364,7 +364,7 @@ client/src/
 
 **24. 前端 API 客户端收敛（阶段 4）**
 - REST：页面/组件禁止新增散落 `fetch()`；统一走 `client/src/services/*`（`api.ts` 或领域 `*Api.ts`）
-- 流式/SSE：允许通过 `API_BASE_URL` + `EventSource`/`StreamManager`/`agentSessionStream` 拼 URL（非 REST CRUD）
+- 流式：Pi Build 仅使用 `agent.client.v2` WebSocket；Training/Evaluation 等非-Agent 领域可按各自契约使用 SSE
 - 错误信息优先 `extractApiErrorMessage` / `getApiErrorMessage`；非 2xx 由 Axios 拦截抛错
 - 完成记录：`docs/history/phase4-completion-2026-07-09.md`
 
@@ -397,7 +397,7 @@ client/src/
 
 **Agent（横跨 GA/Beta，核心运行时）**
 - 兼容意图分类：`POST /chat-agent/intent`（当前生产前端不依赖）
-- Agent Session：`/agent-sessions`、`/agent-sessions/{id}/prompt`、`/agent-sessions/{id}/events/stream`、`/agent-sessions/{id}/workspace`
+- Agent Session：`/agent-sessions`、`/agent-sessions/{id}/prompt`、`/agent-sessions/{id}/workspace`；实时 Pi Build 投影由 `agent.client.v2` WebSocket 提供
 - 前端诊断：`POST /agent-sessions/diagnostics/batch`；管理员摘要 `GET /agent-sessions/diagnostics/summary`
 - 权限审批：`/agent-permissions/{id}/approve|reject`
 - 动作审批：`/agent-actions/{id}/approve|reject|execute`

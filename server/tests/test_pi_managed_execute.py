@@ -125,6 +125,14 @@ async def test_execute_is_projected_only_through_the_managed_boundary_and_requir
     assert len(dispatches) == 1
     assert command not in json.dumps(dispatches, ensure_ascii=False)
     assert str(tmp_path) not in json.dumps(dispatches, ensure_ascii=False)
+    public = repository.list_public_outbox("session-1")
+    assert [item["event_type"] for item in public] == [
+        "command.started.v1",
+        "command.completed.v1",
+    ]
+    assert public[-1]["payload"]["exit_code"] == 0
+    assert "inspect_command.py" in public[0]["payload"]["command"]
+    assert str(tmp_path) not in json.dumps(public, ensure_ascii=False)
 
 
 @pytest.mark.asyncio

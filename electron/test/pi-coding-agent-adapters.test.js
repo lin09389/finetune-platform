@@ -7,12 +7,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const test = require('node:test');
 
-const { createPiSessionRunner } = require('../pi-runtime/dist/session-runner');
+const { createNativeModelRuntime } = require('../pi-runtime/dist/native-model-runtime');
+const { fakeAssistantStream, testGrantFor } = require('./pi-native-model-helpers');
 const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
-const {
-  PlatformModelRuntime,
-  createPlatformModelRuntime,
-} = require('../pi-runtime/dist/platform-model-runtime');
 const { PlatformToolOperations } = require('../pi-runtime/dist/platform-tool-operations');
 const {
   PlatformResourceLoader,
@@ -68,11 +65,6 @@ const MODEL_FACT = {
   maxTokens: 512,
 };
 
-const CONTEXT = {
-  systemPrompt: 'platform system prompt',
-  messages: [{ role: 'user', content: 'hello', timestamp: 1 }],
-  tools: [],
-};
 
 function wireFrame(type, sequence, correlationId, operationId, payload, sessionId = 'session-1') {
   return decodeFrame(encodeFrame({
@@ -122,100 +114,19 @@ async function listFiles(root) {
   return result;
 }
 
-test('platform model runtime exposes only the persisted Python model and strips provider credentials', () => {
-  let captured;
-  const runtime = createPlatformModelRuntime({
-    fact: MODEL_FACT,
-    streamFn: (model, context, options) => {
-      captured = { model, context, options };
-      return { adapterStream: true };
-    },
-  });
-
-  assert.equal(runtime.model.provider, MODEL_FACT.provider);
-  assert.equal(runtime.model.id, MODEL_FACT.modelId);
-  assert.equal(runtime.model.api, MODEL_FACT.api);
-  assert.deepEqual(runtime.getModels().map((model) => `${model.provider}:${model.id}`), [
-    `${MODEL_FACT.provider}:${MODEL_FACT.modelId}`,
-  ]);
-  assert.equal(runtime.modelRef, 'server-authoritative-model');
-  assert.deepEqual(runtime.getProviders(), []);
-
-  const stream = runtime.streamSimple(runtime.model, CONTEXT, {
-    apiKey: SECRET,
-    headers: { authorization: `Bearer ${SECRET}` },
-    env: { MODEL_API_KEY: SECRET },
-  });
-  assert.deepEqual(stream, { adapterStream: true });
-  assert.equal(captured.model, runtime.model);
-  assert.equal(captured.context, CONTEXT);
-  assert.deepEqual(captured.options, {});
-  assert.doesNotMatch(JSON.stringify(runtime), new RegExp(SECRET));
-  return runtime.getAuth(MODEL_FACT.provider).then((auth) => {
-    assert.deepEqual(auth, { auth: { headers: {} }, source: 'python-broker' });
-    assert.doesNotMatch(JSON.stringify(auth), /api[_-]?key|authorization|env|secret/i);
-  });
-});
-
-test('platform model uses the opaque model reference at the Python broker seam', async () => {
-  const sent = [];
-  const runner = createPiSessionRunner({
-    sessionId: 'session-1',
-    operationId: 'operation-1',
-    turnId: 'turn-1',
-    modelRef: 'server-authoritative-model',
-    sendFrame: (frame) => { sent.push(frame); },
-  });
-  const runtime = new PlatformModelRuntime({ fact: MODEL_FACT, streamFn: runner.streamFn });
-  await runtime.streamSimple(runtime.model, CONTEXT, {});
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].type, 'model.sample');
-  assert.equal(sent[0].payload.request.model_ref, 'server-authoritative-model');
-  assert.equal(sent[0].payload.request.model_ref.includes(MODEL_FACT.provider), false);
-});
-
 test('published AgentSession composes with all four platform adapters without enabling local tools', async () => {
   const sdk = await import('@earendil-works/pi-coding-agent');
   const root = await mkdtemp(path.join(tmpdir(), 'pi-adapter-composition-'));
   try {
-    const sent = [];
     const journal = [];
     const snapshots = [];
-    let runner;
-    runner = createPiSessionRunner({
-      sessionId: 'session-compose',
-      operationId: 'operation-compose',
-      turnId: 'turn-compose',
-      modelRef: 'server-authoritative-model',
-      sendFrame: (frame) => {
-        sent.push(frame);
-        if (frame.type !== 'model.sample') return;
-        const request = frame.payload.request;
-        runner.handleFrame(wireFrame('model.completion', request.sequence + 1, request.request_id, request.operation_id, {
-          completion: {
-            contract_kind: 'result',
-            request_id: request.request_id,
-            operation_id: request.operation_id,
-            session_id: 'session-compose',
-            stop_reason: 'stop',
-            assistant_message: {
-              role: 'assistant',
-              content: [{ type: 'text', text: 'broker response' }],
-            },
-            usage: {
-              prompt_tokens: 1,
-              completion_tokens: 2,
-              total_tokens: 3,
-              cache_read_tokens: 0,
-              cache_write_tokens: 0,
-              reasoning_tokens: 0,
-            },
-            completed_at: NOW,
-          },
-        }, 'session-compose'));
+    const modelRequests = [];
+    const handle = await createNativeModelRuntime(testGrantFor(MODEL_FACT), {
+      streamSimple: (model, context, options) => {
+        modelRequests.push({ model, context, options });
+        return fakeAssistantStream(model, { text: 'native adapter response' }, options);
       },
     });
-    const modelRuntime = createPlatformModelRuntime({ fact: MODEL_FACT, streamFn: runner.streamFn });
     const resourceLoader = new PlatformResourceLoader({ workspaceRoot: root, platformRoot: root, resources: [] });
     await resourceLoader.reload();
     const toolOperations = new PlatformToolOperations({
@@ -238,25 +149,27 @@ test('published AgentSession composes with all four platform adapters without en
       services: {
         cwd: root,
         agentDir: root,
-        modelRuntime,
+        modelRuntime: handle.runtime,
         settingsManager: sdk.SettingsManager.inMemory(),
         resourceLoader,
         diagnostics: [],
       },
       sessionManager: store.sessionManager,
-      model: modelRuntime.model,
+      model: handle.model,
       noTools: 'all',
       tools: ['workspace.read_file'],
       customTools: toolOperations.getToolDefinitions(),
     });
     assert.deepEqual(result.session.getActiveToolNames(), ['workspace.read_file']);
     await result.session.prompt('hello');
-    assert.equal(sent.filter((frame) => frame.type === 'model.sample').length, 1);
-    assert.equal(sent.find((frame) => frame.type === 'model.sample').payload.request.model_ref, 'server-authoritative-model');
+    assert.equal(modelRequests.length, 1, 'the turn must reach the model exactly once through the native runtime');
+    assert.equal(`${modelRequests[0].model.provider}:${modelRequests[0].model.id}`, `${MODEL_FACT.provider}:${MODEL_FACT.modelId}`);
     assert.equal(result.session.sessionManager.getSessionFile(), undefined);
     const messageEntries = journal.filter((entry) => entry.type === 'message');
     assert.ok(messageEntries.length >= 2);
     assert.deepEqual(messageEntries.slice(-2).map((entry) => entry.message.role), ['user', 'assistant']);
+    assert.match(JSON.stringify(messageEntries.at(-1).message.content), /native adapter response/);
+    assert.doesNotMatch(JSON.stringify(journal), /test-grant-secret/, 'the grant credential must never reach the session journal');
     assertNoForbiddenSessionKeys(journal);
     const candidate = await store.snapshot();
     assert.equal(snapshots.length, 1);

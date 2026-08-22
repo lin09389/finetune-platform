@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import uuid
@@ -26,9 +27,18 @@ from starlette.websockets import WebSocketDisconnect
 from core.config import settings
 
 from .contracts import RuntimeCapabilities, RuntimeIdentity
-from .model_broker import ModelBroker
-from .pi_provider import PiRuntimeProvider, PiRuntimeSelectionError, set_default_pi_runtime_provider
-from .protocol import MAX_CONTROL_FRAME_BYTES, FrameType, ProtocolError, RuntimeFrame, decode_frame
+from .pi_provider import (
+    PiRuntimeProvider,
+    PiRuntimeSelectionError,
+    set_default_pi_runtime_provider,
+)
+from .protocol import (
+    MAX_CONTROL_FRAME_BYTES,
+    FrameType,
+    ProtocolError,
+    RuntimeFrame,
+    decode_frame,
+)
 from .repository import AgentRuntimeRepository
 from .worker_registry import (
     PI_RUNTIME_VERSION,
@@ -40,9 +50,13 @@ from .worker_registry import (
     WorkerTokenError,
 )
 
+logger = logging.getLogger(__name__)
+
 BOOTSTRAP_PATH: Final[str] = "/internal/agent-runtime/bootstrap"
 STATUS_PATH: Final[str] = "/internal/agent-runtime/status"
-WEBSOCKET_PATH_TEMPLATE: Final[str] = "/internal/agent-runtime/ws/{runtime_instance_id}/{process_binding_id}"
+WEBSOCKET_PATH_TEMPLATE: Final[
+    str
+] = "/internal/agent-runtime/ws/{runtime_instance_id}/{process_binding_id}"
 HANDSHAKE_SCHEMA_VERSION: Final[str] = "agent.pi.runtime.handshake.v1"
 BOOTSTRAP_SCHEMA_VERSION: Final[str] = "agent.pi.runtime.bootstrap.v1"
 
@@ -154,7 +168,9 @@ class RuntimeBootstrapRequest(_StrictDTO):
         _reject_secret_keys(value)
         _exact_keys(value, _BOOTSTRAP_FIELDS, label="bootstrap")
         if isinstance(value, Mapping):
-            _exact_keys(value.get("capabilities"), _CAPABILITY_FIELDS, label="capabilities")
+            _exact_keys(
+                value.get("capabilities"), _CAPABILITY_FIELDS, label="capabilities"
+            )
         return value
 
     @model_validator(mode="after")
@@ -178,8 +194,12 @@ class RuntimeHandshake(_StrictDTO):
         _reject_secret_keys(value)
         _exact_keys(value, _HANDSHAKE_FIELDS, label="handshake")
         if isinstance(value, Mapping):
-            _exact_keys(value.get("runtime"), _IDENTITY_FIELDS, label="runtime identity")
-            _exact_keys(value.get("capabilities"), _CAPABILITY_FIELDS, label="capabilities")
+            _exact_keys(
+                value.get("runtime"), _IDENTITY_FIELDS, label="runtime identity"
+            )
+            _exact_keys(
+                value.get("capabilities"), _CAPABILITY_FIELDS, label="capabilities"
+            )
         return value
 
 
@@ -192,7 +212,7 @@ class RuntimeBootstrapResponse(_StrictDTO):
     protocol_version: Literal["agent.pi.runtime.v1"]
     websocket_url: str
     websocket_path: str
-    session_host: Literal["core", "coding-agent"]
+    session_host: Literal["coding-agent"]
     token: str = Field(repr=False, min_length=32)
 
 
@@ -244,7 +264,9 @@ def _reject_response(status_code: int, message: str) -> JSONResponse:
 
 async def _close(websocket: WebSocket, code: int) -> None:
     with suppress(Exception):
-        await websocket.close(code=code, reason=_CLOSE_REASONS.get(code, "runtime connection rejected"))
+        await websocket.close(
+            code=code, reason=_CLOSE_REASONS.get(code, "runtime connection rejected")
+        )
 
 
 def _websocket_url(request: Request, path: str) -> str:
@@ -287,7 +309,6 @@ def register_runtime_routes(
     *,
     registry: WorkerRegistry | None = None,
     internal_service_key: str | None = None,
-    model_broker: ModelBroker | None = None,
     runtime_provider: PiRuntimeProvider | None = None,
 ) -> WorkerRegistry:
     """Install private runtime routes and return the app-owned live registry."""
@@ -295,12 +316,10 @@ def register_runtime_routes(
     live_registry = registry or WorkerRegistry(
         repository=AgentRuntimeRepository(auto_migrate=False),
     )
-    runtime_repository = live_registry.repository or AgentRuntimeRepository(auto_migrate=False)
-    live_registry.repository = runtime_repository
-    live_model_broker = model_broker or ModelBroker(
-        repository=runtime_repository,
-        worker_registry=live_registry,
+    runtime_repository = live_registry.repository or AgentRuntimeRepository(
+        auto_migrate=False
     )
+    live_registry.repository = runtime_repository
     outbox_consumer_id = f"pi-runtime-{uuid.uuid4().hex}"
 
     def _broadcast_committed(session_id: str) -> int:
@@ -323,7 +342,6 @@ def register_runtime_routes(
         registry=live_registry,
         repository=runtime_repository,
         event_broadcast=_broadcast_committed,
-        model_broker=live_model_broker,
     )
     set_default_pi_runtime_provider(live_runtime_provider)
     expected_key = _configured_internal_key(internal_service_key)
@@ -352,7 +370,14 @@ def register_runtime_routes(
             )
         except WorkerIdentityConflict:
             return _reject_response(409, "runtime bootstrap identity conflict")
-        except (PiRuntimeSelectionError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError, WorkerNotReadyError) as exc:
+        except (
+            PiRuntimeSelectionError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValidationError,
+            ValueError,
+            WorkerNotReadyError,
+        ) as exc:
             del exc
             return _reject_response(400, "invalid runtime bootstrap request")
         path = WEBSOCKET_PATH_TEMPLATE.format(
@@ -419,7 +444,6 @@ def register_runtime_routes(
 
         await websocket.accept()
         registration = None
-        model_tasks: set[asyncio.Task[None]] = set()
         runtime_tasks: set[asyncio.Task[None]] = set()
         runtime_frame_lock = asyncio.Lock()
         try:
@@ -440,7 +464,12 @@ def register_runtime_routes(
                 handshake = RuntimeHandshake.model_validate(
                     json.loads(raw_handshake.decode("utf-8"))
                 )
-            except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError):
+            except (
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValidationError,
+                ValueError,
+            ):
                 await _close(websocket, CLOSE_PROTOCOL_ERROR)
                 return
             if (
@@ -483,8 +512,12 @@ def register_runtime_routes(
             except Exception:  # noqa: BLE001 - private transport fails closed
                 await _close(websocket, CLOSE_NOT_READY)
                 return
-            await live_runtime_provider.replay_pending_interventions(runtime_instance_id)
-            outbound_task = asyncio.create_task(_outbound_pump(websocket, registration, live_registry))
+            await live_runtime_provider.replay_pending_interventions(
+                runtime_instance_id
+            )
+            outbound_task = asyncio.create_task(
+                _outbound_pump(websocket, registration, live_registry)
+            )
             try:
                 while True:
                     message = await websocket.receive()
@@ -496,29 +529,36 @@ def register_runtime_routes(
                             await _close(websocket, CLOSE_TOO_LARGE)
                             break
                         incoming = decode_frame(raw)
+                        if incoming.type is FrameType.MODEL_SAMPLE:
+                            # The Python-authoritative model broker was the
+                            # only model.sample owner and has been removed
+                            # (Phase B3): coding-agent hosts run native model
+                            # providers from session grants. A frame with no
+                            # production owner fails closed instead of being
+                            # executed or silently ignored.
+                            logger.warning(
+                                "runtime frame rejected: model.sample has no production owner "
+                                "(runtime_instance_id=%s, frame_id=%s)",
+                                runtime_instance_id,
+                                getattr(incoming, "frame_id", "?"),
+                            )
+                            await _close(websocket, CLOSE_PROTOCOL_ERROR)
+                            break
                         live_registry.enqueue_inbound(
                             runtime_instance_id,
                             raw,
                             connection_id=registration.connection_id,
                             deliver_to_application=incoming.type
-                            not in {FrameType.MODEL_SAMPLE, FrameType.TOOL_INVOKE, *(_LIFECYCLE_TYPES)},
+                            not in {FrameType.TOOL_INVOKE, *(_LIFECYCLE_TYPES)},
                         )
-                        if incoming.type is FrameType.MODEL_SAMPLE:
-                            task = asyncio.create_task(
-                                live_model_broker.handle_model_sample(
-                                    incoming,
-                                    runtime_instance_id=runtime_instance_id,
-                                )
-                            )
-                            model_tasks.add(task)
-                            def _finish_model_task(done_task: asyncio.Task[None]) -> None:
-                                model_tasks.discard(done_task)
-                                with suppress(asyncio.CancelledError, Exception):
-                                    done_task.result()
+                        if (
+                            incoming.type is FrameType.TOOL_INVOKE
+                            or incoming.type in _LIFECYCLE_TYPES
+                        ):
 
-                            task.add_done_callback(_finish_model_task)
-                        elif incoming.type is FrameType.TOOL_INVOKE or incoming.type in _LIFECYCLE_TYPES:
-                            async def _handle_runtime_frame(frame: RuntimeFrame = incoming) -> None:
+                            async def _handle_runtime_frame(
+                                frame: RuntimeFrame = incoming,
+                            ) -> None:
                                 async with runtime_frame_lock:
                                     await live_runtime_provider.handle_frame(
                                         frame,
@@ -528,7 +568,9 @@ def register_runtime_routes(
                             task = asyncio.create_task(_handle_runtime_frame())
                             runtime_tasks.add(task)
 
-                            def _finish_runtime_task(done_task: asyncio.Task[None]) -> None:
+                            def _finish_runtime_task(
+                                done_task: asyncio.Task[None],
+                            ) -> None:
                                 runtime_tasks.discard(done_task)
                                 with suppress(asyncio.CancelledError, Exception):
                                     done_task.result()
@@ -550,24 +592,23 @@ def register_runtime_routes(
                 outbound_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await outbound_task
-                for task in model_tasks:
-                    task.cancel()
-                if model_tasks:
-                    await asyncio.gather(*model_tasks, return_exceptions=True)
                 for task in runtime_tasks:
                     task.cancel()
                 if runtime_tasks:
                     await asyncio.gather(*runtime_tasks, return_exceptions=True)
-                await live_runtime_provider.handle_worker_disconnect(runtime_instance_id)
+                await live_runtime_provider.handle_worker_disconnect(
+                    runtime_instance_id
+                )
         except WebSocketDisconnect:
             pass
         finally:
             if registration is not None:
-                live_registry.disconnect(runtime_instance_id, registration.connection_id)
+                live_registry.disconnect(
+                    runtime_instance_id, registration.connection_id
+                )
 
     app.include_router(router)
     app.state.pi_worker_registry = live_registry
-    app.state.pi_model_broker = live_model_broker
     app.state.pi_runtime_provider = live_runtime_provider
     app.state.pi_runtime_bootstrap_path = BOOTSTRAP_PATH
     app.state.pi_runtime_websocket_path_template = WEBSOCKET_PATH_TEMPLATE

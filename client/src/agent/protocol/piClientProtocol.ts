@@ -145,6 +145,18 @@ const FRAME_TYPES = new Set<PiClientFrameType>([
   'server.terminal',
 ]);
 const COMMAND_KINDS = new Set<string>(PI_CLIENT_COMMAND_KINDS);
+export const CODING_WORKBENCH_EVENT_TYPES = new Set([
+  'conversation.user.recorded.v1',
+  'conversation.assistant.delta.v1',
+  'conversation.assistant.completed.v1',
+  'conversation.turn.completed.v1',
+  'workflow.plan.updated.v1',
+  'command.started.v1',
+  'command.completed.v1',
+  'test.completed.v1',
+  'workspace.diff.changed.v1',
+  'workspace.git.changed.v1',
+]);
 const ID = /^[A-Za-z0-9._:-]{1,200}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/;
@@ -298,6 +310,72 @@ function publicSafeJson(value: unknown): void {
   safeJson(value);
 }
 
+export function decodeCodingWorkbenchEvent(
+  eventType: string,
+  value: unknown,
+): { type: string; payload: Record<string, unknown> } {
+  if (!CODING_WORKBENCH_EVENT_TYPES.has(eventType)) fail();
+  const payload = object(value);
+  publicSafeJson(payload);
+
+  if (eventType === 'conversation.user.recorded.v1') {
+    exact(payload, ['message_id', 'turn_id', 'text']);
+    id(payload.message_id); id(payload.turn_id); boundedText(payload.text, 10_000);
+  } else if (eventType === 'conversation.assistant.delta.v1') {
+    exact(payload, ['message_id', 'turn_id', 'chunk_index', 'text', 'completed']);
+    id(payload.message_id); id(payload.turn_id); sequence(payload.chunk_index);
+    boundedText(payload.text, 10_000);
+    if (payload.completed !== false) fail();
+  } else if (eventType === 'conversation.assistant.completed.v1') {
+    exact(payload, ['message_id', 'turn_id', 'chunk_count']);
+    id(payload.message_id); id(payload.turn_id); sequence(payload.chunk_count);
+  } else if (eventType === 'conversation.turn.completed.v1') {
+    exact(payload, ['turn_id', 'final_message_id']);
+    id(payload.turn_id); id(payload.final_message_id);
+  } else if (eventType === 'workflow.plan.updated.v1') {
+    exact(payload, ['plan_id', 'steps']); id(payload.plan_id);
+    if (!Array.isArray(payload.steps) || payload.steps.length > 12) fail();
+    let active = 0;
+    payload.steps.forEach((raw) => {
+      const step = object(raw); exact(step, ['step_id', 'text', 'status']);
+      id(step.step_id); boundedText(step.text, 10_000);
+      if (!['pending', 'in_progress', 'completed'].includes(String(step.status))) fail();
+      if (step.status === 'in_progress') active += 1;
+    });
+    if (active > 1) fail();
+  } else if (eventType === 'command.started.v1' || eventType === 'command.completed.v1') {
+    exact(
+      payload,
+      eventType === 'command.completed.v1'
+        ? ['command_id', 'command', 'cwd_label', 'exit_code', 'duration_ms']
+        : ['command_id', 'command', 'cwd_label'],
+    );
+    id(payload.command_id); boundedText(payload.command, 10_000); boundedText(payload.cwd_label, 500);
+    if (eventType === 'command.completed.v1') {
+      sequence(payload.exit_code); sequence(payload.duration_ms);
+    }
+  } else if (eventType === 'test.completed.v1') {
+    exact(payload, ['test_id', 'label', 'status', 'duration_ms', 'summary']);
+    id(payload.test_id); boundedText(payload.label, 10_000); sequence(payload.duration_ms);
+    boundedText(payload.summary, 10_000);
+    if (!['passed', 'failed', 'skipped'].includes(String(payload.status))) fail();
+  } else if (eventType === 'workspace.diff.changed.v1') {
+    exact(payload, ['revision', 'files', 'truncated']); id(payload.revision);
+    if (typeof payload.truncated !== 'boolean' || !Array.isArray(payload.files) || payload.files.length > 500) fail();
+    payload.files.forEach((raw) => {
+      const file = object(raw); exact(file, ['path', 'status', 'additions', 'deletions']);
+      boundedText(file.path, 1_000); sequence(file.additions); sequence(file.deletions);
+      if (!['added', 'modified', 'deleted', 'renamed', 'untracked'].includes(String(file.status))) fail();
+    });
+  } else {
+    exact(payload, ['branch', 'ahead', 'behind', 'dirty']); boundedText(payload.branch, 500);
+    sequence(payload.ahead); sequence(payload.behind);
+    if (typeof payload.dirty !== 'boolean') fail();
+  }
+  if (jsonBytes(payload) > MAX_PI_WORKBENCH_TIMELINE_PAYLOAD_BYTES) fail();
+  return { type: eventType, payload };
+}
+
 function jsonBytes(value: unknown): number {
   let encoded: string;
   try {
@@ -350,6 +428,9 @@ function workbenchProjection(value: unknown): void {
     sequence(item.sequence); sequence(item.projection_sequence); digest(item.payload_digest);
     boundedText(item.event_type, 200); boundedText(item.message, 10_000);
     object(item.payload); publicSafeJson(item.payload);
+    if (CODING_WORKBENCH_EVENT_TYPES.has(String(item.event_type))) {
+      decodeCodingWorkbenchEvent(String(item.event_type), item.payload);
+    }
     if (jsonBytes(item.payload) > MAX_PI_WORKBENCH_TIMELINE_PAYLOAD_BYTES) fail();
     if (item.sequence <= priorSequence || item.sequence > cursor || item.projection_sequence !== item.sequence) fail();
     priorSequence = item.sequence as number;
@@ -414,6 +495,9 @@ function validatePayload(type: PiClientFrameType, raw: unknown, sessionId: strin
       boundedText(event.event_type, 200);
       if (typeof event.message !== 'string' || new TextEncoder().encode(event.message).byteLength > 10_000) fail();
       object(event.payload); publicSafeJson(event.payload);
+      if (CODING_WORKBENCH_EVENT_TYPES.has(String(event.event_type))) {
+        decodeCodingWorkbenchEvent(String(event.event_type), event.payload);
+      }
       if (jsonBytes(event.payload) > MAX_PI_WORKBENCH_TIMELINE_PAYLOAD_BYTES) fail();
       if (event.sequence !== (payload.from_sequence as number) + index) fail();
     });

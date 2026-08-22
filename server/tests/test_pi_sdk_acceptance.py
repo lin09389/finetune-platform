@@ -38,7 +38,6 @@ from agent_runtime.pi_provider import (
 )
 from agent_runtime.protocol import (
     FrameType,
-    LifecyclePayload,
     ModelGrantFrame,
     TurnCompletedFrame,
     TurnFailedFrame,
@@ -113,7 +112,9 @@ class _SdkHostHarness:
     ) -> None:
         self.workspace = tmp_path / "workspace"
         self.workspace.mkdir()
-        (self.workspace / "AGENTS.md").write_text("# trusted context\n", encoding="utf-8")
+        (self.workspace / "AGENTS.md").write_text(
+            "# trusted context\n", encoding="utf-8"
+        )
         db_path = str(tmp_path / "pi-sdk-acceptance.db")
         sessions = AgentSessionRepository(db_path)
         # One supervised worker process per session: the durable runtime
@@ -201,7 +202,9 @@ class _SdkHostHarness:
         assert start_frame.type is FrameType.RUNTIME_START_TURN
         return handle
 
-    async def start_expect_grant_failure(self, prompt: str, *, session_id: str = "session-1"):
+    async def start_expect_grant_failure(
+        self, prompt: str, *, session_id: str = "session-1"
+    ):
         with pytest.raises(PiRuntimeSelectionError):
             await self.provider.start_turn(session_id, prompt)
         assert self.drain_worker_frames(runtime=self.session_runtimes[session_id]) == []
@@ -229,10 +232,13 @@ class _SdkHostHarness:
         runtime: str = "runtime-1",
         sequence: int = 0,
         detail: str | None = None,
+        final_message_id: str | None = None,
     ) -> None:
         payload: dict[str, object] = {"turn_id": handle.turn_id}
         if detail is not None:
             payload["detail"] = detail
+        if final_message_id is not None:
+            payload["final_message_id"] = final_message_id
         await self.provider.handle_frame(
             frame_type(
                 frame_id=f"{frame_type.__name__}-{sequence}-{session_id}",
@@ -247,8 +253,16 @@ class _SdkHostHarness:
         )
 
     async def complete_turn(self, handle, *, session_id: str = "session-1") -> None:
-        await self.lifecycle(TurnStartedFrame, handle, session_id=session_id, sequence=0)
-        await self.lifecycle(TurnCompletedFrame, handle, session_id=session_id, sequence=1)
+        await self.lifecycle(
+            TurnStartedFrame, handle, session_id=session_id, sequence=0
+        )
+        await self.lifecycle(
+            TurnCompletedFrame,
+            handle,
+            session_id=session_id,
+            sequence=1,
+            final_message_id=f"{session_id}-final-message",
+        )
 
     async def invoke_tool(
         self,
@@ -374,7 +388,9 @@ def _harness(tmp_path: Path, **kwargs) -> _SdkHostHarness:
     return _SdkHostHarness(tmp_path, **kwargs)
 
 
-async def test_model_grant_precedes_start_and_stays_out_of_journal(tmp_path: Path) -> None:
+async def test_model_grant_precedes_start_and_stays_out_of_journal(
+    tmp_path: Path,
+) -> None:
     harness = _harness(tmp_path)
     handle = await harness.start("grant hygiene probe")
 
@@ -386,7 +402,9 @@ async def test_model_grant_precedes_start_and_stays_out_of_journal(tmp_path: Pat
     assert grant.api_key == ACCEPTANCE_GRANT_SECRET
 
     # The secret-free adapter facts marker stays the journaled identity.
-    marker = harness.session_repository.get_session("session-1")["metadata"]["pi_adapter_facts"]
+    marker = harness.session_repository.get_session("session-1")["metadata"][
+        "pi_adapter_facts"
+    ]
     assert "api_key" not in str(marker)
     for row in harness.repository.list_journal("session-1"):
         assert ACCEPTANCE_GRANT_SECRET not in str(row)
@@ -422,7 +440,9 @@ async def test_model_grant_local_provider_uses_inference_service(
 
     monkeypatch.setattr(settings, "inference_execution_mode", "service")
     monkeypatch.setattr(settings, "inference_service_url", "http://127.0.0.1:8020")
-    monkeypatch.setattr(settings, "inference_internal_api_key", "local-inference-test-key")
+    monkeypatch.setattr(
+        settings, "inference_internal_api_key", "local-inference-test-key"
+    )
     harness = _harness(tmp_path, provider="local")
     await harness.start("local model turn")
     grant = harness.last_grant.payload.grant
@@ -509,7 +529,9 @@ async def test_no_tool_turn_completes_with_zero_tools(tmp_path: Path) -> None:
     assert handle.tools == ()
 
     await harness.lifecycle(TurnStartedFrame, handle, sequence=0)
-    await harness.lifecycle(TurnCompletedFrame, handle, sequence=1)
+    await harness.lifecycle(
+        TurnCompletedFrame, handle, sequence=1, final_message_id="final-message-1"
+    )
 
     assert [event["event_type"] for event in harness.journal()] == [
         "runtime.command.accepted",
@@ -519,8 +541,8 @@ async def test_no_tool_turn_completes_with_zero_tools(tmp_path: Path) -> None:
     assert [event["sequence"] for event in harness.journal()] == [0, 1, 2]
     assert harness.session_repository.get_session("session-1")["status"] == "completed"
     public_types = harness.public_event_types()
-    assert public_types[0] == "turn.started"
-    assert public_types[-1] == "turn.completed"
+    assert public_types[0] == "conversation.user.recorded.v1"
+    assert public_types[-1] == "conversation.turn.completed.v1"
     assert all(
         event_type not in {"tool.started", "tool.completed", "permission_asked"}
         for event_type in public_types
@@ -529,7 +551,9 @@ async def test_no_tool_turn_completes_with_zero_tools(tmp_path: Path) -> None:
 
 async def test_read_turn_returns_content_through_gateway(tmp_path: Path) -> None:
     harness = _harness(tmp_path, allowed_tools=("workspace.read_file",))
-    (harness.workspace / "notes.md").write_text("sdk acceptance read\n", encoding="utf-8")
+    (harness.workspace / "notes.md").write_text(
+        "sdk acceptance read\n", encoding="utf-8"
+    )
     handle = await harness.start("read notes.md")
     await harness.lifecycle(TurnStartedFrame, handle, sequence=0)
 
@@ -547,18 +571,22 @@ async def test_read_turn_returns_content_through_gateway(tmp_path: Path) -> None
     assert "sdk acceptance read" in str(result_frame.payload.result.output)
     assert harness.repository.get_invocation("inv-read-1")["status"] == "success"
 
-    await harness.lifecycle(TurnCompletedFrame, handle, sequence=3)
+    await harness.lifecycle(
+        TurnCompletedFrame, handle, sequence=3, final_message_id="final-message-3"
+    )
     public_types = harness.public_event_types()
     assert "tool.started" in public_types
     assert "tool.completed" in public_types
-    assert "turn.completed" in public_types
+    assert "conversation.turn.completed.v1" in public_types
 
 
 async def test_large_read_returns_result_reference_not_inline(tmp_path: Path) -> None:
     harness = _harness(
         tmp_path, allowed_tools=("workspace.read_file", "workspace.read_result")
     )
-    (harness.workspace / "large.txt").write_text("needle-" + "x" * 70_000, encoding="utf-8")
+    (harness.workspace / "large.txt").write_text(
+        "needle-" + "x" * 70_000, encoding="utf-8"
+    )
     handle = await harness.start("read large.txt")
     invocation = harness.invocation(
         handle,
@@ -595,7 +623,10 @@ async def test_write_suspends_for_approval_and_resumes_exactly_once(
     assert part_id.startswith("agp_")
     assert harness.session_repository.get_part(part_id)["session_id"] == "session-1"
     assert not (harness.workspace / "approved.txt").exists()
-    assert harness.session_repository.get_session("session-1")["status"] == "waiting_approval"
+    assert (
+        harness.session_repository.get_session("session-1")["status"]
+        == "waiting_approval"
+    )
 
     prepared = harness.provider.prepare_approval(part_id, approved=True)
     assert prepared.restore_state.system_prompt
@@ -604,7 +635,10 @@ async def test_write_suspends_for_approval_and_resumes_exactly_once(
     assert (harness.workspace / "approved.txt").read_text(encoding="utf-8") == (
         "sdk acceptance content"
     )
-    assert harness.repository.get_invocation(invocation.invocation_id)["status"] == "success"
+    assert (
+        harness.repository.get_invocation(invocation.invocation_id)["status"]
+        == "success"
+    )
     frames = harness.pop_worker_frames(2)
     assert [frame.type.value for frame in frames] == [
         "runtime.resolve_approval",
@@ -633,7 +667,10 @@ async def test_rejected_write_never_dispatches(tmp_path: Path) -> None:
     await harness.provider.resume_approval(part_id, prepared)
 
     assert not (harness.workspace / "approved.txt").exists()
-    assert harness.repository.get_invocation(invocation.invocation_id)["status"] == "cancelled"
+    assert (
+        harness.repository.get_invocation(invocation.invocation_id)["status"]
+        == "cancelled"
+    )
     frames = harness.pop_worker_frames(2)
     assert [frame.type.value for frame in frames] == [
         "runtime.resolve_approval",
@@ -674,11 +711,17 @@ async def test_command_requires_approval_and_runs_once_through_boundary(
     prepared = harness.provider.prepare_approval(part_id, approved=True)
     await harness.provider.resume_approval(part_id, prepared)
 
-    assert (harness.workspace / "command-output.txt").read_text(encoding="utf-8") == "once"
+    assert (harness.workspace / "command-output.txt").read_text(
+        encoding="utf-8"
+    ) == "once"
     assert harness.repository.get_invocation("inv-execute-1")["status"] == "success"
-    assert sum(
-        event["event_type"] == "invocation.dispatched" for event in harness.journal()
-    ) == 1
+    assert (
+        sum(
+            event["event_type"] == "invocation.dispatched"
+            for event in harness.journal()
+        )
+        == 1
+    )
 
 
 async def test_stale_conflicting_approval_fails_closed(tmp_path: Path) -> None:
@@ -751,7 +794,9 @@ async def test_resource_provenance_covers_context_template_and_skill(
         if "__pi_runtime_adapter_facts__" in tool
     )
     resources = marker["resources"]
-    kinds = {item["kind"]: item["canonicalReference"] for item in resources["resources"]}
+    kinds = {
+        item["kind"]: item["canonicalReference"] for item in resources["resources"]
+    }
     assert kinds == {
         "context": "AGENTS.md",
         "template": "templates/review.md",
@@ -868,7 +913,7 @@ async def test_steering_and_followup_are_durable_and_replayed_after_reconnect(
         "runtime.enqueue_steering",
         "runtime.enqueue_followup",
     ]
-    for frame, row in zip(replay_frames, (steering, followup)):
+    for frame, row in zip(replay_frames, (steering, followup), strict=False):
         payload = (
             frame.payload.steering
             if frame.type.value.endswith("steering")
@@ -888,11 +933,17 @@ async def test_cancellation_is_terminal_and_late_frames_do_not_resurrect(
     await harness.provider.cancel_turn("session-1")
     cancel_frame = harness.pop_worker_frame()
     assert cancel_frame.type.value == "runtime.cancel"
-    assert harness.session_repository.get_session("session-1")["status"] == "interrupted"
+    assert (
+        harness.session_repository.get_session("session-1")["status"] == "interrupted"
+    )
 
-    # A turn.completed already in flight must not resurrect the session.
-    await harness.lifecycle(TurnCompletedFrame, handle, sequence=1)
-    assert harness.session_repository.get_session("session-1")["status"] == "interrupted"
+    # A well-formed turn.completed already in flight must not resurrect the session.
+    await harness.lifecycle(
+        TurnCompletedFrame, handle, sequence=1, final_message_id="late-final-message"
+    )
+    assert (
+        harness.session_repository.get_session("session-1")["status"] == "interrupted"
+    )
 
 
 # ── Failure, recovery, isolation ────────────────────────────────────
@@ -903,7 +954,9 @@ async def test_turn_failure_is_terminal_without_auto_retry_loop(tmp_path: Path) 
     handle = await harness.start("this turn will fail")
     await harness.lifecycle(TurnStartedFrame, handle, sequence=0)
 
-    await harness.lifecycle(TurnFailedFrame, handle, sequence=1, detail="model unavailable")
+    await harness.lifecycle(
+        TurnFailedFrame, handle, sequence=1, detail="model unavailable"
+    )
 
     assert harness.session_repository.get_session("session-1")["status"] == "failed"
     assert (
@@ -912,7 +965,8 @@ async def test_turn_failure_is_terminal_without_auto_retry_loop(tmp_path: Path) 
     assert "turn.failed" in harness.public_event_types()
     # No auto-retry loop re-dispatched the turn to the worker.
     assert all(
-        frame.type.value != "runtime.start_turn" for frame in harness.drain_worker_frames()
+        frame.type.value != "runtime.start_turn"
+        for frame in harness.drain_worker_frames()
     )
 
 
@@ -941,7 +995,9 @@ async def test_worker_disconnect_with_pending_mutation_routes_to_manual_review(
     assert not (harness.workspace / "approved.txt").exists()
 
 
-async def test_worker_reconnect_restores_pending_approval_exactly(tmp_path: Path) -> None:
+async def test_worker_reconnect_restores_pending_approval_exactly(
+    tmp_path: Path,
+) -> None:
     harness = _harness(
         tmp_path, allowed_tools=("workspace.write_file", "workspace.edit_file")
     )
@@ -981,7 +1037,9 @@ async def test_restart_after_committed_approval_never_replays_mutation(
     _handle, invocation, part_id = await _suspend_write(harness)
     harness.provider.prepare_approval(part_id, approved=True)
 
-    restarted = PiRuntimeProvider(registry=harness.registry, repository=harness.repository)
+    restarted = PiRuntimeProvider(
+        registry=harness.registry, repository=harness.repository
+    )
     duplicate = restarted.prepare_approval(part_id, approved=True)
     assert duplicate.duplicate is True
     await restarted.resume_approval(part_id, duplicate)

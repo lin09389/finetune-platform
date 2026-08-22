@@ -1,7 +1,7 @@
 import { App as AntApp, ConfigProvider, Layout, Result, theme as antdTheme } from 'antd';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 
 import zhCN from 'antd/locale/zh_CN';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -53,6 +53,18 @@ const DesignSystem = lazy(() => import('./pages/DesignSystem'));
 const SharedChat = lazy(() => import('./pages/SharedChat'));
 const FeedbackPanel = lazy(() => import('./components/FeedbackPanel'));
 const HelpPanel = lazy(() => import('./components/HelpPanel'));
+
+function AgentWorkbenchPage() {
+  const { sessionId } = useParams<{ sessionId: string }>();
+  const navigate = useNavigate();
+  return (
+    <AgentWorkbench
+      routeSessionId={sessionId || null}
+      serverNavigation
+      onNavigate={(next) => navigate(next ? `/agent/${encodeURIComponent(next)}` : '/agent')}
+    />
+  );
+}
 
 function PageWrapper({ children, locationKey }: { children: React.ReactNode; locationKey: string }) {
   return (
@@ -151,7 +163,8 @@ const routes = [
   { path: '/datasets', element: <DatasetManager /> },
   { path: '/training', element: <Training /> },
   { path: '/chat', element: <Chat /> },
-  { path: '/agent', element: <AgentWorkbench /> },
+  { path: '/agent', element: <AgentWorkbenchPage /> },
+  { path: '/agent/:sessionId', element: <AgentWorkbenchPage /> },
   { path: '/knowledge', element: <KnowledgeBase /> },
   { path: '/workspace', element: <WorkspaceManager /> },
   { path: '/memory', element: <MemoryPage /> },
@@ -179,7 +192,7 @@ function AppContent() {
   const { message, modal } = AntApp.useApp();
   const location = useLocation();
   const isChatRoute = location.pathname === '/chat';
-  const isAgentWorkbenchRoute = location.pathname === '/agent';
+  const isAgentWorkbenchRoute = location.pathname === '/agent' || location.pathname.startsWith('/agent/');
   const isImmersiveRoute = isChatRoute || isAgentWorkbenchRoute;
   const { setBackendUrl, setBackendStatus, sidebarCollapsed } = useAppStore(useShallow(state => ({
     setBackendUrl: state.setBackendUrl,
@@ -232,7 +245,7 @@ function AppContent() {
         return;
       }
 
-      if (!disconnectWarnedRef.current) {
+      if (!disconnectWarnedRef.current && !isAgentWorkbenchRoute) {
         message.warning('后端服务未连接，请先启动后端');
         disconnectWarnedRef.current = true;
       }
@@ -266,7 +279,7 @@ function AppContent() {
     return () => {
       cleanupHealthCheck();
     };
-  }, [message, setBackendStatus, setBackendUrl]);
+  }, [isAgentWorkbenchRoute, message, setBackendStatus, setBackendUrl]);
 
   // Memoize the antd theme config: it only changes when the color mode changes.
   // Without this, AppContent re-renders (e.g. on backend status / location
@@ -501,7 +514,7 @@ function AppContent() {
         theme={antdThemeConfig}
       >
         <TechBackground />
-        <ContextualToolbar />
+        {!isAgentWorkbenchRoute && <ContextualToolbar />}
         <a href="#main-content" className="skip-link">
           跳到主内容
         </a>

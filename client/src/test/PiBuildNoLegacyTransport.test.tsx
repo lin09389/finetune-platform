@@ -1,8 +1,7 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSession } from '../services/api';
-import type { AgentRuntimePersistence } from '../agent/runtime/useAgentWorkbench';
-import { agentTransport } from '../agent/transport/agentTransport';
+import type { AgentRuntimePersistence } from '../agent/runtime/sessionPersistence';
 import AgentWorkbenchRoute from '../agent/workbench/AgentWorkbenchRoute';
 import PiAgentWorkbench from '../agent/workbench/PiAgentWorkbench';
 import {
@@ -58,8 +57,6 @@ describe('Pi Build never starts legacy SSE', () => {
     apiMocks.getAgentSession.mockReset();
     EventSourceMock = vi.fn();
     vi.stubGlobal('EventSource', EventSourceMock);
-    vi.spyOn(agentTransport, 'connectStream').mockReturnValue({ close: vi.fn() });
-    vi.spyOn(agentTransport, 'connectGlobalStream').mockReturnValue({ close: vi.fn() });
   });
 
   afterEach(() => {
@@ -72,20 +69,6 @@ describe('Pi Build never starts legacy SSE', () => {
     render(<AgentWorkbenchRoute persistence={persistence('session-pi')} />);
     expect(await screen.findByTestId('pi-agent-workbench')).toBeInTheDocument();
     expect(screen.queryByTestId('legacy-agent-workbench')).not.toBeInTheDocument();
-  });
-
-  it('does not call connectAgentSessionStream on the Pi branch', async () => {
-    apiMocks.getAgentSession.mockResolvedValue(sessionFacts());
-    render(<AgentWorkbenchRoute persistence={persistence('session-pi')} />);
-    await screen.findByTestId('pi-agent-workbench');
-    expect(agentTransport.connectStream).not.toHaveBeenCalled();
-  });
-
-  it('does not call connectGlobalAgentSessionStream on the Pi branch', async () => {
-    apiMocks.getAgentSession.mockResolvedValue(sessionFacts());
-    render(<AgentWorkbenchRoute persistence={persistence('session-pi')} />);
-    await screen.findByTestId('pi-agent-workbench');
-    expect(agentTransport.connectGlobalStream).not.toHaveBeenCalled();
   });
 
   it('does not construct EventSource on the Pi branch', async () => {
@@ -102,8 +85,6 @@ describe('Pi Build never starts legacy SSE', () => {
     await waitFor(() => {
       expect(EventSourceMock).not.toHaveBeenCalled();
     });
-    expect(agentTransport.connectStream).not.toHaveBeenCalled();
-    expect(agentTransport.connectGlobalStream).not.toHaveBeenCalled();
   });
 
   it('never mounts Pi and legacy owners in the same composition', async () => {
@@ -119,7 +100,7 @@ describe('Pi Build never starts legacy SSE', () => {
       metadata: { runtime_provider: 'deepagents' },
     }));
     render(<AgentWorkbenchRoute persistence={persistence('session-legacy')} />);
-    expect(await screen.findByTestId('legacy-agent-workbench')).toBeInTheDocument();
+    expect(await screen.findByTestId('workbench-route-legacy-disabled')).toBeInTheDocument();
     expect(screen.queryByTestId('pi-agent-workbench')).not.toBeInTheDocument();
   });
 });

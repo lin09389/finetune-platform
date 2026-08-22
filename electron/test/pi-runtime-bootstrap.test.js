@@ -49,11 +49,10 @@ function bootstrapPayload(sessionHost = 'coding-agent') {
   };
 }
 
-test('main bootstrap validation requires Python-authoritative core or coding-agent session_host', () => {
+test('main bootstrap validation requires the Coding Agent SDK session_host', () => {
   const functions = loadBootstrapFunctions({ fetchImpl: async () => {}, fork: () => ({}) });
   assert.equal(functions.assertPiBootstrapResponse(bootstrapPayload(), 'runtime-1', 'process-1').session_host, 'coding-agent');
-  assert.equal(functions.assertPiBootstrapResponse(bootstrapPayload('core'), 'runtime-1', 'process-1').session_host, 'core');
-  for (const invalid of [undefined, 'deepagents']) {
+  for (const invalid of [undefined, 'core', 'deepagents']) {
     const payload = bootstrapPayload();
     if (invalid === undefined) delete payload.session_host;
     else payload.session_host = invalid;
@@ -83,6 +82,20 @@ test('production spawnPiRuntime passes only the strict bootstrap host into the m
   assert.equal(forkOptions.env.PI_RUNTIME_WS_URL, bootstrapPayload().websocket_url);
   assert.ok(Object.keys(forkOptions.env).every((key) => ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'PI_RUNTIME_WS_URL', 'PI_RUNTIME_TOKEN', 'PI_RUNTIME_INSTANCE_ID', 'PI_RUNTIME_PROCESS_BINDING_ID', 'PI_RUNTIME_VERSION', 'PI_SESSION_HOST'].includes(key)));
   assert.equal(fetchRequest.url, 'http://127.0.0.1:8010/internal/agent-runtime/bootstrap');
+});
+
+test('minimal worker environment rejects the legacy Core host', () => {
+  const functions = loadBootstrapFunctions({ fetchImpl: async () => {}, fork: () => ({}) });
+  assert.throws(
+    () => functions.minimalPiWorkerEnvironment({
+      websocketUrl: bootstrapPayload().websocket_url,
+      token: 'x'.repeat(32),
+      runtimeInstanceId: 'runtime-1',
+      processBindingId: 'process-1',
+      sessionHost: 'core',
+    }),
+    (error) => error.code === 'PI_RUNTIME_BOOTSTRAP_INVALID',
+  );
 });
 
 test('production spawnPiRuntime refuses missing bootstrap host before forking', async () => {

@@ -46,6 +46,26 @@ export interface ModelGrant {
   readonly maxTokens: number;
 }
 
+/**
+ * Secret-free model identity persisted by Python and journaled with the
+ * session (moved here from the deleted platform-model-runtime adapter; the
+ * fact stays the wire contract between the grant and the adapter facts).
+ */
+export const PLATFORM_MODEL_SCHEMA_VERSION = "platform.model.v1" as const;
+
+export interface PlatformModelFact {
+  readonly schemaVersion: typeof PLATFORM_MODEL_SCHEMA_VERSION;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly api: Api;
+  readonly name: string;
+  readonly reasoning: boolean;
+  readonly input: readonly ("text" | "image")[];
+  readonly contextWindow: number;
+  readonly maxTokens: number;
+  readonly baseUrl?: string;
+}
+
 /** Extract a grant from the protocol-validated payload.grant object. */
 export function modelGrantFromPayload(value: unknown): ModelGrant {
   const record = value as Record<string, unknown> | null;

@@ -11,10 +11,16 @@ from agent_runtime.contracts import (
     platform_session_state_digest,
 )
 from agent_runtime.pi_provider import PiRuntimeProvider
-from agent_runtime.protocol import FrameType, LifecyclePayload, TurnStartedFrame, decode_frame
+from agent_runtime.protocol import (
+    FrameType,
+    LifecyclePayload,
+    TurnStartedFrame,
+    decode_frame,
+)
 from agent_runtime.recovery import classify_pi_recovery
 from agent_runtime.reducer import replay_events
 from agent_runtime.repository import AgentRuntimeRepository
+from agent_runtime.resource_manifest import build_trusted_resource_manifest
 from agent_runtime.worker_registry import WorkerRegistry
 from agent_session.models import AgentPromptRequest
 from agent_session.repository import AgentSessionRepository
@@ -26,7 +32,28 @@ from core.db_manager import get_db_pool
 NOW = datetime(2026, 8, 9, 4, 0, tzinfo=UTC)
 
 
-def _session(db_path: str, *, status: str = "idle") -> AgentSessionRepository:
+class _FakeCloudProviderRepository:
+    """Grant assembly source: stable non-secret test credentials only."""
+
+    def get(self, provider_id: str) -> dict[str, object]:
+        return {
+            "api_key": "recovery-test-grant-secret",
+            "base_url": "http://127.0.0.1:9/v1",
+            "interface_format": "openai",
+        }
+
+
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
+
+
+def _session(
+    db_path: str, *, status: str = "idle", tmp_path: Path | None = None
+) -> AgentSessionRepository:
     sessions = AgentSessionRepository(db_path)
     sessions.create_session(
         {
@@ -35,14 +62,39 @@ def _session(db_path: str, *, status: str = "idle") -> AgentSessionRepository:
             "status": status,
             "title": "Pi restart recovery",
             "provider": "openai",
-            "model": "server-authoritative-model",
-            "metadata": {"runtime_provider": "pi", "task_mode": "build"},
+            "model": "persisted-model",
+            **({"project_path": str(tmp_path)} if tmp_path is not None else {}),
+            "metadata": {
+                "runtime_provider": "pi",
+                "task_mode": "build",
+                "pi_adapter_facts": {
+                    "model": {
+                        "schemaVersion": "platform.model.v1",
+                        "provider": "python-provider",
+                        "modelId": "persisted-model",
+                        "api": "openai-completions",
+                        "name": "Persisted model",
+                        "reasoning": False,
+                        "input": ["text"],
+                        "contextWindow": 4096,
+                        "maxTokens": 512,
+                    },
+                    "workspace": {"workspaceId": "workspace-1"},
+                    "approval": {"policyVersion": "approval.v1"},
+                    "resources": {
+                        "schemaVersion": "platform.resource-manifest.v1",
+                        "resources": [],
+                    },
+                },
+            },
         }
     )
     return sessions
 
 
-def _worker(registry: WorkerRegistry, instance_id: str, process_binding_id: str) -> None:
+def _worker(
+    registry: WorkerRegistry, instance_id: str, process_binding_id: str
+) -> None:
     grant = registry.bootstrap(
         identity=RuntimeIdentity(
             runtime_name="pi",
@@ -60,15 +112,25 @@ def _worker(registry: WorkerRegistry, instance_id: str, process_binding_id: str)
     )
 
 
+def _pop_grant_then_restore(connection) -> object:
+    """start/restore push the session model grant ahead of the command."""
+    grant = decode_frame(connection.pop_outbound(0.1))
+    assert grant.type is FrameType.MODEL_GRANT
+    return decode_frame(connection.pop_outbound(0.1))
+
+
 async def _start_turn(tmp_path: Path, *, snapshot: bool = True):
     db_path = str(tmp_path / "pi-restart.db")
-    _session(db_path)
+    _session(db_path, tmp_path=tmp_path)
     repository = AgentRuntimeRepository(db_path)
     registry_a = WorkerRegistry(repository=repository)
     _worker(registry_a, "runtime-a", "process-a")
     provider_a = PiRuntimeProvider(registry=registry_a, repository=repository)
-    handle = await provider_a.start_turn("session-1", "Continue the interrupted Pi turn.")
-    registry_a.require("runtime-a").connection.pop_outbound(0.1)
+    handle = await provider_a.start_turn(
+        "session-1", "Continue the interrupted Pi turn."
+    )
+    started = _pop_grant_then_restore(registry_a.require("runtime-a").connection)
+    assert started.type is FrameType.RUNTIME_START_TURN
 
     if snapshot:
         journal = repository.list_journal("session-1")
@@ -94,48 +156,69 @@ def test_pi_recovery_classifier_has_stable_fail_closed_categories() -> None:
         "action": "wait_for_compatible_worker",
         "auto_retry": False,
     }
-    assert classify_pi_recovery(
-        has_start_command=True,
-        has_snapshot=True,
-        snapshot_valid=True,
-        worker_ready=True,
-    )["classification"] == "recoverable"
-    assert classify_pi_recovery(
-        has_start_command=True,
-        has_snapshot=False,
-    )["reason_code"] == "missing_snapshot"
-    assert classify_pi_recovery(
-        terminal=True,
-        has_start_command=True,
-        has_snapshot=True,
-    )["classification"] == "terminal"
-    assert classify_pi_recovery(
-        has_start_command=True,
-        has_snapshot=True,
-        snapshot_valid=True,
-        worker_ready=True,
-        worker_compatible=False,
-    )["reason_code"] == "incompatible_worker"
-    assert classify_pi_recovery(
-        has_start_command=True,
-        has_snapshot=True,
-        snapshot_valid=True,
-        worker_ready=True,
-        unknown_mutating_invocation=True,
-    )["reason_code"] == "unknown_mutation_outcome"
-    assert classify_pi_recovery(
-        has_start_command=True,
-        has_snapshot=True,
-        snapshot_valid=True,
-        worker_ready=True,
-        recovery_timed_out=True,
-    )["reason_code"] == "recovery_timeout"
-    assert classify_pi_recovery(
-        has_start_command=True,
-        has_snapshot=True,
-        snapshot_valid=True,
-        snapshot_sequence_valid=False,
-    )["reason_code"] == "snapshot_sequence_mismatch"
+    assert (
+        classify_pi_recovery(
+            has_start_command=True,
+            has_snapshot=True,
+            snapshot_valid=True,
+            worker_ready=True,
+        )["classification"]
+        == "recoverable"
+    )
+    assert (
+        classify_pi_recovery(
+            has_start_command=True,
+            has_snapshot=False,
+        )["reason_code"]
+        == "missing_snapshot"
+    )
+    assert (
+        classify_pi_recovery(
+            terminal=True,
+            has_start_command=True,
+            has_snapshot=True,
+        )["classification"]
+        == "terminal"
+    )
+    assert (
+        classify_pi_recovery(
+            has_start_command=True,
+            has_snapshot=True,
+            snapshot_valid=True,
+            worker_ready=True,
+            worker_compatible=False,
+        )["reason_code"]
+        == "incompatible_worker"
+    )
+    assert (
+        classify_pi_recovery(
+            has_start_command=True,
+            has_snapshot=True,
+            snapshot_valid=True,
+            worker_ready=True,
+            unknown_mutating_invocation=True,
+        )["reason_code"]
+        == "unknown_mutation_outcome"
+    )
+    assert (
+        classify_pi_recovery(
+            has_start_command=True,
+            has_snapshot=True,
+            snapshot_valid=True,
+            worker_ready=True,
+            recovery_timed_out=True,
+        )["reason_code"]
+        == "recovery_timeout"
+    )
+    assert (
+        classify_pi_recovery(
+            has_start_command=True,
+            has_snapshot=True,
+            snapshot_valid=True,
+            snapshot_sequence_valid=False,
+        )["reason_code"]
+        == "snapshot_sequence_mismatch"
+    )
     assert classify_pi_recovery(
         has_start_command=True,
         has_snapshot=True,
@@ -170,7 +253,7 @@ async def test_restarted_provider_sends_one_deterministic_restore_before_continu
 
     first = await provider_b.recover_for_worker("runtime-b", timeout=None)
     assert first["sent"] == 1
-    restored = decode_frame(registry_b.require("runtime-b").connection.pop_outbound(0.1))
+    restored = _pop_grant_then_restore(registry_b.require("runtime-b").connection)
     assert restored.type is FrameType.RUNTIME_RESTORE
     restore_payload = restored.payload
     assert restored.session_id == "session-1"
@@ -218,7 +301,11 @@ async def test_restarted_provider_sends_one_deterministic_restore_before_continu
 async def test_restart_restore_carries_atomically_committed_pi_compaction_state(
     tmp_path: Path,
 ) -> None:
-    _db_path, repository, handle = await _start_turn(tmp_path)
+    db_path, repository, handle = await _start_turn(tmp_path)
+    # The restore fails closed unless the persisted state carries the digest
+    # of the manifest actually compiled from the session facts.
+    session_row = AgentSessionRepository(db_path).get_session("session-1")
+    manifest_binding = build_trusted_resource_manifest(session_row)
     compacted_state = {
         "contract_kind": "event",
         "schema_version": "platform.session-state.v1",
@@ -258,7 +345,7 @@ async def test_restart_restore_carries_atomically_committed_pi_compaction_state(
             "maxTokens": 512,
         },
         "thinking_level": "medium",
-        "resource_manifest_digest": "a" * 64,
+        "resource_manifest_digest": manifest_binding.manifest.manifest_digest,
         "tools": [],
         "workspace_id": "workspace-1",
         "approval_policy_version": "approval.v1",
@@ -279,9 +366,13 @@ async def test_restart_restore_carries_atomically_committed_pi_compaction_state(
     provider_b = PiRuntimeProvider(registry=registry_b, repository=repository)
     provider_b.prepare_restart_recovery("session-1")
 
-    result = await provider_b.recover_for_worker("runtime-compaction-recovery", timeout=None)
+    result = await provider_b.recover_for_worker(
+        "runtime-compaction-recovery", timeout=None
+    )
     assert result["sent"] == 1
-    restored = decode_frame(registry_b.require("runtime-compaction-recovery").connection.pop_outbound(0.1))
+    restored = _pop_grant_then_restore(
+        registry_b.require("runtime-compaction-recovery").connection
+    )
     assert restored.type is FrameType.RUNTIME_RESTORE
     assert restored.payload.session_state is not None
     assert restored.payload.session_state.leaf_id == "compaction-1"
@@ -313,7 +404,9 @@ async def test_recovering_pi_session_rejects_expired_lease_takeover_before_resto
     service_b = AgentSessionService(sessions, model_call=lambda _messages: "done")
     response = service_b.start_prompt_background(
         "session-1",
-        AgentPromptRequest(content="Start a competing prompt", command_id="command-new"),
+        AgentPromptRequest(
+            content="Start a competing prompt", command_id="command-new"
+        ),
         BackgroundTasks(),
     )
 
@@ -323,7 +416,7 @@ async def test_recovering_pi_session_rejects_expired_lease_takeover_before_resto
 
     restored = await provider_b.recover_for_worker("runtime-b", timeout=None)
     assert restored["sent"] == 1
-    frame = decode_frame(registry_b.require("runtime-b").connection.pop_outbound(0.1))
+    frame = _pop_grant_then_restore(registry_b.require("runtime-b").connection)
     assert frame.type is FrameType.RUNTIME_RESTORE
     await provider_b.handle_frame(
         TurnStartedFrame(
@@ -388,7 +481,9 @@ async def test_corrupt_snapshot_fails_closed_without_restore(tmp_path: Path) -> 
     session = AgentSessionRepository(db_path).get_session("session-1")
     assert session is not None
     assert session["status"] == "needs_manual_review"
-    assert session["metadata"]["pi_recovery"]["reason_code"] == "snapshot_digest_mismatch"
+    assert (
+        session["metadata"]["pi_recovery"]["reason_code"] == "snapshot_digest_mismatch"
+    )
 
 
 @pytest.mark.asyncio
@@ -400,7 +495,7 @@ async def test_restore_timeout_fails_closed_after_one_delivery(tmp_path: Path) -
 
     result = await provider_b.recover_for_worker("runtime-b", timeout=0.01)
     assert result["sent"] == 1
-    restored = decode_frame(registry_b.require("runtime-b").connection.pop_outbound(0.1))
+    restored = _pop_grant_then_restore(registry_b.require("runtime-b").connection)
     assert restored.type is FrameType.RUNTIME_RESTORE
 
     await asyncio.sleep(0.05)

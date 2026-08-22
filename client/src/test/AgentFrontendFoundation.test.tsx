@@ -12,7 +12,6 @@ import {
 } from '../agent/protocol/agentProtocol';
 import { agentRuntimeReducer, initialAgentRuntimeState, type RecentAgentSession } from '../agent/runtime/agentRuntime';
 import { selectTimeline } from '../agent/selectors/workbenchSelectors';
-import type { AgentTransport } from '../agent/transport/agentTransport';
 import type { AgentSession, AgentSessionCreate } from '../services/api';
 import baselineFixture from '../agent/testing/fixtures/agent-session-baseline.json';
 import {
@@ -40,28 +39,6 @@ const forbiddenImports = [
   /components\/chat/,
   /store\/chatStore/,
 ];
-
-function isolatedTransport(): AgentTransport {
-  return {
-    listAgents: vi.fn().mockResolvedValue([]),
-    listSessions: vi.fn().mockResolvedValue([]),
-    createSession: vi.fn(),
-    getSession: vi.fn(),
-    updateSessionPreferences: vi.fn(),
-    getWorkspace: vi.fn(),
-    prompt: vi.fn(),
-    interrupt: vi.fn(),
-    decidePermission: vi.fn(),
-    approvePermission: vi.fn(),
-    rejectPermission: vi.fn(),
-    recoverNode: vi.fn(),
-    startAsyncTask: vi.fn(),
-    cancelAsyncTask: vi.fn(),
-    reportDiagnostics: vi.fn().mockResolvedValue({ accepted: 0 }),
-    connectStream: vi.fn().mockReturnValue({ close: vi.fn() }),
-    connectGlobalStream: vi.fn().mockReturnValue({ close: vi.fn() }),
-  } as AgentTransport;
-}
 
 function agentSessionFixture(): AgentSession {
   return {
@@ -147,14 +124,12 @@ describe('Agent frontend Phase 1 foundation', () => {
   });
 
   it('renders the independent Pi Workbench shell for a clean user', async () => {
-    const transport = isolatedTransport();
     render(
       <MemoryRouter
         initialEntries={['/agent']}
         future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
       >
         <AgentWorkbenchRoute
-          transport={transport}
           persistence={{
             read: () => ({ version: 1, activeSessionId: null, sessions: [] }),
             write: vi.fn(),
@@ -169,17 +144,12 @@ describe('Agent frontend Phase 1 foundation', () => {
     expect(screen.getByText('Hybrid 已禁用')).toBeInTheDocument();
     expect(screen.getByRole('combobox', { name: '选择工作区' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '确认工作区' })).toBeDisabled();
-    expect(transport.listAgents).not.toHaveBeenCalled();
-    expect(transport.connectStream).not.toHaveBeenCalled();
-    expect(transport.connectGlobalStream).not.toHaveBeenCalled();
   });
 
   it('enables the Pi Build composer only after confirming the Workspace', async () => {
-    const transport = isolatedTransport();
-
     render(
       <MemoryRouter initialEntries={['/agent']} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-        <AgentWorkbenchRoute transport={transport} persistence={{ read: () => ({ version: 1, activeSessionId: null, sessions: [] }), write: vi.fn() }} />
+        <AgentWorkbenchRoute persistence={{ read: () => ({ version: 1, activeSessionId: null, sessions: [] }), write: vi.fn() }} />
       </MemoryRouter>,
     );
 
@@ -188,7 +158,6 @@ describe('Agent frontend Phase 1 foundation', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认工作区' }));
     await waitFor(() => expect(screen.getByLabelText('提交任务')).toBeEnabled(), { timeout: 5000 });
     expect(screen.getByRole('button', { name: '新建 Pi Build' })).toBeInTheDocument();
-    expect(transport.createSession).not.toHaveBeenCalled();
   }, 15000);
 
   it('blocks a new Build task until a Workspace has been confirmed', async () => {
@@ -202,10 +171,9 @@ describe('Agent frontend Phase 1 foundation', () => {
       message: '路径不存在。',
       error_code: 'path_missing',
     });
-    const transport = isolatedTransport();
     render(
       <MemoryRouter initialEntries={['/agent']} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-        <AgentWorkbenchRoute transport={transport} persistence={{ read: () => ({ version: 1, activeSessionId: null, sessions: [] }), write: vi.fn() }} />
+        <AgentWorkbenchRoute persistence={{ read: () => ({ version: 1, activeSessionId: null, sessions: [] }), write: vi.fn() }} />
       </MemoryRouter>,
     );
 
@@ -214,7 +182,6 @@ describe('Agent frontend Phase 1 foundation', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认工作区' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '确认工作区' })).toBeInTheDocument(), { timeout: 5000 });
     expect(screen.getByRole('button', { name: '提交任务' })).toBeDisabled();
-    expect(transport.createSession).not.toHaveBeenCalled();
   }, 15000);
 
   it('decodes task context as a compact timeline item without exposing the project path', () => {

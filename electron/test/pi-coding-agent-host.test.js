@@ -329,6 +329,14 @@ test('coding-agent host uses one published AgentSession and disposes its platfor
   assert.equal(sent.filter((item) => item.type === 'model.sample').length, 0);
   assert.equal(sent.filter((item) => item.type === 'turn.started').length, 1);
   assert.equal(sent.filter((item) => item.type === 'turn.completed').length, 1);
+  const visibleDeltas = sent.filter((item) => item.type === 'assistant.text.delta');
+  assert.ok(visibleDeltas.length >= 1, 'assistant text must be streamed to the public runtime bridge');
+  assert.equal(visibleDeltas.map((item) => item.payload.text).join(''), 'broker response');
+  assert.equal(visibleDeltas[0].payload.chunk_index, 0);
+  const visibleCompleted = sent.filter((item) => item.type === 'assistant.message.completed');
+  assert.equal(visibleCompleted.length, 1);
+  assert.equal(visibleCompleted[0].payload.message_id, visibleDeltas[0].payload.message_id);
+  assert.equal(sent.at(-1).payload.final_message_id, visibleCompleted[0].payload.message_id);
   assert.equal(host.getActiveToolNames().length, 0);
 
   const manager = host.getSessionManager();

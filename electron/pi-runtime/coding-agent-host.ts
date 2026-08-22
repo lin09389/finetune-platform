@@ -2,7 +2,7 @@
  * Published Pi Coding Agent SDK host for one Python-authorized Build session.
  *
  * The host owns exactly one in-memory AgentSession for the active Build
- * session. A completed turn releases only its per-turn runner; Python
+ * session. A completed turn releases only its per-turn adapters; Python
  * remains the authority for model/provider facts, credentials, Workspace,
  * approval, Gateway execution, and the durable journal/outbox. This module
  * only composes the four Task 9 adapters and translates native SDK events to
@@ -18,12 +18,12 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Context, Message, Model, ToolResultMessage } from "@earendil-works/pi-ai";
-import type { PlatformModelFact } from "./platform-model-runtime";
-import { PLATFORM_MODEL_SCHEMA_VERSION } from "./platform-model-runtime";
 import {
   createNativeModelRuntime,
   type ModelGrant,
   type NativeModelRuntimeHandle,
+  type PlatformModelFact,
+  PLATFORM_MODEL_SCHEMA_VERSION,
 } from "./native-model-runtime";
 import {
   PlatformToolOperations,
@@ -49,11 +49,7 @@ import {
   MAX_INLINE_TEXT_BYTES,
   RuntimeFrame,
 } from "./protocol";
-import {
-  createPiSessionRunner,
-  PiSessionRunner,
-} from "./session-runner";
-import { PI_RUNTIME_ADAPTER_FACTS_KEY } from "./turn-host";
+import { PI_RUNTIME_ADAPTER_FACTS_KEY } from "./runtime-adapter-facts";
 
 export { PI_RUNTIME_ADAPTER_FACTS_KEY };
 
@@ -650,11 +646,11 @@ export class CodingAgentHost {
   private readonly onFinished: Finished;
   private readonly pendingInterventions = new Map<string, QueuedIntervention>();
   private readonly messageIds = new WeakMap<object, string>();
+  private readonly assistantChunkCounts = new Map<string, number>();
   private turn: TurnRecord | null = null;
   private session: AgentSession | null = null;
   private store: PlatformSessionStore | null = null;
   private toolOperations: PlatformToolOperations | null = null;
-  private runner: PiSessionRunner | null = null;
   private modelRuntime: ModelRuntime | null = null;
   private model: Model<Api> | null = null;
   private sessionToolDefinitions: readonly ToolDefinition[] | null = null;
@@ -669,6 +665,8 @@ export class CodingAgentHost {
   private modelBoundaryError: Error | null = null;
   private sequence = 0;
   private messageSequence = 0;
+  private lastAssistantMessageId: string | null = null;
+  private currentAssistantMessageId: string | null = null;
   private disposed = false;
   private cancelled = false;
   private finished = false;
@@ -776,7 +774,7 @@ export class CodingAgentHost {
     ) throw new Error("coding-agent session maintenance correlation conflict");
     text(command.idempotency_key, "idempotency_key");
     const customInstructions = typeof command.custom_instructions === "string" ? command.custom_instructions : undefined;
-    this.ensureMaintenanceRunner(frame.operation_id);
+    this.ensureMaintenanceAdapters(frame.operation_id);
     if (frame.type === "runtime.navigate_tree") {
       await this.navigateTree(text(command.target_id, "target_id"), {
         summarize: command.summarize === true,
@@ -789,19 +787,19 @@ export class CodingAgentHost {
 
   /**
    * Durable maintenance arrives only after the turn settles, and the settled
-   * turn dropped its runner. Compaction and summarized navigation still need
-   * the model broker, so the runner is rebuilt from the settled turn with the
-   * maintenance command's operation identity.
+   * turn dropped its adapters. Compaction and summarized navigation still
+   * need the per-operation tool projection, so the adapters are rebuilt from
+   * the settled turn with the maintenance command's operation identity.
    */
-  private ensureMaintenanceRunner(operationId: string): void {
-    // The runner captures the operation id at construction (model.sample
-    // requests are tagged with it), so a different maintenance command must
-    // rebuild the adapters; an idempotent retry of the same command reuses
-    // the runner it already has.
-    if (this.runner && this.maintenanceTurn?.operationId === operationId) return;
+  private ensureMaintenanceAdapters(operationId: string): void {
+    // The adapters carry the operation id (Gateway invocations from
+    // maintenance commands are tagged with it), so a different maintenance
+    // command must rebuild them; an idempotent retry of the same command
+    // reuses the adapters it already has.
+    if (this.toolOperations && this.maintenanceTurn?.operationId === operationId) return;
     const settled = this.settledTurn;
     if (!settled || !this.session || !this.store) {
-      throw new Error("coding-agent session maintenance runner is unavailable");
+      throw new Error("coding-agent session maintenance adapters are unavailable");
     }
     this.maintenanceTurn = { ...settled, operationId };
     this.createTurnAdapters(this.maintenanceTurn);
@@ -1008,7 +1006,6 @@ export class CodingAgentHost {
     }
     this.session = null;
     this.toolOperations = null;
-    this.runner = null;
     this.modelRuntime = null;
     this.model = null;
     this.sessionToolDefinitions = null;
@@ -1016,14 +1013,6 @@ export class CodingAgentHost {
   }
 
   handleFrame(frame: RuntimeFrame): boolean {
-    if (frame.type === "model.delta" || frame.type === "model.completion" || frame.type === "model.error") {
-      // Session maintenance (compact / summarized navigation) rebuilds a model
-      // runner only after the turn settles, so model frames must route through
-      // the runner even without an active turn.
-      const sessionId = this.turn?.sessionId ?? (this.runner ? this.maintenanceTurn?.sessionId : undefined);
-      if (!sessionId || frame.session_id !== sessionId) return false;
-      return this.runner?.handleFrame(frame) || false;
-    }
     if (!this.turn || frame.session_id !== this.turn.sessionId) return false;
     if (frame.type === "runtime.resolve_approval") return this.handleApprovalResolution(frame);
     if (frame.type === "tool.result" || frame.type === "tool.error") {
@@ -1058,7 +1047,9 @@ export class CodingAgentHost {
     this.cancelled = false;
     this.finished = false;
     this.terminal = null;
-    this.runner = null;
+    this.assistantChunkCounts.clear();
+    this.lastAssistantMessageId = null;
+    this.currentAssistantMessageId = null;
     this.toolOperations = null;
   }
 
@@ -1083,16 +1074,6 @@ export class CodingAgentHost {
 
   private createTurnAdapters(turn: TurnRecord): void {
     this.sessionSignature ??= this.turnSignature(turn);
-    this.runner = createPiSessionRunner({
-      sessionId: turn.sessionId,
-      operationId: turn.operationId,
-      turnId: turn.turnId,
-      modelRef: turn.modelRef,
-      sendFrame: (frame) => this.emitFrame(frame),
-      cancelRequest: (requestId) => {
-        void requestId;
-      },
-    });
     this.toolOperations = new PlatformToolOperations({
       sessionId: turn.sessionId,
       operationId: turn.operationId,
@@ -1185,13 +1166,13 @@ export class CodingAgentHost {
       operationId: turn.operationId,
       onJournalEntry: journal,
       onSnapshotCandidate: (candidate) => {
-        const activeTurn = this.turn ?? (this.runner ? this.maintenanceTurn : null);
+        const activeTurn = this.turn ?? this.maintenanceTurn;
         if (activeTurn && candidate.session_id === activeTurn.sessionId) {
           this.emitSnapshot({ ...candidate, operation_id: activeTurn.operationId });
         }
       },
       onSessionState: (event: PlatformSessionStateEvent) => {
-        const activeTurn = this.turn ?? (this.runner ? this.maintenanceTurn : null);
+        const activeTurn = this.turn ?? this.maintenanceTurn;
         if (activeTurn && event.session_id === activeTurn.sessionId) this.emitSessionState(event);
       },
       resourceManifestDigest: turn.facts.resources.manifestDigest,
@@ -1284,16 +1265,45 @@ export class CodingAgentHost {
     if (event.type === "message_start") {
       const role = messageRole(event.message);
       const messageId = this.messageId(event.message);
+      if (role === "assistant") this.currentAssistantMessageId = messageId;
       this.emitLifecycle("message.started", { turn_id: this.requireTurn().turnId, message_id: messageId });
       if (role === "user") this.markConsumed(messageText(event.message));
       return;
     }
+    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      const delta = event.assistantMessageEvent.delta;
+      if (!delta) return;
+      const messageId = this.currentAssistantMessageId || this.messageId(event.message);
+      const chunkIndex = this.assistantChunkCounts.get(messageId) || 0;
+      this.assistantChunkCounts.set(messageId, chunkIndex + 1);
+      this.lastAssistantMessageId = messageId;
+      this.emitLifecycle("assistant.text.delta", {
+        turn_id: this.requireTurn().turnId,
+        message_id: messageId,
+        chunk_index: chunkIndex,
+        text: delta,
+      });
+      return;
+    }
     if (event.type === "message_end") {
+      const role = messageRole(event.message);
+      const messageId = role === "assistant" && this.currentAssistantMessageId
+        ? this.currentAssistantMessageId
+        : this.messageId(event.message);
       this.emitLifecycle("message.completed", {
         turn_id: this.requireTurn().turnId,
-        message_id: this.messageId(event.message),
+        message_id: messageId,
         detail: safeMessageDetail(event.message),
       });
+      if (role === "assistant") {
+        this.lastAssistantMessageId = messageId;
+        this.emitLifecycle("assistant.message.completed", {
+          turn_id: this.requireTurn().turnId,
+          message_id: messageId,
+          chunk_count: this.assistantChunkCounts.get(messageId) || 0,
+        });
+        this.currentAssistantMessageId = null;
+      }
       return;
     }
     if (event.type === "tool_execution_start") {
@@ -1455,7 +1465,7 @@ export class CodingAgentHost {
   }
 
   private emitLifecycle(
-    type: "turn.started" | "turn.completed" | "turn.failed" | "message.started" | "message.completed" | "tool.started" | "tool.completed" | "queue.accepted" | "queue.consumed",
+    type: "turn.started" | "turn.completed" | "turn.failed" | "message.started" | "message.completed" | "assistant.text.delta" | "assistant.message.completed" | "tool.started" | "tool.completed" | "queue.accepted" | "queue.consumed",
     payload: Record<string, unknown>,
     correlationId?: string,
     operationId?: string,
@@ -1501,6 +1511,7 @@ export class CodingAgentHost {
     this.emitLifecycle(completed ? "turn.completed" : "turn.failed", {
       turn_id: this.requireTurn().turnId,
       detail,
+      ...(completed && this.lastAssistantMessageId ? { final_message_id: this.lastAssistantMessageId } : {}),
     });
   }
 
@@ -1514,7 +1525,6 @@ export class CodingAgentHost {
     this.finished = true;
     this.pendingRestore = null;
     this.pendingInterventions.clear();
-    this.runner = null;
     this.toolOperations = null;
     this.settledTurn = this.turn;
     this.turn = null;

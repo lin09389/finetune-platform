@@ -26,6 +26,7 @@ from core.storage import APP_DB_PATH, run_schema_migrations
 from .contracts import FORBIDDEN_SECRET_FIELD_NAMES, verify_platform_session_state_digest
 from .reducer import SNAPSHOT_SCHEMA_VERSION, replay_events, state_digest
 from .workbench_projection import (
+    CODING_WORKBENCH_EVENT_TYPES,
     MAX_WORKBENCH_TIMELINE_ITEMS,
     MAX_WORKBENCH_TIMELINE_PAYLOAD_BYTES,
     WORKBENCH_PROJECTION_SCHEMA_VERSION,
@@ -33,6 +34,7 @@ from .workbench_projection import (
     build_workbench_timeline,
     normalize_workbench_projection,
     public_event_payload_digest,
+    validate_coding_workbench_event,
     validate_public_event_payload,
     validate_workbench_projection,
 )
@@ -233,7 +235,13 @@ def prepare_public_event(value: Mapping[str, Any]) -> dict[str, Any]:
     if not event_type or len(event_type.encode("utf-8")) > 200:
         raise AgentRuntimeRepositoryError("public event requires a bounded event_type")
     message = _sanitize_public_message(str(value.get("message") or event_type))
-    payload = sanitize_public_payload(value.get("payload") or {})
+    raw_payload = value.get("payload") or {}
+    if event_type in CODING_WORKBENCH_EVENT_TYPES:
+        try:
+            raw_payload = validate_coding_workbench_event(event_type, raw_payload)
+        except WorkbenchProjectionError as exc:
+            raise AgentRuntimeRepositoryError("public event payload violates its versioned contract") from exc
+    payload = sanitize_public_payload(raw_payload)
     if not isinstance(payload, dict):
         raise AgentRuntimeRepositoryError("public event payload must be an object")
     try:
@@ -1287,6 +1295,48 @@ class AgentRuntimeRepository:
         for raw in rows:
             result.append(_decode_outbox(raw))
         return result
+
+    def list_public_timeline_before(
+        self,
+        session_id: str,
+        *,
+        before_sequence: int | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Page canonical public-outbox history backwards, returned oldest first."""
+
+        page_limit = max(1, min(int(limit), 100))
+        params: list[Any] = [session_id]
+        clause = "session_id = ?"
+        if before_sequence is not None:
+            clause += " AND sequence < ?"
+            params.append(max(0, int(before_sequence)))
+        params.append(page_limit + 1)
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM agent_runtime_public_outbox WHERE {clause} "
+                "ORDER BY sequence DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        decoded = [_decode_outbox(row) for row in rows]
+        has_more = len(decoded) > page_limit
+        selected = list(reversed(decoded[:page_limit]))
+        items = [
+            {
+                "sequence": int(item["sequence"]),
+                "event_type": item["event_type"],
+                "message": item["message"],
+                "payload": item["payload"],
+                "payload_digest": item["payload_digest"],
+                "projection_sequence": int(item["sequence"]),
+            }
+            for item in selected
+        ]
+        return {
+            "items": items,
+            "before_sequence": items[0]["sequence"] if items else before_sequence,
+            "has_more": has_more,
+        }
 
     def get_public_outbox(self, outbox_id: str) -> dict[str, Any] | None:
         with get_db_pool(self.db_path).get_readonly_connection() as conn:

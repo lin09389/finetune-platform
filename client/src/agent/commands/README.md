@@ -1,3 +1,6 @@
 # Commands
 
-`agentCommands.ts` owns typed command definitions, idempotency keys, multi-request transaction ordering, partial-session recovery, and structured refresh/stream directives. Runtime code consumes command results; it must not reproduce endpoint ordering.
+This directory contains transport-free next-action routing helpers. Pi command
+definitions, idempotency keys, transaction ordering, reconnect recovery, and
+receipts are owned by `runtime/piWorkbenchController.ts`; UI code must not
+recreate that protocol boundary.

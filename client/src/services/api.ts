@@ -965,6 +965,70 @@ export interface AgentSession {
   updated_at: string;
 }
 
+export interface AgentClientTimelinePage {
+  items: Array<{
+    sequence: number;
+    event_type: string;
+    message: string;
+    payload: Record<string, unknown>;
+    payload_digest: string;
+    projection_sequence: number;
+  }>;
+  before_sequence: number | null;
+  has_more: boolean;
+}
+
+export interface AgentClientGitSnapshot {
+  head: string | null;
+  branch: string;
+  ahead: number;
+  behind: number;
+  dirty: boolean;
+  files: Array<{ path: string; index_status: string; worktree_status: string; additions: number; deletions: number }>;
+  diff: string;
+  diff_truncated: boolean;
+  staged_diff: string;
+  staged_diff_truncated: boolean;
+  branches: string[];
+  commits: Array<{
+    id: string;
+    short_id: string;
+    author: string;
+    authored_at: string;
+    subject: string;
+  }>;
+  fingerprint: string;
+  index_fingerprint: string;
+  content_fingerprint: string;
+  pending_actions: AgentClientGitPendingAction[];
+}
+
+export type AgentClientGitAction = {
+  action: 'stage' | 'unstage' | 'branch_create' | 'branch_switch' | 'branch_delete' | 'commit' | 'discard' | 'recovery_restore';
+  paths?: string[];
+  branch?: string;
+  message?: string;
+  recovery_id?: string;
+  approval_part_id?: string;
+};
+
+export interface AgentClientGitPendingAction {
+  part_id: string;
+  status: 'pending' | 'approved';
+  action: string;
+  summary: string;
+  request: AgentClientGitAction;
+}
+
+export interface AgentClientGitActionResult {
+  state: 'approval_required' | 'approved' | 'failed' | 'executed';
+  part_id?: string;
+  action?: string;
+  recovery_id?: string;
+  reverse_recovery_id?: string | null;
+  snapshot?: AgentClientGitSnapshot;
+}
+
 export interface AgentSessionApprovalResponse {
   part: AgentPart;
   session: AgentSession;
@@ -1722,6 +1786,47 @@ export const getAgentWorkspace = async (sessionId: string): Promise<AgentWorkspa
 
 export const listAgentSessions = async (limit = 100): Promise<AgentSession[]> => {
   const response = await apiClient.get('/agent-sessions', { params: { limit } });
+  return response.data;
+};
+
+export const getAgentClientTimeline = async (
+  sessionId: string,
+  beforeSequence: number | null,
+  limit = 50,
+): Promise<AgentClientTimelinePage> => {
+  const response = await apiClient.get(`/agent-client/sessions/${sessionId}/timeline`, {
+    params: { before_sequence: beforeSequence ?? undefined, limit },
+  });
+  return response.data;
+};
+
+export const getAgentClientGitSnapshot = async (
+  sessionId: string,
+  path?: string,
+): Promise<AgentClientGitSnapshot> => {
+  const response = await apiClient.get(`/agent-client/sessions/${sessionId}/git`, {
+    params: { path },
+  });
+  return response.data;
+};
+
+export const runAgentClientGitAction = async (
+  sessionId: string,
+  action: AgentClientGitAction,
+): Promise<AgentClientGitActionResult> => {
+  const response = await apiClient.post(`/agent-client/sessions/${sessionId}/git/actions`, action);
+  return response.data;
+};
+
+export const resolveAgentClientGitAction = async (
+  sessionId: string,
+  partId: string,
+  approved: boolean,
+): Promise<AgentClientGitActionResult> => {
+  const response = await apiClient.post(
+    `/agent-client/sessions/${sessionId}/git/actions/${encodeURIComponent(partId)}/resolve`,
+    { approved },
+  );
   return response.data;
 };
 

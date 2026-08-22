@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import golden from '../../../server/agent_runtime/fixtures/agent.client.v2.golden.json';
+import * as piClientProtocol from '../agent/protocol/piClientProtocol';
 import {
   MAX_PI_CLIENT_FRAME_BYTES,
   PI_CLIENT_COMMAND_KINDS,
@@ -9,6 +10,58 @@ import {
 } from '../agent/protocol/piClientProtocol';
 
 describe('agent.client.v2 shared contract', () => {
+  it('decodes exact versioned coding-workbench event payloads', () => {
+    const decoder = (piClientProtocol as Record<string, unknown>).decodeCodingWorkbenchEvent;
+    expect(decoder).toBeTypeOf('function');
+
+    expect(
+      (decoder as (eventType: string, payload: unknown) => unknown)(
+        'conversation.assistant.delta.v1',
+        {
+          message_id: 'message-1',
+          turn_id: 'turn-1',
+          chunk_index: 0,
+          text: 'Visible answer',
+          completed: false,
+        },
+      ),
+    ).toEqual({
+      type: 'conversation.assistant.delta.v1',
+      payload: {
+        message_id: 'message-1',
+        turn_id: 'turn-1',
+        chunk_index: 0,
+        text: 'Visible answer',
+        completed: false,
+      },
+    });
+
+    expect(() =>
+      (decoder as (eventType: string, payload: unknown) => unknown)(
+        'conversation.assistant.delta.v1',
+        {
+          message_id: 'message-1',
+          turn_id: 'turn-1',
+          chunk_index: 0,
+          text: 'Visible answer',
+          completed: false,
+          reasoning: 'must never cross the public boundary',
+        },
+      ),
+    ).toThrow();
+    expect(() =>
+      (decoder as (eventType: string, payload: unknown) => unknown)(
+        'workflow.plan.updated.v1',
+        {
+          plan_id: 'plan-too-large',
+          steps: Array.from({ length: 13 }, (_, index) => ({
+            step_id: `step-${index}`, text: 'Bounded', status: 'pending',
+          })),
+        },
+      ),
+    ).toThrow();
+  });
+
   it('accepts and normalizes every shared valid frame', () => {
     expect(new Set(golden.commands)).toEqual(new Set(PI_CLIENT_COMMAND_KINDS));
     const commandCases = golden.valid

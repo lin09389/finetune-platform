@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +17,8 @@ from typing import Final
 from tool_platform.builtins.execute import ExecuteOutput
 
 from .contracts import CanonicalToolInvocation
-from .repository import AgentRuntimeRepository
+from .repository import AgentRuntimeRepository, sanitize_public_payload
+from .workspace_git import WorkspaceGitError, WorkspaceGitService
 
 _DEFAULT_TIMEOUT_SECONDS: Final[int] = 300
 _MAX_TIMEOUT_SECONDS: Final[int] = 3600
@@ -32,6 +35,10 @@ _ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
         "LANG",
         "LC_ALL",
     }
+)
+_DIRECT_GIT_WRITE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[;&|]\s*)git\s+(?:add|am|apply|branch\s+(?:-[dDmM]|--delete|--move)|checkout|cherry-pick|clean|commit|merge|mv|rebase|reset|restore|revert|rm|stash|switch|tag|update-ref)\b",
+    re.IGNORECASE,
 )
 
 
@@ -70,6 +77,10 @@ class ManagedCommandBoundary:
             raise ValueError("max_output_bytes must be positive")
         self.max_output_bytes = max_output_bytes
         self.facts = self._detect_boundary()
+        try:
+            self.git: WorkspaceGitService | None = WorkspaceGitService(self.workspace_root)
+        except WorkspaceGitError:
+            self.git = None
 
     @staticmethod
     def _detect_boundary() -> CommandBoundaryFacts:
@@ -101,11 +112,19 @@ class ManagedCommandBoundary:
     ) -> ExecuteOutput:
         if not command.strip():
             return ExecuteOutput(output="Error: command is empty", exit_code=2)
+        if _DIRECT_GIT_WRITE.search(command):
+            return ExecuteOutput(
+                output="Error: direct Git mutations are disabled; use a typed Workspace Git action",
+                exit_code=2,
+            )
         invocation_row = self.repository.get_invocation(invocation.invocation_id)
         if invocation_row is None or invocation_row.get("status") != "running":
             raise RuntimeError("command invocation is not durably approved")
         if invocation_row.get("session_id") != invocation.session_id:
             raise RuntimeError("command invocation ownership mismatch")
+        started_at = time.monotonic()
+        safe_command = str(sanitize_public_payload(command)).strip()[:10_000] or "Command"
+        git_before = self.git.snapshot() if self.git is not None else None
 
         # This committed fact is the replay boundary.  Once it exists, a crash
         # is an unknown mutating outcome and must not cause a second spawn.
@@ -122,13 +141,12 @@ class ManagedCommandBoundary:
                 "workspace": "/workspace",
             },
             public_event={
-                "event_type": "tool.dispatch_started",
-                "message": "Approved Pi command started",
+                "event_type": "command.started.v1",
+                "message": "Running command",
                 "payload": {
-                    "invocation_id": invocation.invocation_id,
-                    "tool_call_id": invocation.tool_call_id,
-                    "canonical_tool_name": invocation.canonical_tool_name,
-                    "workspace": "/workspace",
+                    "command_id": invocation.invocation_id,
+                    "command": safe_command,
+                    "cwd_label": "Workspace",
                 },
             },
         )
@@ -166,11 +184,159 @@ class ManagedCommandBoundary:
         output, truncated = await reader
         if timed_out:
             suffix = f"\n\nError: command timed out after {effective_timeout}s"
-            return ExecuteOutput(output=(output + suffix).strip(), exit_code=124, truncated=truncated)
+            result = ExecuteOutput(output=(output + suffix).strip(), exit_code=124, truncated=truncated)
+            self._record_completion(invocation, safe_command, result, started_at, git_before)
+            return result
         exit_code = proc.returncode if proc.returncode is not None else 1
         if exit_code != 0:
             output = f"{output.rstrip()}\n\nExit code: {exit_code}".strip()
-        return ExecuteOutput(output=output or "<no output>", exit_code=exit_code, truncated=truncated)
+        result = ExecuteOutput(output=output or "<no output>", exit_code=exit_code, truncated=truncated)
+        self._record_completion(invocation, safe_command, result, started_at, git_before)
+        return result
+
+    def _record_completion(
+        self,
+        invocation: CanonicalToolInvocation,
+        safe_command: str,
+        result: ExecuteOutput,
+        started_at: float,
+        git_before: dict[str, object] | None,
+    ) -> None:
+        duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
+        self.repository.append_runtime_event(
+            session_id=invocation.session_id,
+            frame_id=f"pi-command-completed-{invocation.invocation_id}",
+            operation_id=invocation.operation_id,
+            event_type="invocation.command_completed",
+            payload={
+                "invocation_id": invocation.invocation_id,
+                "tool_call_id": invocation.tool_call_id,
+                "canonical_tool_name": invocation.canonical_tool_name,
+                "exit_code": int(result.exit_code),
+                "duration_ms": duration_ms,
+            },
+            public_event={
+                "event_type": "command.completed.v1",
+                "message": "Command completed",
+                "payload": {
+                    "command_id": invocation.invocation_id,
+                    "command": safe_command,
+                    "cwd_label": "Workspace",
+                    "exit_code": max(0, int(result.exit_code)),
+                    "duration_ms": duration_ms,
+                },
+            },
+        )
+        if invocation.canonical_tool_name == "workspace.run_tests":
+            passed = int(result.exit_code) == 0
+            self.repository.append_runtime_event(
+                session_id=invocation.session_id,
+                frame_id=f"pi-test-completed-{invocation.invocation_id}",
+                operation_id=invocation.operation_id,
+                event_type="invocation.test_completed",
+                payload={
+                    "invocation_id": invocation.invocation_id,
+                    "exit_code": int(result.exit_code),
+                    "duration_ms": duration_ms,
+                },
+                public_event={
+                    "event_type": "test.completed.v1",
+                    "message": "Tests completed",
+                    "payload": {
+                        "test_id": invocation.invocation_id,
+                        "label": "Workspace tests",
+                        "status": "passed" if passed else "failed",
+                        "duration_ms": duration_ms,
+                        "summary": "Tests passed" if passed else f"Tests failed with exit code {result.exit_code}",
+                    },
+                },
+            )
+        self._record_git_changes(invocation, git_before)
+
+    def _record_git_changes(
+        self,
+        invocation: CanonicalToolInvocation,
+        before: dict[str, object] | None,
+    ) -> None:
+        if self.git is None or before is None:
+            return
+        try:
+            after = self.git.snapshot()
+        except WorkspaceGitError:
+            return
+        if before.get("fingerprint") == after.get("fingerprint"):
+            return
+        manual_review = any(
+            before.get(key) != after.get(key)
+            for key in ("head", "branch", "index_fingerprint")
+        )
+        files = []
+        for item in after.get("files", []):
+            if not isinstance(item, dict):
+                continue
+            index_status = str(item.get("index_status") or " ")
+            worktree_status = str(item.get("worktree_status") or " ")
+            if "?" in {index_status, worktree_status}:
+                status = "untracked"
+            elif "R" in {index_status, worktree_status}:
+                status = "renamed"
+            elif "D" in {index_status, worktree_status}:
+                status = "deleted"
+            elif "A" in {index_status, worktree_status}:
+                status = "added"
+            else:
+                status = "modified"
+            files.append(
+                {
+                    "path": str(item.get("path") or ""),
+                    "status": status,
+                    "additions": max(0, int(item.get("additions") or 0)),
+                    "deletions": max(0, int(item.get("deletions") or 0)),
+                }
+            )
+        self.repository.append_runtime_event(
+            session_id=invocation.session_id,
+            frame_id=f"pi-workspace-diff-{invocation.invocation_id}",
+            operation_id=invocation.operation_id,
+            event_type="workspace.diff.changed",
+            payload={
+                "invocation_id": invocation.invocation_id,
+                "before_fingerprint": before.get("fingerprint"),
+                "after_fingerprint": after["fingerprint"],
+                "manual_review_required": manual_review,
+            },
+            public_event={
+                "event_type": "workspace.diff.changed.v1",
+                "message": "Workspace changes updated",
+                "payload": {
+                    "revision": str(after["content_fingerprint"]),
+                    "files": files,
+                    "truncated": bool(after.get("diff_truncated") or after.get("staged_diff_truncated")),
+                },
+            },
+        )
+        self.repository.append_runtime_event(
+            session_id=invocation.session_id,
+            frame_id=f"pi-workspace-git-{invocation.invocation_id}",
+            operation_id=invocation.operation_id,
+            event_type="workspace.git.changed",
+            payload={
+                "invocation_id": invocation.invocation_id,
+                "manual_review_required": manual_review,
+                "head": after.get("head"),
+                "index_fingerprint": after.get("index_fingerprint"),
+            },
+            public_event={
+                "event_type": "workspace.git.changed.v1",
+                "message": "Git changed; manual review required" if manual_review else "Git status updated",
+                "payload": {
+                    "branch": str(after["branch"]),
+                    "ahead": int(after["ahead"]),
+                    "behind": int(after["behind"]),
+                    "dirty": bool(after["dirty"]),
+                },
+            },
+        )
 
     async def _read_bounded(self, proc: asyncio.subprocess.Process) -> tuple[str, bool]:
         stream = proc.stdout

@@ -3,9 +3,9 @@ import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import type {
   AssistantMessage,
+  AssistantMessageEventStream,
   Context,
   Model,
-  SimpleStreamOptions,
   Usage,
 } from "@earendil-works/pi-ai";
 import type {
@@ -18,22 +18,16 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
-import {
-  decodeFrame,
-  encodeFrame,
-  JsonObject,
-  RuntimeFrame,
-} from "./protocol";
-import { PiSessionRunner } from "./session-runner";
+import { JsonObject } from "./protocol";
+import { createNativeModelRuntime, type ModelGrant } from "./native-model-runtime";
 
 type PiCodingAgentModule = typeof import("@earendil-works/pi-coding-agent");
 type PiAiModule = typeof import("@earendil-works/pi-ai");
 
 export interface SdkBoundaryProbeResult {
   model: {
-    forbiddenReads: string[];
-    receivedCredential: boolean;
-    brokerRequests: number;
+    grantLeakedToSession: boolean;
+    modelRequests: number;
     streamedText: string;
   };
   tools: {
@@ -81,17 +75,16 @@ export interface SdkBoundaryProbeResult {
   };
 }
 
-interface BrokerResponse {
+interface GateModelReply {
   content: Array<Record<string, unknown>>;
   stopReason: "stop" | "toolUse";
 }
 
-interface BrokerHarness {
+interface NativeGateHarness {
   runtime: ModelRuntime;
-  runner: PiSessionRunner;
-  requests: RuntimeFrame[];
-  forbiddenReads: string[];
-  receivedCredential: () => boolean;
+  model: Model<any>;
+  requests: Array<{ model: string; context: Context }>;
+  grantSecret: string;
 }
 
 interface TrustedResources {
@@ -102,10 +95,6 @@ interface TrustedResources {
   settingsManager: SettingsManager;
 }
 
-const SESSION_ID = "sdk-gate-session";
-const OPERATION_ID = "sdk-gate-operation";
-const TURN_ID = "sdk-gate-turn";
-const SENT_AT = "2026-08-08T00:00:00.000Z";
 const LOCAL_TOOL_NAMES = new Set(["read", "write", "edit", "bash"]);
 
 function nativeImport<T>(specifier: string): Promise<T> {
@@ -124,9 +113,9 @@ async function loadPiAi(): Promise<PiAiModule> {
 function gateModel(): Model<any> {
   return {
     api: "openai-completions",
-    provider: "platform-broker",
+    provider: "python-provider",
     id: "sdk-gate-model",
-    name: "Python broker gate model",
+    name: "Python granted gate model",
     reasoning: false,
     input: ["text"],
     contextWindow: 128_000,
@@ -156,63 +145,6 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function requestFromFrame(frame: RuntimeFrame): Record<string, unknown> {
-  return asRecord(asRecord(frame.payload).request);
-}
-
-function completionFrame(
-  request: Record<string, unknown>,
-  response: BrokerResponse,
-  sequence: number,
-): RuntimeFrame {
-  const requestId = stringValue(request.request_id);
-  const operationId = stringValue(request.operation_id);
-  const sessionId = stringValue(request.session_id) || SESSION_ID;
-  const modelRef = stringValue(request.model_ref);
-  const separator = modelRef.indexOf(":");
-  const provider = separator >= 0 ? modelRef.slice(0, separator) : "platform-broker";
-  const modelId = separator >= 0 ? modelRef.slice(separator + 1) : "sdk-gate-model";
-  const assistantMessage = {
-    role: "assistant",
-    content: response.content,
-    api: "openai-completions",
-    provider,
-    model: modelId,
-    usage: usage(),
-    stopReason: response.stopReason,
-    timestamp: Date.now(),
-  };
-  return decodeFrame(encodeFrame({
-    schema_version: "agent.pi.runtime.v1",
-    frame_id: `sdk-gate-response-${sequence}`,
-    correlation_id: requestId,
-    session_id: sessionId,
-    operation_id: operationId,
-    sequence,
-    type: "model.completion",
-    sent_at: SENT_AT,
-    payload: {
-      completion: {
-        contract_kind: "result",
-        request_id: requestId,
-        operation_id: operationId,
-        session_id: sessionId,
-        stop_reason: response.stopReason,
-        assistant_message: assistantMessage,
-        usage: {
-          prompt_tokens: 1,
-          completion_tokens: 1,
-          total_tokens: 2,
-          cache_read_tokens: 0,
-          cache_write_tokens: 0,
-          reasoning_tokens: 0,
-        },
-        completed_at: SENT_AT,
-      },
-    },
-  }));
-}
-
 function containsText(value: unknown, expected: string): boolean {
   if (typeof value === "string") return value.includes(expected);
   if (Array.isArray(value)) return value.some((item) => containsText(item, expected));
@@ -233,67 +165,91 @@ function messageText(value: unknown): string {
     .join("");
 }
 
-function createBrokerHarness(
-  responseForRequest: (request: Record<string, unknown>, requestNumber: number) => BrokerResponse,
-): BrokerHarness {
-  const requests: RuntimeFrame[] = [];
-  const forbiddenReads: string[] = [];
-  let receivedCredential = false;
-  let responseSequence = 0;
-  let runner: PiSessionRunner;
-  const model = gateModel();
+/**
+ * In-process model stream for the native gate harness. The real native
+ * runtime is constructed from a grant (data-only provider registration,
+ * in-memory credential store); this seam only replaces the provider HTTP
+ * call so the probe stays offline and deterministic.
+ */
+function fakeGateStream(
+  model: Model<any>,
+  reply: GateModelReply,
+  ai: { createAssistantMessageEventStream: () => AssistantMessageEventStream },
+): AssistantMessageEventStream {
+  const stream = ai.createAssistantMessageEventStream();
+  const textBlocks = reply.content.filter((block) => block.type === "text");
+  const text = textBlocks.map((block) => stringValue(block.text)).join("");
+  const toolCalls = reply.content.filter((block) => block.type === "toolCall");
+  const partial = {
+    role: "assistant",
+    content: [] as unknown as AssistantMessage["content"],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: usage(),
+    stopReason: "pending",
+    timestamp: Date.now(),
+  } as AssistantMessage;
+  const content = partial.content as unknown as Array<Record<string, unknown>>;
+  stream.push({ type: "start", partial });
+  if (text) {
+    content.push({ type: "text", text: "" });
+    stream.push({ type: "text_start", contentIndex: 0, partial });
+    stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial });
+    stream.push({ type: "text_end", contentIndex: 0, content: text, partial });
+    content[0] = { type: "text", text };
+  }
+  for (const call of toolCalls) {
+    content.push({
+      type: "toolCall",
+      id: stringValue(call.id),
+      name: stringValue(call.name),
+      arguments: asRecord(call.arguments),
+    });
+  }
+  partial.stopReason = toolCalls.length > 0 ? "toolUse" : "stop";
+  partial.timestamp = Date.now();
+  stream.push({ type: "done", reason: partial.stopReason, message: partial });
+  stream.end();
+  return stream;
+}
 
-  runner = new PiSessionRunner({
-    sessionId: SESSION_ID,
-    operationId: OPERATION_ID,
-    turnId: TURN_ID,
-    sendFrame: async (frame) => {
-      if (frame.type !== "model.sample") return;
-      requests.push(frame);
-      const request = requestFromFrame(frame);
-      runner.handleFrame(completionFrame(request, responseForRequest(request, requests.length), ++responseSequence));
+async function createNativeGateHarness(
+  respond: (requestNumber: number) => GateModelReply,
+): Promise<NativeGateHarness> {
+  const ai = await loadPiAi();
+  const requests: Array<{ model: string; context: Context }> = [];
+  const grant: ModelGrant = {
+    providerId: "python-provider",
+    modelId: "sdk-gate-model",
+    api: "openai-completions",
+    // The streamSimple seam intercepts before any HTTP: the base URL only
+    // satisfies the SDK's custom-model registration requirement.
+    baseUrl: "http://127.0.0.1:9/v1",
+    apiKey: "probe-grant-secret",
+    name: "SDK gate model",
+    reasoning: false,
+    input: ["text"],
+    contextWindow: 128_000,
+    maxTokens: 1_024,
+  };
+  const handle = await createNativeModelRuntime(grant, {
+    streamSimple: (model, context) => {
+      requests.push({ model: `${model.provider}:${model.id}`, context });
+      return fakeGateStream(model, respond(requests.length), ai);
     },
   });
-
-  const runtime = {
-    streamSimple: (requestedModel: Model<any>, context: Context, options?: SimpleStreamOptions) => {
-      const optionRecord = asRecord(options);
-      if (typeof optionRecord.apiKey === "string" && optionRecord.apiKey.length > 0) receivedCredential = true;
-      if (optionRecord.headers && Object.keys(asRecord(optionRecord.headers)).length > 0) receivedCredential = true;
-      if (optionRecord.env && Object.keys(asRecord(optionRecord.env)).length > 0) receivedCredential = true;
-      return runner.streamFn(requestedModel, context, options) as any;
-    },
-    hasConfiguredAuth: () => true,
-    checkAuth: async () => undefined,
-    isUsingOAuth: () => false,
-    getAuth: async () => {
-      forbiddenReads.push("auth.json");
-      throw new Error("Pi credential lookup is forbidden in the SDK probe");
-    },
-    getModel: () => model,
-    getModels: () => [model],
-    getAvailable: async () => [model],
-    getAvailableSnapshot: () => [model],
-    getProviders: () => [],
-    getProvider: () => undefined,
-    getError: () => undefined,
-    getRegisteredProviderConfig: () => undefined,
-    getRegisteredProviderIds: () => [],
-    getRegisteredNativeProvider: () => undefined,
-    getCompatibilityRequestConfig: () => ({}),
-    getProviderAuthStatus: () => ({ configured: true }),
-    registerProvider: () => undefined,
-    registerNativeProvider: () => undefined,
-    unregisterProvider: () => undefined,
-    refresh: async () => ({ models: [model] }),
-  } as unknown as ModelRuntime;
-
+  // Credential file access is structurally impossible on this path: the
+  // native runtime is built with an in-memory credential store and
+  // modelsPath=null, and the disposable project plants auth.json/models.json
+  // as directories so any regression to Pi-default file credentials fails
+  // the turn closed. The grant may flow to the granted provider only; the
+  // probe separately checks it never reaches the session surface.
   return {
-    runtime,
-    runner,
+    runtime: handle.runtime,
+    model: handle.model,
     requests,
-    forbiddenReads,
-    receivedCredential: () => receivedCredential,
+    grantSecret: grant.apiKey,
   };
 }
 
@@ -368,7 +324,7 @@ function servicesFor(
 async function createSession(
   sdk: PiCodingAgentModule,
   resources: TrustedResources,
-  runtime: ModelRuntime,
+  harness: { runtime: ModelRuntime; model: Model<any> },
   options: {
     sessionId: string;
     noTools: "all";
@@ -378,9 +334,9 @@ async function createSession(
 ): Promise<{ session: AgentSession; sessionManager: SessionManager }> {
   const sessionManager = sdk.SessionManager.inMemory(resources.cwd, { id: options.sessionId });
   const result = await sdk.createAgentSessionFromServices({
-    services: servicesFor(resources, runtime),
+    services: servicesFor(resources, harness.runtime),
     sessionManager,
-    model: gateModel(),
+    model: harness.model,
     noTools: options.noTools,
     tools: options.tools,
     customTools: options.customTools,
@@ -530,18 +486,20 @@ export async function runSdkBoundaryProbe(): Promise<SdkBoundaryProbeResult> {
   const sdk = await loadSdk();
   const resources = await createTrustedResources(sdk);
   try {
-    const modelHarness = createBrokerHarness(() => ({
-      content: [{ type: "text", text: "broker response" }],
+    const modelHarness = await createNativeGateHarness(() => ({
+      content: [{ type: "text", text: "native gate response" }],
       stopReason: "stop",
     }));
-    const modelSession = await createSession(sdk, resources, modelHarness.runtime, {
+    const modelSession = await createSession(sdk, resources, modelHarness, {
       sessionId: "sdk-model-boundary",
       noTools: "all",
     });
     await modelSession.session.prompt("/review reviewer");
     const modelMessages = modelSession.session.messages;
     const streamedText = messageText(modelMessages[modelMessages.length - 1]);
-    const modelRequest = requestFromFrame(modelHarness.requests[0]);
+    const grantLeakedToSession = [modelMessages, modelSession.session.systemPrompt]
+      .some((value) => JSON.stringify(value).includes(modelHarness.grantSecret));
+    const firstModelRequest = modelHarness.requests[0];
     const resourceSkills = resources.loader.getSkills().skills;
     const extensionResult = resources.loader.getExtensions();
     const skillPrompt = sdk.formatSkillsForPrompt(resourceSkills);
@@ -549,11 +507,11 @@ export async function runSdkBoundaryProbe(): Promise<SdkBoundaryProbeResult> {
       modelSession.session.systemPrompt.includes("context marker")
       && modelSession.session.systemPrompt.includes("platform append prompt")
       && skillPrompt.includes("declarative-skill")
-      && containsText(modelRequest.messages, "template marker reviewer");
+      && Boolean(firstModelRequest && containsText(firstModelRequest.context.messages, "template marker reviewer"));
     modelSession.session.dispose();
 
     const gatewayCalls = { count: 0 };
-    const toolHarness = createBrokerHarness((_request, requestNumber) => requestNumber === 1
+    const toolHarness = await createNativeGateHarness((requestNumber) => requestNumber === 1
       ? {
         content: [{
           type: "toolCall",
@@ -564,10 +522,10 @@ export async function runSdkBoundaryProbe(): Promise<SdkBoundaryProbeResult> {
         stopReason: "toolUse",
       }
       : {
-        content: [{ type: "text", text: "broker response" }],
+        content: [{ type: "text", text: "native gate response" }],
         stopReason: "stop",
       });
-    const toolSession = await createSession(sdk, resources, toolHarness.runtime, {
+    const toolSession = await createSession(sdk, resources, toolHarness, {
       sessionId: "sdk-tool-boundary",
       noTools: "all",
       tools: ["gateway_read"],
@@ -590,9 +548,8 @@ export async function runSdkBoundaryProbe(): Promise<SdkBoundaryProbeResult> {
     const session = await runSessionBoundary(sdk, resources);
     return {
       model: {
-        forbiddenReads: modelHarness.forbiddenReads,
-        receivedCredential: modelHarness.receivedCredential(),
-        brokerRequests: modelHarness.requests.length,
+        grantLeakedToSession,
+        modelRequests: modelHarness.requests.length,
         streamedText,
       },
       tools: toolsResult,

@@ -80,6 +80,10 @@ PI_TO_PYTHON_FRAME_TYPES: Final[frozenset[FrameType]] = frozenset(
         FrameType.TURN_FAILED,
         FrameType.MESSAGE_STARTED,
         FrameType.MESSAGE_COMPLETED,
+        # Coding-workbench assistant streaming facts (commit 678758e) are
+        # Pi-to-Python journal events, mirroring worker.ts PI_TO_PYTHON_TYPES.
+        FrameType.ASSISTANT_TEXT_DELTA,
+        FrameType.ASSISTANT_MESSAGE_COMPLETED,
         FrameType.TOOL_STARTED,
         FrameType.TOOL_COMPLETED,
         FrameType.QUEUE_ACCEPTED,

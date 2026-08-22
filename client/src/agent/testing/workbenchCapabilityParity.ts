@@ -41,13 +41,13 @@ export const WORKBENCH_CAPABILITY_PARITY: readonly WorkbenchCapabilityParityEntr
     feedback: '显示当前工作区或“未确认工作区”，并给出创建任务前的阻止原因。',
     recovery: {
       source: '已保存的 workbench settings projectPath/workspaceId 会在页面初始化时重新验证。',
-      evidence: 'agent/workbench/AgentWorkbenchPage.tsx#resolveSelectedWorkspace + agent/config/workbenchSettings.ts',
+      evidence: 'agent/workbench/PiAgentWorkbench.tsx#confirmWorkspace + agent/config/workbenchSettings.ts',
     },
     responsive: '窄屏从同一上下文条进入设置，不另建 Workspace 首页。',
     testOwner: 'src/test/WorkbenchCapabilityParity.test.tsx',
     evidence: [
       'agent/components/AgentTaskContextBar.tsx',
-      'agent/workbench/AgentWorkbenchPage.tsx#taskContextBlockedReason',
+      'agent/workbench/PiAgentWorkbench.tsx#effectiveWorkspaceId',
       'agent/config/workbenchSettings.ts',
     ],
   },
@@ -117,11 +117,11 @@ export const WORKBENCH_CAPABILITY_PARITY: readonly WorkbenchCapabilityParityEntr
     feedback: 'pending/busy 状态和最近处理历史在 Attention rail 可见。',
     recovery: {
       source: '权威 workspace snapshot 的 pending permission/action 状态；SSE 重连后刷新。',
-      evidence: 'agent/components/AgentAttentionRail.tsx + agent/runtime/useAgentWorkbench.ts',
+      evidence: 'agent/workbench/PiAgentWorkbench.tsx#pendingApproval + agent/runtime/piWorkbenchController.ts',
     },
     responsive: '窄屏以同一 Attention surface 打开；完整焦点陷阱仍需 Wave 1 人工验收。',
     testOwner: 'src/test/WorkbenchCapabilityParity.test.tsx',
-    evidence: ['agent/components/AgentAttentionRail.tsx#onDecidePermission', 'agent/workbench/AgentWorkbenchPage.tsx#decidePermission'],
+    evidence: ['agent/components/PiSessionTimeline.tsx#onApprove', 'agent/workbench/PiAgentWorkbench.tsx#sendPiCommand'],
   },
   {
     id: 'permission',
@@ -135,11 +135,11 @@ export const WORKBENCH_CAPABILITY_PARITY: readonly WorkbenchCapabilityParityEntr
     feedback: '活动条计数、操作 busy 状态和会话 waiting_permission 状态同时反馈。',
     recovery: {
       source: 'workspace.pending_permission 是刷新后重新投影的服务器状态。',
-      evidence: 'agent/workbench/AgentWorkbenchPage.tsx#pendingPermissionPartId',
+      evidence: 'agent/workbench/PiAgentWorkbench.tsx#pendingApproval',
     },
     responsive: '移动端必须保持“继续当前任务”可达；视觉/触控验收归 Wave 1。',
     testOwner: 'src/test/WorkbenchCapabilityParity.test.tsx',
-    evidence: ['agent/components/AgentActivityBar.tsx', 'agent/workbench/AgentWorkbenchPage.tsx'],
+    evidence: ['agent/components/PiSessionTimeline.tsx', 'agent/workbench/PiAgentWorkbench.tsx#pendingApproval'],
   },
   {
     id: 'terminal',
@@ -153,11 +153,11 @@ export const WORKBENCH_CAPABILITY_PARITY: readonly WorkbenchCapabilityParityEntr
     feedback: '终端输出、可见状态和 resize handle 保持挂载状态。',
     recovery: {
       source: 'panel layout 保存 terminalOpen/terminalHeight，terminalMounted 避免关闭时丢失已挂载终端。',
-      evidence: 'agent/workbench/AgentWorkbenchPage.tsx#terminalMounted + agent/config/panelLayout.ts',
+      evidence: 'agent/components/PiSessionTimeline.tsx#terminal + agent/runtime/piWorkbenchController.ts',
     },
     responsive: '窄屏作为独立抽屉打开；44px 触控目标仍由 Wave 1 视觉验收覆盖。',
     testOwner: 'src/test/WorkbenchCapabilityParity.test.tsx',
-    evidence: ['agent/components/AgentTerminalDock.tsx', 'agent/workbench/AgentWorkbenchPage.tsx#toggleTerminal'],
+    evidence: ['agent/components/PiSessionTimeline.tsx#terminal', 'agent/workbench/PiAgentWorkbench.tsx#onStop'],
   },
   {
     id: 'diff',
@@ -175,7 +175,7 @@ export const WORKBENCH_CAPABILITY_PARITY: readonly WorkbenchCapabilityParityEntr
     },
     responsive: '窄屏在工作区抽屉中显示；密集空状态的视觉收敛归 Wave 1。',
     testOwner: 'src/test/WorkbenchCapabilityParity.test.tsx',
-    evidence: ['agent/components/AgentWorkspaceView.tsx#diff', 'agent/workbench/AgentWorkbenchPage.tsx#openWorkspaceTab'],
+    evidence: ['agent/workbench/piWorkbenchViewModel.ts#timelineEntriesFromProjection', 'agent/workbench/PiAgentWorkbench.tsx'],
   },
   {
     id: 'plan',
@@ -189,11 +189,11 @@ export const WORKBENCH_CAPABILITY_PARITY: readonly WorkbenchCapabilityParityEntr
     feedback: '节点状态、恢复次数和计划总体状态直接来自 workspace snapshot。',
     recovery: {
       source: 'execution_plan nodes 与后端 recovery command 一起在刷新后恢复。',
-      evidence: 'agent/components/AgentWorkspaceView.tsx#tab-plan + agent/runtime/useAgentWorkbench.ts',
+      evidence: 'agent/workbench/piWorkbenchViewModel.ts#sessionTreeFromProjection + agent/runtime/piWorkbenchController.ts',
     },
     responsive: '窄屏从任务中心抽屉进入，保持同一阅读顺序。',
     testOwner: 'src/test/WorkbenchCapabilityParity.test.tsx',
-    evidence: ['agent/components/AgentWorkspaceView.tsx#plan', 'agent/workbench/AgentWorkbenchPage.tsx#TASK_CENTER_TABS'],
+    evidence: ['agent/workbench/piWorkbenchViewModel.ts#sessionTreeFromProjection', 'agent/components/PiSessionTimeline.tsx'],
   },
   {
     id: 'subagents',
@@ -225,7 +225,7 @@ export const WORKBENCH_CAPABILITY_PARITY: readonly WorkbenchCapabilityParityEntr
     feedback: '进度条使用 aria-valuenow/aria-valuetext，并对状态使用 polite live region。',
     recovery: {
       source: '训练活动作为 workspace/timeline snapshot 的投影，在会话恢复时重放。',
-      evidence: 'agent/components/AgentTrainingActivity.tsx + agent/runtime/useAgentWorkbench.ts',
+      evidence: 'agent/components/PiSessionTimeline.tsx + agent/workbench/piWorkbenchViewModel.ts',
     },
     responsive: '与主时间线同列，未单独复制到移动侧栏。',
     testOwner: 'src/test/WorkbenchCapabilityParity.test.tsx',
@@ -243,7 +243,7 @@ export const WORKBENCH_CAPABILITY_PARITY: readonly WorkbenchCapabilityParityEntr
     feedback: '恢复操作 busy 状态、恢复次数和“已恢复实时同步”提示可见。',
     recovery: {
       source: '恢复命令、SSE reconnect 和 session refresh 共同恢复执行状态。',
-      evidence: 'agent/components/AgentAttentionRail.tsx#recover + agent/workbench/AgentWorkbenchPage.tsx#recoveredAt',
+      evidence: 'agent/components/PiConnectionRecovery.tsx + agent/workbench/piWorkbenchViewModel.ts#connectionPresentation',
     },
     responsive: '移动端仍需用同一 attention/plan 入口完成恢复；不可仅依赖颜色。',
     testOwner: 'src/test/WorkbenchCapabilityParity.test.tsx',

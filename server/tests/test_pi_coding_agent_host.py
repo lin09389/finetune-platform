@@ -36,6 +36,7 @@ def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda: _FakeCloudProviderRepository(),
     )
 
+
 NOW = datetime(2026, 8, 9, 0, 0, tzinfo=UTC)
 
 
@@ -84,7 +85,10 @@ def _runtime(
         "runtime_provider": "pi",
         "task_mode": "build",
         "workspace": {"id": "workspace-1", "path": str(tmp_path)},
-        "tool_projection": {"application": "controlled", "allowed_tools": ["workspace.read_file"]},
+        "tool_projection": {
+            "application": "controlled",
+            "allowed_tools": ["workspace.read_file"],
+        },
     }
     if adapter_facts:
         metadata["pi_adapter_facts"] = {
@@ -111,34 +115,53 @@ def _runtime(
     repository = AgentRuntimeRepository(db_path)
     registry = WorkerRegistry(repository=repository)
     _register(registry)
-    return repository, registry, PiRuntimeProvider(
-        registry=registry,
-        repository=repository,
-        trusted_platform_root=trusted_platform_root,
+    return (
+        repository,
+        registry,
+        PiRuntimeProvider(
+            registry=registry,
+            repository=repository,
+            trusted_platform_root=trusted_platform_root,
+        ),
     )
 
 
 @pytest.mark.asyncio
-async def test_default_host_is_core_and_keeps_task8_wire_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_default_host_is_coding_agent_and_requires_the_sdk_facts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("PI_SESSION_HOST", raising=False)
-    repository, registry, provider = _runtime(tmp_path, adapter_facts=False)
+    repository, registry, provider = _runtime(tmp_path, adapter_facts=True)
     handle = await provider.start_turn("session-1", "read the file")
+    grant = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    assert grant.type.value == "model.grant"
     assert frame.type.value == "runtime.start_turn"
     assert handle.turn_id == frame.payload.turn.turn_id
-    assert all("__pi_runtime_adapter_facts__" not in tool for tool in frame.payload.turn.tools)
+    assert any(
+        "__pi_runtime_adapter_facts__" in tool for tool in frame.payload.turn.tools
+    )
     assert len(repository.list_journal("session-1")) == 1
 
 
 @pytest.mark.asyncio
-async def test_coding_agent_host_requires_complete_facts_and_persists_safe_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_coding_agent_host_requires_complete_facts_and_persists_safe_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
     repository, registry, provider = _runtime(tmp_path, adapter_facts=True)
     handle = await provider.start_turn("session-1", "read the file")
-    grant_frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    grant_frame = decode_frame(
+        registry.require("runtime-1").connection.pop_outbound(0.1)
+    )
     assert grant_frame.type.value == "model.grant"
     frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
-    marker = next(tool["__pi_runtime_adapter_facts__"] for tool in frame.payload.turn.tools if "__pi_runtime_adapter_facts__" in tool)
+    marker = next(
+        tool["__pi_runtime_adapter_facts__"]
+        for tool in frame.payload.turn.tools
+        if "__pi_runtime_adapter_facts__" in tool
+    )
     assert marker["host"] == "coding-agent"
     assert marker["model"]["provider"] == "python-provider"
     assert marker["workspace"] == {"workspaceId": "workspace-1"}
@@ -169,7 +192,9 @@ async def test_coding_agent_host_compiles_nonempty_resources_and_redacts_private
     )
 
     handle = await provider.start_turn("session-1", "read the file")
-    grant_frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    grant_frame = decode_frame(
+        registry.require("runtime-1").connection.pop_outbound(0.1)
+    )
     assert grant_frame.type.value == "model.grant"
     outbound = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     marker = next(
@@ -179,7 +204,9 @@ async def test_coding_agent_host_compiles_nonempty_resources_and_redacts_private
     )
     resources = marker["resources"]
     assert resources["resources"][0]["canonicalReference"] == "AGENTS.md"
-    assert resources["resources"][0]["byteSize"] == len((tmp_path / "AGENTS.md").read_bytes())
+    assert resources["resources"][0]["byteSize"] == len(
+        (tmp_path / "AGENTS.md").read_bytes()
+    )
     assert len(resources["manifestDigest"]) == 64
     assert resources["workspaceRoot"] == str(tmp_path.resolve())
     assert "platformRoot" not in resources
@@ -257,7 +284,9 @@ async def test_coding_agent_explicit_python_trusted_platform_root_allows_platfor
     )
 
     handle = await provider.start_turn("session-1", "read the file")
-    grant_frame = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
+    grant_frame = decode_frame(
+        registry.require("runtime-1").connection.pop_outbound(0.1)
+    )
     assert grant_frame.type.value == "model.grant"
     outbound = decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1))
     marker = next(
@@ -278,16 +307,23 @@ async def test_coding_agent_explicit_python_trusted_platform_root_allows_platfor
 
 
 @pytest.mark.asyncio
-async def test_coding_agent_host_fails_closed_before_accept_when_facts_are_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_coding_agent_host_fails_closed_before_accept_when_facts_are_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
     repository, registry, provider = _runtime(tmp_path, adapter_facts=False)
     with pytest.raises(PiRuntimeSelectionError, match="adapter facts"):
         await provider.start_turn("session-1", "read the file")
-    assert not any(event.get("event_type") == "runtime.command.accepted" for event in repository.list_journal("session-1"))
+    assert not any(
+        event.get("event_type") == "runtime.command.accepted"
+        for event in repository.list_journal("session-1")
+    )
 
 
 @pytest.mark.asyncio
-async def test_invalid_python_host_selection_fails_closed_before_worker_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_invalid_python_host_selection_fails_closed_before_worker_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("PI_SESSION_HOST", "deepagents")
     repository, registry, provider = _runtime(tmp_path, adapter_facts=False)
     with pytest.raises(PiRuntimeSelectionError, match="host selection"):
@@ -326,7 +362,9 @@ async def test_coding_agent_inbound_domains_are_journaled_in_arrival_order_not_d
             operation_id=handle.operation_id,
             sequence=0,
             sent_at=NOW,
-            payload=LifecyclePayload(turn_id=handle.turn_id, tool_call_id="tool-call-1"),
+            payload=LifecyclePayload(
+                turn_id=handle.turn_id, tool_call_id="tool-call-1"
+            ),
         ),
         runtime_instance_id="runtime-1",
     )
@@ -338,7 +376,9 @@ async def test_coding_agent_inbound_domains_are_journaled_in_arrival_order_not_d
             operation_id=handle.operation_id,
             sequence=1,
             sent_at=NOW,
-            payload=LifecyclePayload(turn_id=handle.turn_id),
+            payload=LifecyclePayload(
+                turn_id=handle.turn_id, final_message_id="message-completed-1"
+            ),
         ),
         runtime_instance_id="runtime-1",
     )

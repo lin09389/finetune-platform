@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from agent_runtime.tool_bridge import (
     PI_READ_ONLY_TOOL_NAMES,
+    PI_SESSION_TOOL_NAMES,
     compile_pi_tool_projection,
 )
 
@@ -50,11 +51,12 @@ def test_explicit_empty_projection_exposes_zero_tools_without_defaulting() -> No
 def test_pi_projection_is_read_only_and_never_includes_default_mutation_tools() -> None:
     projection = compile_pi_tool_projection(_session_metadata())
 
-    assert set(projection.tool_names) == set(PI_READ_ONLY_TOOL_NAMES)
+    expected = (*PI_READ_ONLY_TOOL_NAMES, *PI_SESSION_TOOL_NAMES)
+    assert set(projection.tool_names) == set(expected)
     assert "workspace.write_file" not in projection.tool_names
     assert "workspace.edit_file" not in projection.tool_names
     assert "execute" not in projection.tool_names
-    assert all(schema["name"] in PI_READ_ONLY_TOOL_NAMES for schema in projection.schemas)
+    assert all(schema["name"] in expected for schema in projection.schemas)
 
 
 def test_pi_train_or_hybrid_projection_is_empty() -> None:

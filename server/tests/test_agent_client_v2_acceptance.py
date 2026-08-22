@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -418,6 +419,106 @@ def test_ticket_is_one_time_scoped_and_credential_free(tmp_path: Path) -> None:
         with harness.connect(expired.reveal()):
             pass
     assert stale.value.code == 4401
+
+
+def test_timeline_history_pages_canonical_public_outbox_with_session_auth(tmp_path: Path) -> None:
+    harness = _Harness(tmp_path)
+    for sequence in range(5):
+        harness.repository.append_runtime_event(
+            session_id="session-1",
+            frame_id=f"history-frame-{sequence}",
+            operation_id="history-operation",
+            event_type="assistant.text.delta",
+            payload={"sequence": sequence},
+            public_event={
+                "event_type": "conversation.assistant.delta.v1",
+                "message": "Assistant response",
+                "payload": {
+                    "message_id": "message-1",
+                    "turn_id": "turn-1",
+                    "chunk_index": sequence,
+                    "text": f"chunk-{sequence}",
+                    "completed": False,
+                },
+            },
+        )
+
+    response = harness.client.get(
+        "/agent-client/sessions/session-1/timeline",
+        params={"before_sequence": 5, "limit": 2},
+    )
+    assert response.status_code == 200
+    assert [item["sequence"] for item in response.json()["items"]] == [3, 4]
+    assert response.json()["has_more"] is True
+
+
+def test_git_review_reads_the_authorized_session_workspace(tmp_path: Path) -> None:
+    harness = _Harness(tmp_path)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    subprocess.run(["git", "init"], cwd=repository_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "agent@example.test"], cwd=repository_root, check=True)
+    subprocess.run(["git", "config", "user.name", "Agent Test"], cwd=repository_root, check=True)
+    source = repository_root / "app.py"
+    source.write_text("print('one')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repository_root, check=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=repository_root, check=True, capture_output=True)
+    source.write_text("print('two')\n", encoding="utf-8")
+    harness.sessions.update_session("session-1", project_path=str(repository_root))
+
+    response = harness.client.get("/agent-client/sessions/session-1/git")
+
+    assert response.status_code == 200
+    assert response.json()["dirty"] is True
+    assert response.json()["files"][0]["path"] == "app.py"
+    assert str(repository_root) not in response.text
+
+
+def test_git_actions_use_persisted_session_bound_approval_and_recovery(tmp_path: Path) -> None:
+    harness = _Harness(tmp_path)
+    repository_root = tmp_path / "approval-repository"
+    repository_root.mkdir()
+    subprocess.run(["git", "init"], cwd=repository_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "agent@example.test"], cwd=repository_root, check=True)
+    subprocess.run(["git", "config", "user.name", "Agent Test"], cwd=repository_root, check=True)
+    source = repository_root / "app.py"
+    source.write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repository_root, check=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=repository_root, check=True, capture_output=True)
+    source.write_text("changed\n", encoding="utf-8")
+    harness.sessions.update_session("session-1", project_path=str(repository_root))
+
+    requested = harness.client.post(
+        "/agent-client/sessions/session-1/git/actions",
+        json={"action": "discard", "paths": ["app.py"]},
+    )
+    assert requested.status_code == 202
+    part_id = requested.json()["part_id"]
+    part = harness.sessions.get_part(part_id)
+    assert part["session_id"] == "session-1"
+    assert part["status"] == "pending"
+    assert source.read_text(encoding="utf-8") == "changed\n"
+
+    approved = harness.client.post(
+        f"/agent-client/sessions/session-1/git/actions/{part_id}/resolve",
+        json={"approved": True},
+    )
+    assert approved.status_code == 200
+    executed = harness.client.post(
+        "/agent-client/sessions/session-1/git/actions",
+        json={"action": "discard", "paths": ["app.py"], "approval_part_id": part_id},
+    )
+    assert executed.status_code == 200
+    assert executed.json()["state"] == "executed"
+    assert executed.json()["recovery_id"].startswith("gitrec_")
+    assert source.read_text(encoding="utf-8") == "base\n"
+    assert harness.sessions.get_part(part_id)["status"] == "executed"
+
+    replay = harness.client.post(
+        "/agent-client/sessions/session-1/git/actions",
+        json={"action": "discard", "paths": ["app.py"], "approval_part_id": part_id},
+    )
+    assert replay.status_code == 409
 
 
 def test_subprotocol_and_origin_are_fail_closed(tmp_path: Path) -> None:

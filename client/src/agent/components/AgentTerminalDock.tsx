@@ -27,7 +27,7 @@ interface AgentTerminalDockProps {
 /**
  * 终端停靠区：resize 分隔条 + 标题栏 + 懒加载 xterm 面板。
  *
- * 从 AgentWorkbenchPage 抽出，保持 mounted 与 visible 分离——面板可隐藏但 xterm
+ * 从工作台布局中抽出的中性终端面板，保持 mounted 与 visible 分离——面板可隐藏但 xterm
  * 实例不销毁，避免重复 WebSocket 重连。
  */
 export default function AgentTerminalDock({

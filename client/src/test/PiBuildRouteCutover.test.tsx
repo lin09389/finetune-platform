@@ -1,8 +1,10 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render as testingRender, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { ReactElement } from 'react';
+import { VirtuosoMockContext } from 'react-virtuoso';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSession } from '../services/api';
-import type { AgentRuntimePersistence } from '../agent/runtime/useAgentWorkbench';
+import type { AgentRuntimePersistence } from '../agent/runtime/sessionPersistence';
 import type {
   AgentClientTicketGrant,
   AgentClientTicketRequest,
@@ -23,7 +25,6 @@ import {
   type PiWorkbenchTransport,
   type PiWorkbenchTransportFactory,
 } from '../agent/runtime/piWorkbenchController';
-import type { AgentTransport } from '../agent/transport/agentTransport';
 import AgentWorkbenchRoute from '../agent/workbench/AgentWorkbenchRoute';
 import PiAgentWorkbench from '../agent/workbench/PiAgentWorkbench';
 import { timelineEntriesFromProjection } from '../agent/workbench/piWorkbenchViewModel';
@@ -318,28 +319,6 @@ function controllerFixture() {
   return { controller, transports, tickets, timers };
 }
 
-function silentTransport(): AgentTransport {
-  return {
-    listAgents: vi.fn().mockResolvedValue([]),
-    listSessions: vi.fn().mockResolvedValue([]),
-    createSession: vi.fn(),
-    getSession: vi.fn(),
-    updateSessionPreferences: vi.fn(),
-    getWorkspace: vi.fn(),
-    prompt: vi.fn(),
-    interrupt: vi.fn(),
-    decidePermission: vi.fn(),
-    approvePermission: vi.fn(),
-    rejectPermission: vi.fn(),
-    recoverNode: vi.fn(),
-    startAsyncTask: vi.fn(),
-    cancelAsyncTask: vi.fn(),
-    reportDiagnostics: vi.fn().mockResolvedValue({ accepted: 0 }),
-    connectStream: vi.fn().mockReturnValue({ close: vi.fn() }),
-    connectGlobalStream: vi.fn().mockReturnValue({ close: vi.fn() }),
-  } as AgentTransport;
-}
-
 function uniqueCommands(
   commands: Array<{ kind: PiClientCommandKind; commandId: string }>,
   kind?: PiClientCommandKind,
@@ -348,11 +327,23 @@ function uniqueCommands(
   return [...new Set(selected.map((command) => command.commandId))];
 }
 
+function render(ui: ReactElement) {
+  const wrap = (node: ReactElement) => (
+    <VirtuosoMockContext.Provider value={{ viewportHeight: 768, itemHeight: 96 }}>
+      {node}
+    </VirtuosoMockContext.Provider>
+  );
+  const result = testingRender(wrap(ui));
+  return {
+    ...result,
+    rerender: (next: ReactElement) => result.rerender(wrap(next)),
+  };
+}
+
 function renderRoute(activeSessionId: string | null) {
   return render(
     <AgentWorkbenchRoute
       persistence={persistence(activeSessionId)}
-      transport={silentTransport()}
     />,
   );
 }
@@ -399,7 +390,7 @@ describe('Pi Build route classification', () => {
       metadata: { runtime_provider: 'pi' },
     }));
     renderRoute('session-train');
-    expect(await screen.findByTestId('legacy-agent-workbench')).toBeInTheDocument();
+    expect(await screen.findByTestId('workbench-route-legacy-disabled')).toBeInTheDocument();
     expect(screen.queryByTestId('pi-agent-workbench')).not.toBeInTheDocument();
   });
 
@@ -419,7 +410,7 @@ describe('Pi Build route classification', () => {
     expect(screen.queryByTestId('legacy-agent-workbench')).not.toBeInTheDocument();
   });
 
-  it('mounts the independent legacy branch only for an explicit non-Pi session', async () => {
+  it('fails closed for an explicit non-Pi session after the legacy route removal', async () => {
     apiMocks.getAgentSession.mockResolvedValue(sessionFacts({
       id: 'session-legacy',
       agent_id: 'build',
@@ -427,7 +418,7 @@ describe('Pi Build route classification', () => {
       metadata: { runtime_provider: 'deepagents' },
     }));
     renderRoute('session-legacy');
-    expect(await screen.findByTestId('legacy-agent-workbench')).toBeInTheDocument();
+    expect(await screen.findByTestId('workbench-route-legacy-disabled')).toBeInTheDocument();
     expect(screen.queryByTestId('pi-agent-workbench')).not.toBeInTheDocument();
   });
 
@@ -505,7 +496,7 @@ describe('Pi Build route classification', () => {
     }));
     expect(secondHarness.tickets[0]).not.toEqual({ intent: 'create', workspace_id: 'workspace-1' });
     act(() => secondHarness.controller.stop());
-  });
+  }, 15_000);
 });
 
 describe('Pi Workbench snapshot, isolation, and commands', () => {
@@ -547,7 +538,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
         },
       }));
     });
-    const items = screen.getAllByRole('listitem');
+    const items = await screen.findAllByRole('listitem');
     expect(items.map((item) => item.getAttribute('data-entry-id'))).toEqual(['0', '1']);
     expect(screen.getByText('先改样式')).toBeInTheDocument();
     act(() => controller.stop());
@@ -647,7 +638,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
         final_sequence: 0,
       }));
     });
-    expect(screen.getByRole('button', { name: /发\s*送/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '提交任务' })).toBeDisabled();
     expect(screen.getByRole('button', { name: /停止当前任务/ })).toBeDisabled();
     act(() => controller.stop());
   });
@@ -680,7 +671,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     act(() => controller.stop());
   });
 
-  it('sends prompt, steering, follow-up, cancel, branch, and compaction through one controller', async () => {
+  it('uses the conversation composer for steering while keeping cancel and compaction on one controller', async () => {
     const { controller, transports } = controllerFixture();
     render(
       <PiAgentWorkbench
@@ -699,19 +690,15 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     const prompt = screen.getByLabelText('提交任务');
     await userEvent.type(prompt, '继续实现');
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
-    await userEvent.type(screen.getByRole('textbox', { name: '插入引导或追问' }), '先跑测试');
-    await userEvent.click(screen.getByRole('button', { name: /发\s*送/ }));
-    await userEvent.click(screen.getByText('追加追问'));
-    await userEvent.type(screen.getByRole('textbox', { name: '插入引导或追问' }), '补充边界');
-    await userEvent.click(screen.getByRole('button', { name: /发\s*送/ }));
+    await userEvent.type(prompt, '先跑测试');
+    await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
     await userEvent.click(screen.getByRole('button', { name: /停止当前任务/ }));
     await userEvent.click(screen.getByRole('button', { name: '压缩上下文' }));
     expect(uniqueCommands(transports[0]!.commands).map((commandId) => (
       transports[0]!.commands.find((command) => command.commandId === commandId)?.kind
     ))).toEqual([
-      'prompt',
       'steering',
-      'follow_up',
+      'steering',
       'cancel',
       'compaction',
     ]);
@@ -871,7 +858,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     await userEvent.type(prompt, '只发送一次');
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
-    expect(uniqueCommands(transports[0]!.commands, 'prompt')).toHaveLength(1);
+    expect(uniqueCommands(transports[0]!.commands, 'steering')).toHaveLength(1);
     act(() => controller.stop());
   });
 
@@ -891,7 +878,7 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     await userEvent.type(prompt, '继续实现登录页');
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
-    const firstCommands = transports[0]!.commands.filter((command) => command.kind === 'prompt');
+    const firstCommands = transports[0]!.commands.filter((command) => command.kind === 'steering');
     expect(firstCommands).toHaveLength(1);
     const first = firstCommands[0]!;
     expect(first.commandId).toMatch(/^[A-Za-z0-9._:-]{1,200}$/);
@@ -901,26 +888,27 @@ describe('Pi Workbench snapshot, isolation, and commands', () => {
     expect(() => encodePiClientFrame(frame('client.command', {
       command_id: first.commandId,
       idempotency_key: first.idempotencyKey,
-      kind: 'prompt',
-      data: { content: '继续实现登录页' },
+      kind: 'steering',
+      data: { text: '继续实现登录页' },
     } satisfies PiClientCommandPayload))).not.toThrow();
 
     await act(async () => {
       transports[0]!.emitReceipt(frame('server.receipt', {
         command_id: first.commandId,
         idempotency_key: first.idempotencyKey,
-        kind: 'prompt',
+        kind: 'steering',
         state: 'completed',
         duplicate: false,
         result: { accepted: true },
       }));
     });
+    await userEvent.type(prompt, '继续实现登录页');
     await userEvent.click(screen.getByRole('button', { name: '提交任务' }));
-    const promptCommands = transports[0]!.commands.filter((command) => command.kind === 'prompt');
+    const promptCommands = transports[0]!.commands.filter((command) => command.kind === 'steering');
     expect(promptCommands).toHaveLength(2);
     expect(promptCommands[1]!.commandId).not.toBe(first.commandId);
     act(() => controller.stop());
-  });
+  }, 15_000);
 
   it('keeps every mutating command disabled until a current authoritative live snapshot exists', async () => {
     const { controller } = controllerFixture();
