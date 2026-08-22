@@ -1,5 +1,24 @@
 # Pi Runtime Convergence Inventory — Phase A Freeze
 
+> **Phase B outcome (2026-08-22, appended):** every residual recorded below
+> has been deleted or repaired on branch `codex/pi-runtime-convergence-phase-b`
+> (baseline `4190783`): B0 completed the worker frame directions
+> (`worker_registry.py`, commit `100cc5d`); B1 fixed the session model-grant
+> teardown in `worker.ts` (`a648b4a`); B2 deleted the legacy core host
+> (`turn-host.ts`, `bc56af0`) and moved `PI_RUNTIME_ADAPTER_FACTS_KEY` to
+> `electron/pi-runtime/runtime-adapter-facts.ts`; B3 deleted the dormant
+> model broker execution chain — `model_broker.py`, `session-runner.ts`,
+> `platform-model-runtime.ts` (`PlatformModelFact` moved to
+> `native-model-runtime.ts`, sdk-probe now verifies the native grant path,
+> and an ownerless `model.sample` fails closed with close code 4406)
+> (`787b960`); B4 removed the unreachable Agent global-stream reducer state
+> (`d5e7e61`). `server/tests/test_pi_runtime_convergence.py` is 11/11 green
+> and the checker's `EXPECTED_CONVERGENCE_FINDINGS` baseline is empty:
+> standard and `--audit` runs both report 0 blocking / 0 expected / 0 STALE,
+> and any PI009–PI011 finding blocks immediately. The sections below are the
+> historical Phase A snapshot and are intentionally not rewritten. Task 16D
+> remains **WAIVED / DEFERRED — NOT PASS**.
+
 Baseline: `codex/agent-coding-workbench@5d53425` (Task 17 / Coding Workbench
 accepted for local development preview). This document is the inventory behind
 `server/tests/test_pi_runtime_convergence.py` and the PI009–PI011 rules in

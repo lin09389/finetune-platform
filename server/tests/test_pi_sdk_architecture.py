@@ -676,6 +676,42 @@ def test_reintroduced_broker_residual_fails_the_standard_checker_run(
     assert "RESULT blocked: 1 blocking finding(s)" in report
 
 
+def test_reintroduced_core_host_fails_the_standard_checker_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/turn-host.ts", "export class PiTurnHost {}\n")
+    _write(
+        root,
+        "electron/pi-runtime/worker.ts",
+        "import { PiTurnHost } from './turn-host';\n",
+    )
+
+    assert main(["--root", str(root)]) == 1
+    report = capsys.readouterr().out
+    assert "PI009" in report
+    assert "turn-host" in report
+    assert "RESULT blocked: 2 blocking finding(s)" in report
+
+
+def test_reintroduced_grant_teardown_gap_fails_the_standard_checker_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/worker.ts",
+        "private readonly modelGrants = new Map();\n"
+        "private removeCodingHost(id) { this.codingHosts.delete(id); }\n"
+        "private closeAllCodingHosts() { this.codingHosts.clear(); }\n",
+    )
+
+    assert main(["--root", str(root)]) == 1
+    report = capsys.readouterr().out
+    assert "PI011" in report
+    assert "does not release session model grants" in report
+
+
 def test_duplicate_signature_report_marks_every_occurrence_blocking(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
