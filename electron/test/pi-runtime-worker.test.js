@@ -182,6 +182,51 @@ function heartbeatMessage(sequence = 0) {
   };
 }
 
+function startTurnFrame({
+  sessionId = 'session-1',
+  operationId = 'operation-1',
+  turnId = 'turn-1',
+  prompt = 'respond briefly',
+  sequence = 0,
+}) {
+  return {
+    schema_version: 'agent.pi.runtime.v1',
+    frame_id: `start-frame-${sessionId}-${operationId}`,
+    correlation_id: operationId,
+    session_id: sessionId,
+    operation_id: operationId,
+    sequence,
+    type: 'runtime.start_turn',
+    sent_at: '2026-08-02T04:00:00Z',
+    payload: {
+      turn: {
+        contract_kind: 'command',
+        operation_id: operationId,
+        session_id: sessionId,
+        turn_id: turnId,
+        idempotency_key: `${operationId}-idempotency`,
+        prompt_text: prompt,
+        sequence,
+        attempt: 1,
+        requested_at: '2026-08-02T04:00:00Z',
+        model_ref: 'server-authoritative-model',
+        system_prompt: 'You are a bounded Build agent.',
+        tools: [codingAgentFactsTool()],
+      },
+    },
+  };
+}
+
+async function waitFor(predicate, describeState, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = predicate();
+    if (value) return value;
+    if (Date.now() >= deadline) throw new Error(describeState());
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 test('compiled Pi worker registers, heartbeats, reconnects, and closes without token leakage', async (t) => {
   let connectionCount = 0;
   let heartbeatCount = 0;
@@ -688,4 +733,161 @@ test('worker rejects prefixed credential aliases in its child environment', asyn
   const output = child.__output();
   assert.doesNotMatch(output.output, new RegExp(secret));
   assert.doesNotMatch(output.errorOutput, new RegExp(secret));
+});
+
+test('failed turn teardown releases the session model grant', async (t) => {
+  let failureCount = 0;
+  let completedCount = 0;
+  let requestsAfterFirstFailure = -1;
+  let noGrantRequestCount = -1;
+  // The first turn burns the SDK retry budget against a failing provider;
+  // later calls succeed, so any stale-grant reuse would complete instead
+  // of failing closed.
+  const provider = await startFakeOpenAIProvider({
+    replyFor: (call) => (call <= 3 ? { error: 'model unavailable', status: 500 } : { text: 'fresh grant response' }),
+  });
+  const { server, url } = await localServer((socket) => {
+    socket.on('message', (message) => {
+      const value = JSON.parse(message.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify(acceptedHandshake()));
+        setTimeout(() => {
+          socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+          socket.send(JSON.stringify(startTurnFrame({ sessionId: 'session-1', operationId: 'op-fail' })));
+        }, 10);
+        return;
+      }
+      if (value.type === 'turn.failed') {
+        failureCount += 1;
+        if (failureCount === 1) {
+          requestsAfterFirstFailure = provider.requests.length;
+          setTimeout(() => {
+            // Retry the session WITHOUT a fresh grant: the released grant
+            // must make the host fail before any provider request.
+            socket.send(JSON.stringify(startTurnFrame({ sessionId: 'session-1', operationId: 'op-no-grant' })));
+          }, 10);
+        } else if (failureCount === 2) {
+          noGrantRequestCount = provider.requests.length;
+          setTimeout(() => {
+            socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+            socket.send(JSON.stringify(startTurnFrame({ sessionId: 'session-1', operationId: 'op-recovery' })));
+          }, 10);
+        }
+      }
+      if (value.type === 'turn.completed') completedCount += 1;
+    });
+  });
+  t.after(() => { server.close(); provider.server.close(); });
+  const child = spawnWorker(url);
+  t.after(() => { if (!child.killed) child.kill(); });
+  await child.__status((status) => status.type === 'ready');
+
+  await waitFor(
+    () => completedCount >= 1 && noGrantRequestCount >= 0,
+    () => `grant lifecycle timeout failures=${failureCount} completed=${completedCount} requests=${provider.requests.length} statuses=${JSON.stringify(child.__output().statuses)} stderr=${child.__output().errorOutput}`,
+  );
+  assert.ok(requestsAfterFirstFailure >= 1, 'the first turn must reach the provider through the granted native runtime');
+  assert.equal(noGrantRequestCount, requestsAfterFirstFailure, 'a turn after host teardown must not reuse the released grant');
+  assert.ok(provider.requests.length > noGrantRequestCount, 'a fresh grant must restore the native model path');
+
+  child.stdin.write('{"type":"close"}\n');
+  await once(child, 'exit');
+});
+
+test('websocket reconnect drops every session model grant until Python re-issues one', async (t) => {
+  let connectionCount = 0;
+  let failureCount = 0;
+  let completed = false;
+  const provider = await startFakeOpenAIProvider({ replyFor: () => ({ text: 'post-reconnect response' }) });
+  const { server, url } = await localServer((socket) => {
+    connectionCount += 1;
+    socket.on('message', (message) => {
+      const value = JSON.parse(message.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify(acceptedHandshake()));
+        if (connectionCount === 1) {
+          setTimeout(() => {
+            socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+            socket.send(JSON.stringify(grantFrameFor('session-2', `http://127.0.0.1:${provider.port}/v1`)));
+            socket.close(1011, 'test reconnect with live grants');
+          }, 20);
+        } else {
+          setTimeout(() => {
+            socket.send(JSON.stringify(startTurnFrame({ sessionId: 'session-1', operationId: 'op-reconnect-1' })));
+          }, 10);
+        }
+        return;
+      }
+      if (value.type === 'turn.failed') {
+        failureCount += 1;
+        if (failureCount === 1) {
+          setTimeout(() => {
+            socket.send(JSON.stringify(startTurnFrame({ sessionId: 'session-2', operationId: 'op-reconnect-2' })));
+          }, 10);
+        } else if (failureCount === 2) {
+          setTimeout(() => {
+            socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+            socket.send(JSON.stringify(startTurnFrame({ sessionId: 'session-1', operationId: 'op-recovery' })));
+          }, 10);
+        }
+      }
+      if (value.type === 'turn.completed') completed = true;
+    });
+  });
+  t.after(() => { server.close(); provider.server.close(); });
+  const child = spawnWorker(url);
+  t.after(() => { if (!child.killed) child.kill(); });
+  await child.__status((status) => status.type === 'ready');
+  await child.__status((status) => status.type === 'reconnecting');
+  await child.__status((status) => status.type === 'ready' && status.connection_attempt >= 2);
+
+  await waitFor(
+    () => completed && failureCount >= 2,
+    () => `reconnect grant timeout failures=${failureCount} completed=${completed} requests=${provider.requests.length} statuses=${JSON.stringify(child.__output().statuses)}`,
+  );
+  // Both post-reconnect turns failed closed before the recovery grant was
+  // issued (failureCount reached 2 first), so every provider request below
+  // necessarily belongs to the freshly granted turn.
+  assert.ok(provider.requests.length >= 1, 'only the freshly granted recovery turn may reach the provider');
+
+  child.stdin.write('{"type":"close"}\n');
+  await once(child, 'exit');
+});
+
+test('session model grants never cross sessions and never leak into worker output', async (t) => {
+  let failureCount = 0;
+  let completed = false;
+  const provider = await startFakeOpenAIProvider({ replyFor: () => ({ text: 'ok' }) });
+  const { server, url } = await localServer((socket) => {
+    socket.on('message', (message) => {
+      const value = JSON.parse(message.toString());
+      if (value.type === 'runtime.handshake') {
+        socket.send(JSON.stringify(acceptedHandshake()));
+        setTimeout(() => {
+          socket.send(JSON.stringify(grantFrameFor('session-1', `http://127.0.0.1:${provider.port}/v1`)));
+          socket.send(JSON.stringify(startTurnFrame({ sessionId: 'session-2', operationId: 'op-cross' })));
+        }, 10);
+        return;
+      }
+      if (value.type === 'turn.failed') failureCount += 1;
+      if (value.type === 'turn.completed') completed = true;
+    });
+  });
+  t.after(() => { server.close(); provider.server.close(); });
+  const child = spawnWorker(url);
+  t.after(() => { if (!child.killed) child.kill(); });
+  await child.__status((status) => status.type === 'ready');
+
+  await waitFor(
+    () => failureCount >= 1,
+    () => `cross-session grant timeout failures=${failureCount} completed=${completed} requests=${provider.requests.length}`,
+  );
+  assert.equal(completed, false, 'a session without its own grant must not complete a turn');
+  assert.equal(provider.requests.length, 0, "session-2 must never consume session-1's grant");
+
+  child.stdin.write('{"type":"close"}\n');
+  await once(child, 'exit');
+  const output = child.__output();
+  assert.doesNotMatch(output.output, /boundary-grant-secret/);
+  assert.doesNotMatch(output.errorOutput, /boundary-grant-secret/);
 });

@@ -744,6 +744,10 @@ class PiTransportWorker {
   private removeCodingHost(sessionId: string, host: CodingAgentHost): void {
     if (this.codingHosts.get(sessionId) !== host) return;
     this.codingHosts.delete(sessionId);
+    // The grant is session-scoped and issued for this host's lifetime: once
+    // the authoritative host identity is gone, the credential must go with
+    // it. A replacement host requires a fresh Python-issued model.grant.
+    this.modelGrants.delete(sessionId);
     if (this.activeCodingSessionId === sessionId) {
       this.activeCodingSessionId = null;
       this.activeRestoreReady = null;
@@ -755,6 +759,10 @@ class PiTransportWorker {
     if (this.codingHostTeardown) return this.codingHostTeardown;
     const hosts = [...this.codingHosts.entries()];
     this.codingHosts.clear();
+    // Release every grant before awaiting host shutdown so a disconnect,
+    // fatal failure, or worker close can never leave a usable credential in
+    // memory across a reconnect.
+    this.modelGrants.clear();
     this.activeCodingSessionId = null;
     this.activeRestoreReady = null;
     const teardown = Promise.all(hosts.map(async ([, host]) => {

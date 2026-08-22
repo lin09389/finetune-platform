@@ -98,8 +98,6 @@ EXPECTED_CONVERGENCE_FINDINGS: Mapping[ConvergenceSignature, int] = MappingProxy
         ("PI010", "electron/pi-runtime/session-runner.ts", "session-runner-module"): 1,
         ("PI010", "electron/pi-runtime/coding-agent-host.ts", "session-runner-import"): 1,
         ("PI010", "electron/pi-runtime/turn-host.ts", "session-runner-import"): 1,
-        ("PI011", "electron/pi-runtime/worker.ts", "grant-teardown:removeCodingHost"): 1,
-        ("PI011", "electron/pi-runtime/worker.ts", "grant-teardown:closeAllCodingHosts"): 1,
     }
 )
 
