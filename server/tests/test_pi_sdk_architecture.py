@@ -704,3 +704,62 @@ def test_cli_stays_green_with_expected_residuals_and_red_under_audit(
     assert main(["--root", str(root), "--audit"]) == 1
     report = capsys.readouterr().out
     assert "expected Phase A residual" in report
+
+
+def test_duplicate_signature_report_marks_only_the_covered_occurrence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "server/agent_runtime/websocket.py",
+        "from .model_broker import ModelBroker\n"
+        "from agent_runtime.model_broker import ModelBroker as BrokerAgain\n",
+    )
+
+    assert main(["--root", str(root)]) == 1
+    report = capsys.readouterr().out
+
+    assert report.count("[expected Phase A residual - Phase B deletion candidate]") == 1
+    assert report.count("[blocking: beyond the Phase A baseline]") == 1
+    assert "RESULT blocked: 1 blocking finding(s)" in report
+
+
+def test_same_line_duplicate_imports_keep_separate_findings(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "server/agent_runtime/websocket.py",
+        "from .model_broker import ModelBroker; "
+        "from agent_runtime.model_broker import ModelBroker as Again\n",
+    )
+
+    findings = scan_repository(root)
+    expected, unexpected, stale = partition_convergence_findings(findings)
+    imports = [item for item in findings if item.site == "broker-import"]
+
+    assert len(imports) == 2
+    assert imports[0] == imports[1]  # same line: only occurrence count separates them
+    assert len([item for item in expected if item.site == "broker-import"]) == 1
+    assert len([item for item in unexpected if item.site == "broker-import"]) == 1
+
+
+def test_same_line_duplicate_dispatch_tokens_keep_separate_findings(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "server/agent_runtime/websocket.py",
+        "async def relay():\n"
+        "    await b.handle_model_sample(f); await b.handle_model_sample(g)\n",
+    )
+
+    findings = scan_repository(root)
+    expected, unexpected, _ = partition_convergence_findings(findings)
+    dispatches = [item for item in findings if item.site == "broker-dispatch"]
+
+    assert len(dispatches) == 2
+    assert dispatches[0] == dispatches[1]
+    assert len([item for item in expected if item.site == "broker-dispatch"]) == 1
+    assert len([item for item in unexpected if item.site == "broker-dispatch"]) == 1

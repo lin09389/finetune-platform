@@ -986,9 +986,14 @@ def scan_repository(root: str | Path) -> list[Finding]:
                 )
                 break
 
-    findings.extend(scan_convergence_residuals(root_path))
     _scan_runtime_dependencies(root_path, findings)
-    return sorted(set(findings))
+    # Legacy rules keep exact-duplicate collapsing, but convergence findings
+    # must preserve per-occurrence multiplicity: two violations of the same
+    # site on the same line are two findings, otherwise they would collapse
+    # into one and bypass the EXPECTED_CONVERGENCE_FINDINGS counts.
+    merged = sorted(set(findings))
+    merged.extend(scan_convergence_residuals(root_path))
+    return sorted(merged)
 
 
 def architecture_inventory(root: str | Path) -> list[tuple[str, str, str]]:
@@ -1030,24 +1035,28 @@ def architecture_inventory(root: str | Path) -> list[tuple[str, str, str]]:
 
 def _print_report(
     root: Path,
-    findings: Sequence[Finding],
     *,
-    expected: Sequence[Finding] = (),
-    stale: Sequence[ConvergenceSignature] = (),
-    blocking: Sequence[Finding] = (),
+    expected: Sequence[Finding],
+    unexpected: Sequence[Finding],
+    stale: Sequence[ConvergenceSignature],
+    blocking: Sequence[Finding],
 ) -> None:
     print(f"Pi SDK architecture inventory: {root}")
     for category, path, reason in architecture_inventory(root):
         print(f"INVENTORY {category}: {path} - {reason}")
-    expected_signatures = {_convergence_signature(item) for item in expected}
-    if findings:
-        for item in findings:
-            suffix = (
-                " [expected Phase A residual - Phase B deletion candidate]"
-                if _convergence_signature(item) in expected_signatures
-                else ""
-            )
-            print(f"[{item.rule_id}] {item.path}:{item.line} - {item.reason}{suffix}")
+    # Marks are per occurrence, not per signature: when a duplicate site
+    # exceeds its baseline count, only the covered occurrence is labelled
+    # expected and the extra one is visibly blocking.
+    for item in expected:
+        print(
+            f"[{item.rule_id}] {item.path}:{item.line} - {item.reason}"
+            " [expected Phase A residual - Phase B deletion candidate]"
+        )
+    for item in unexpected:
+        print(
+            f"[{item.rule_id}] {item.path}:{item.line} - {item.reason}"
+            " [blocking: beyond the Phase A baseline]"
+        )
     for rule_id, path, site in stale:
         print(
             f"STALE {rule_id} {path} ({site}) - expected residual no longer reproduces; "
@@ -1090,7 +1099,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     blocking = list(unexpected)
     if args.audit:
         blocking = blocking + expected
-    _print_report(root, findings, expected=expected, stale=stale, blocking=blocking)
+    _print_report(
+        root,
+        expected=expected,
+        unexpected=unexpected,
+        stale=stale,
+        blocking=blocking,
+    )
     return 0 if args.report_only or not blocking else 1
 
 
