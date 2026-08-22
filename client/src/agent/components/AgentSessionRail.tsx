@@ -46,7 +46,6 @@ function readSessionPreferences(): SessionPreferences {
 interface AgentSessionRailProps {
   sessions: RecentAgentSession[];
   activeSessionId: string | null;
-  unreadSessionIds?: string[];
   onNew: () => void;
   onSelect: (sessionId: string) => void;
   onUpdatePreferences?: (
@@ -63,7 +62,6 @@ interface AgentSessionRailProps {
 export default function AgentSessionRail({
   sessions,
   activeSessionId,
-  unreadSessionIds,
   onNew,
   onSelect,
   onUpdatePreferences,
@@ -267,9 +265,6 @@ export default function AgentSessionRail({
                           >
                             {TASK_MODE_LABELS[session.taskMode]}
                           </span>
-                        ) : null}
-                        {unreadSessionIds?.includes(session.id) ? (
-                          <span className={styles.unreadDot} aria-label="有新动态" />
                         ) : null}
                       </span>
                     </button>

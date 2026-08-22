@@ -111,25 +111,7 @@
   background: var(--success);
 }
 
-.unreadDot {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 auto;
-  margin-left: auto;
-  border-radius: 50%;
-  background: var(--accent-primary);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 25%, transparent);
-  animation: agentUnreadPulse 1.8s ease-in-out infinite;
-}
-
-@keyframes agentUnreadPulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.5; }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .unreadDot { animation: none; }
-
   .trainingActivityCard { transition: none; }
 }
 
