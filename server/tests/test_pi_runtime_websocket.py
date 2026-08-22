@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -36,12 +35,11 @@ NOW = datetime(2026, 8, 2, 4, 0, tzinfo=UTC)
 INTERNAL_KEY = "internal-service-test-key"
 
 
-def make_app(model_broker: object | None = None) -> tuple[FastAPI, object]:
+def make_app() -> tuple[FastAPI, object]:
     app = FastAPI()
     registry = register_runtime_routes(
         app,
         internal_service_key=INTERNAL_KEY,
-        model_broker=model_broker,
     )
     return app, registry
 
@@ -286,20 +284,12 @@ def test_real_websocket_authentication_negotiation_heartbeat_and_bidirectional_f
             assert registry.get("runtime-1").last_heartbeat_at is not None
 
 
-def test_websocket_dispatches_model_sample_to_broker_without_inbound_queue() -> None:
-    class RecordingBroker:
-        def __init__(self) -> None:
-            self.frames: list[tuple[object, str]] = []
-            self.done = threading.Event()
-
-        async def handle_model_sample(
-            self, frame: object, *, runtime_instance_id: str
-        ) -> None:
-            self.frames.append((frame, runtime_instance_id))
-            self.done.set()
-
-    broker = RecordingBroker()
-    app, registry = make_app(broker)
+def test_websocket_rejects_ownerless_model_sample_fail_closed() -> None:
+    # The model broker was the only model.sample owner and is gone (Phase B3).
+    # The frame stays protocol-decodable (reserved v1 decoder), but a frame
+    # with no production owner must close the transport fail-closed and must
+    # never reach the application inbound queue.
+    app, registry = make_app()
     with TestClient(LoopbackClientApp(app)) as client:
         response = bootstrap(client)
         ws_path = response["websocket_url"].split("127.0.0.1:8010", 1)[-1]
@@ -309,11 +299,13 @@ def test_websocket_dispatches_model_sample_to_broker_without_inbound_queue() -> 
         ) as websocket:
             websocket.send_json(handshake("runtime-1", "process-1"))
             websocket.receive_json()
+            registration = registry.get("runtime-1")
             websocket.send_bytes(encode_frame(model_sample_frame()))
-            assert broker.done.wait(1.0)
-            assert registry.get("runtime-1").connection.inbound.qsize() == 0
-    assert len(broker.frames) == 1
-    assert broker.frames[0][1] == "runtime-1"
+            closed = websocket.receive()
+            assert closed["type"] == "websocket.close"
+            assert closed["code"] == CLOSE_PROTOCOL_ERROR
+            assert registration is not None
+            assert registration.connection.inbound.qsize() == 0
 
 
 def test_bad_token_is_rejected_before_websocket_accept() -> None:

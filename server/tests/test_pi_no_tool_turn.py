@@ -26,6 +26,25 @@ from agent_session.repository import AgentSessionRepository
 NOW = datetime(2026, 8, 4, 4, 0, tzinfo=UTC)
 
 
+class _FakeCloudProviderRepository:
+    """Grant assembly source: stable non-secret test credentials only."""
+
+    def get(self, provider_id: str) -> dict[str, object]:
+        return {
+            "api_key": "no-tool-test-grant-secret",
+            "base_url": "http://127.0.0.1:9/v1",
+            "interface_format": "openai",
+        }
+
+
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
+
+
 def _runtime(
     tmp_path: Path,
     *,
@@ -42,6 +61,7 @@ def _runtime(
             "title": "Pi no-tool turn",
             "provider": "openai",
             "model": "server-authoritative-model",
+            "project_path": str(tmp_path),
             "metadata": {
                 "runtime_provider": "pi",
                 "task_mode": "build",
@@ -49,7 +69,30 @@ def _runtime(
                     "application": "controlled",
                     "allowed_tools": list(allowed_tools),
                 },
-                **({"workspace": {"path": str(workspace)}} if workspace is not None else {}),
+                "pi_adapter_facts": {
+                    "model": {
+                        "schemaVersion": "platform.model.v1",
+                        "provider": "python-provider",
+                        "modelId": "persisted-model",
+                        "api": "openai-completions",
+                        "name": "Persisted model",
+                        "reasoning": False,
+                        "input": ["text"],
+                        "contextWindow": 4096,
+                        "maxTokens": 512,
+                    },
+                    "workspace": {"workspaceId": "workspace-1"},
+                    "approval": {"policyVersion": "approval.v1"},
+                    "resources": {
+                        "schemaVersion": "platform.resource-manifest.v1",
+                        "resources": [],
+                    },
+                },
+                **(
+                    {"workspace": {"path": str(workspace)}}
+                    if workspace is not None
+                    else {}
+                ),
             },
         }
     )
@@ -80,6 +123,7 @@ def _lifecycle_frame(
     turn_id: str,
     operation_id: str,
     detail: str | None = None,
+    final_message_id: str | None = None,
 ):
     return frame_type(
         frame_id=frame_id,
@@ -88,12 +132,18 @@ def _lifecycle_frame(
         operation_id=operation_id,
         sequence=0,
         sent_at=NOW,
-        payload={"turn_id": turn_id, "detail": detail},
+        payload={
+            "turn_id": turn_id,
+            "detail": detail,
+            **({"final_message_id": final_message_id} if final_message_id else {}),
+        },
     )
 
 
 @pytest.mark.asyncio
-async def test_opt_in_pi_start_is_durable_before_worker_send_and_has_zero_tools(tmp_path: Path) -> None:
+async def test_opt_in_pi_start_is_durable_before_worker_send_and_has_zero_tools(
+    tmp_path: Path,
+) -> None:
     repository, registry = _runtime(tmp_path)
     provider = PiRuntimeProvider(registry=registry, repository=repository)
 
@@ -102,19 +152,25 @@ async def test_opt_in_pi_start_is_durable_before_worker_send_and_has_zero_tools(
     journal = repository.list_journal("session-1")
     assert journal[0]["event_type"] == "runtime.command.accepted"
     assert journal[0]["payload"]["operation_type"] == "runtime.start_turn"
-    outbound = registry.require("runtime-1").connection.pop_outbound(0.1)
-    assert b"runtime.start_turn" in outbound
+    connection = registry.require("runtime-1").connection
+    grant_wire = connection.pop_outbound(0.1)
+    assert b"model.grant" in grant_wire
+    assert b"runtime.start_turn" in connection.pop_outbound(0.1)
     assert handle.turn_id
     assert handle.operation_id
     assert handle.tools == ()
 
 
 @pytest.mark.asyncio
-async def test_lifecycle_completion_is_committed_and_pi_does_not_call_deepagents(tmp_path: Path) -> None:
+async def test_lifecycle_completion_is_committed_and_pi_does_not_call_deepagents(
+    tmp_path: Path,
+) -> None:
     repository, registry = _runtime(tmp_path)
     provider = PiRuntimeProvider(registry=registry, repository=repository)
     handle = await provider.start_turn("session-1", "Say hello without tools.")
-    registry.require("runtime-1").connection.pop_outbound(0.1)
+    connection = registry.require("runtime-1").connection
+    assert b"model.grant" in connection.pop_outbound(0.1)
+    assert b"runtime.start_turn" in connection.pop_outbound(0.1)
 
     await provider.handle_frame(
         _lifecycle_frame(
@@ -132,6 +188,7 @@ async def test_lifecycle_completion_is_committed_and_pi_does_not_call_deepagents
             turn_id=handle.turn_id,
             operation_id=handle.operation_id,
             detail="hello",
+            final_message_id="message-1",
         ),
         runtime_instance_id="runtime-1",
     )
@@ -141,6 +198,7 @@ async def test_lifecycle_completion_is_committed_and_pi_does_not_call_deepagents
             frame_id="turn-completed-1",
             turn_id=handle.turn_id,
             operation_id=handle.operation_id,
+            final_message_id="message-1",
         ),
         runtime_instance_id="runtime-1",
     )
@@ -170,7 +228,9 @@ async def test_tool_invoke_is_committed_before_gateway_and_replayed_without_reex
     )
     provider = PiRuntimeProvider(registry=registry, repository=repository)
     handle = await provider.start_turn("session-1", "Read the file.")
-    registry.require("runtime-1").connection.pop_outbound(0.1)
+    connection = registry.require("runtime-1").connection
+    assert b"model.grant" in connection.pop_outbound(0.1)
+    assert b"runtime.start_turn" in connection.pop_outbound(0.1)
 
     invocation = CanonicalToolInvocation(
         invocation_id="invocation-1",
@@ -217,28 +277,24 @@ async def test_tool_invoke_is_committed_before_gateway_and_replayed_without_reex
 
 
 @pytest.mark.asyncio
-async def test_cancel_and_api_restart_recover_only_durable_pi_state(tmp_path: Path) -> None:
+async def test_cancel_and_api_restart_recover_only_durable_pi_state(
+    tmp_path: Path,
+) -> None:
     repository, registry = _runtime(tmp_path)
-    cancelled_sessions: list[str] = []
 
-    class RecordingModelBroker:
-        def cancel_session(self, session_id: str) -> int:
-            cancelled_sessions.append(session_id)
-            return 1
-
-    provider = PiRuntimeProvider(
-        registry=registry,
-        repository=repository,
-        model_broker=RecordingModelBroker(),
-    )
+    provider = PiRuntimeProvider(registry=registry, repository=repository)
     handle = await provider.start_turn("session-1", "Wait for cancellation.")
-    registry.require("runtime-1").connection.pop_outbound(0.1)
+    connection = registry.require("runtime-1").connection
+    assert b"model.grant" in connection.pop_outbound(0.1)
+    assert b"runtime.start_turn" in connection.pop_outbound(0.1)
 
     await provider.cancel_turn("session-1")
-    assert cancelled_sessions == ["session-1"]
-    cancel_wire = registry.require("runtime-1").connection.pop_outbound(0.1)
+    cancel_wire = connection.pop_outbound(0.1)
     assert b"runtime.cancel" in cancel_wire
-    assert repository.list_journal("session-1")[1]["event_type"] == "runtime.command.accepted"
+    assert (
+        repository.list_journal("session-1")[1]["event_type"]
+        == "runtime.command.accepted"
+    )
 
     restarted = PiRuntimeProvider(registry=registry, repository=repository)
     await restarted.handle_frame(
@@ -250,10 +306,15 @@ async def test_cancel_and_api_restart_recover_only_durable_pi_state(tmp_path: Pa
         ),
         runtime_instance_id="runtime-1",
     )
-    recovered = restarted._turns["session-1"]  # noqa: SLF001 - recovery contract assertion
+    recovered = restarted._turns[
+        "session-1"
+    ]  # noqa: SLF001 - recovery contract assertion
     assert recovered.operation_id == handle.operation_id
     await restarted.handle_worker_disconnect("runtime-1")
     projection = repository.get_workbench_projection("session-1")
     assert projection is not None
     assert projection["state"]["status"] == "interrupted"
-    assert all("deepagents" not in repr(event).lower() for event in repository.list_journal("session-1"))
+    assert all(
+        "deepagents" not in repr(event).lower()
+        for event in repository.list_journal("session-1")
+    )

@@ -575,7 +575,7 @@ def test_worker_without_grant_map_is_outside_the_teardown_rule(tmp_path: Path) -
     assert not [item for item in scan_repository(root) if item.rule_id == "PI011"]
 
 
-def test_new_file_and_stale_baseline_entries_are_separated(tmp_path: Path) -> None:
+def test_reintroduced_broker_and_core_host_findings_block(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _write(
         root,
@@ -591,20 +591,17 @@ def test_new_file_and_stale_baseline_entries_are_separated(tmp_path: Path) -> No
     findings = scan_repository(root)
     expected, unexpected, stale = partition_convergence_findings(findings)
 
+    # Phase B emptied the baseline: every reintroduced residual blocks.
+    assert expected == []
+    assert stale == []
     assert any(
         item.rule_id == "PI010" and item.path == "server/agent_runtime/websocket.py"
-        for item in expected
+        for item in unexpected
     )
     assert any(item.path == "electron/pi-runtime/new-host.ts" for item in unexpected)
-    assert (
-        "PI010",
-        "server/agent_runtime/websocket.py",
-        "broker-import",
-    ) not in stale
-    assert ("PI010", "server/agent_runtime/pi_provider.py", "broker-wiring") in stale
 
 
-def test_duplicate_broker_import_beyond_baseline_count_blocks(tmp_path: Path) -> None:
+def test_duplicate_broker_import_yields_two_blocking_findings(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _write(
         root,
@@ -617,12 +614,12 @@ def test_duplicate_broker_import_beyond_baseline_count_blocks(tmp_path: Path) ->
     expected, unexpected, stale = partition_convergence_findings(findings)
 
     assert len([item for item in findings if item.site == "broker-import"]) == 2
-    assert len([item for item in expected if item.site == "broker-import"]) == 1
-    assert len([item for item in unexpected if item.site == "broker-import"]) == 1
-    assert ("PI010", "server/agent_runtime/websocket.py", "broker-import") not in stale
+    assert expected == []
+    assert len([item for item in unexpected if item.site == "broker-import"]) == 2
+    assert stale == []
 
 
-def test_missing_site_in_a_partially_deleted_file_reports_stale(tmp_path: Path) -> None:
+def test_partial_broker_chain_still_blocks_per_finding(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _write(
         root,
@@ -635,56 +632,34 @@ def test_missing_site_in_a_partially_deleted_file_reports_stale(tmp_path: Path) 
     findings = scan_repository(root)
     expected, unexpected, stale = partition_convergence_findings(findings)
 
-    assert unexpected == []
-    assert (
-        "PI010",
-        "server/agent_runtime/websocket.py",
-        "broker-construction",
-    ) in stale
-    assert ("PI010", "server/agent_runtime/websocket.py", "broker-import") not in stale
-    assert (
-        "PI010",
-        "server/agent_runtime/websocket.py",
-        "broker-dispatch",
-    ) not in stale
+    assert expected == []
+    assert stale == []
+    assert {item.site for item in unexpected} == {"broker-import", "broker-dispatch"}
 
 
-def test_expected_baseline_records_each_residual_finding_signature() -> None:
-    # PI009 left the baseline in Phase B2 (core host deleted) and PI011 in
-    # B1 (grant teardown fixed): those rules now block on any finding.
-    verified_signatures = {
-        ("PI010", "server/agent_runtime/model_broker.py", "broker-module"),
-        ("PI010", "server/agent_runtime/websocket.py", "broker-import"),
-        ("PI010", "server/agent_runtime/websocket.py", "broker-construction"),
-        ("PI010", "server/agent_runtime/websocket.py", "broker-dispatch"),
-        ("PI010", "server/agent_runtime/pi_provider.py", "broker-wiring"),
-        ("PI010", "electron/pi-runtime/session-runner.ts", "session-runner-module"),
-        ("PI010", "electron/pi-runtime/coding-agent-host.ts", "session-runner-import"),
-    }
-
-    assert set(EXPECTED_CONVERGENCE_FINDINGS) == verified_signatures
-    assert set(EXPECTED_CONVERGENCE_FINDINGS.values()) == {1}
-    assert sum(EXPECTED_CONVERGENCE_FINDINGS.values()) == 7
+def test_expected_baseline_is_empty_after_phase_b() -> None:
+    # B1 fixed grant teardown, B2 removed the core host, B3 removed the
+    # broker chain: no convergence finding may be pre-expected any more.
+    assert not EXPECTED_CONVERGENCE_FINDINGS
 
 
-def test_real_repository_convergence_baseline_stays_fully_expected(
+def test_real_repository_convergence_baseline_is_fully_closed(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = find_repository_root(Path(__file__))
     findings = scan_repository(root)
     expected, unexpected, stale = partition_convergence_findings(findings)
 
-    assert len(expected) == 7
+    assert len(expected) == 0
     assert unexpected == []
     assert stale == []
     assert main(["--root", str(root)]) == 0
-    assert main(["--root", str(root), "--audit"]) == 1
+    assert main(["--root", str(root), "--audit"]) == 0
     report = capsys.readouterr().out
-    assert "RESULT pass: 0 blocking findings (7 expected Phase A residual(s))" in report
-    assert "RESULT blocked: 7 blocking finding(s)" in report
+    assert "RESULT pass: 0 blocking findings (0 expected Phase A residual(s))" in report
 
 
-def test_cli_stays_green_with_expected_residuals_and_red_under_audit(
+def test_reintroduced_broker_residual_fails_the_standard_checker_run(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root = _repo(tmp_path)
@@ -694,13 +669,14 @@ def test_cli_stays_green_with_expected_residuals_and_red_under_audit(
         "from .model_broker import ModelBroker\n",
     )
 
-    assert main(["--root", str(root)]) == 0
+    assert main(["--root", str(root)]) == 1
     assert main(["--root", str(root), "--audit"]) == 1
     report = capsys.readouterr().out
-    assert "expected Phase A residual" in report
+    assert "[blocking: beyond the Phase A baseline]" in report
+    assert "RESULT blocked: 1 blocking finding(s)" in report
 
 
-def test_duplicate_signature_report_marks_only_the_covered_occurrence(
+def test_duplicate_signature_report_marks_every_occurrence_blocking(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root = _repo(tmp_path)
@@ -714,9 +690,11 @@ def test_duplicate_signature_report_marks_only_the_covered_occurrence(
     assert main(["--root", str(root)]) == 1
     report = capsys.readouterr().out
 
-    assert report.count("[expected Phase A residual - Phase B deletion candidate]") == 1
-    assert report.count("[blocking: beyond the Phase A baseline]") == 1
-    assert "RESULT blocked: 1 blocking finding(s)" in report
+    # With the Phase B baseline empty, both occurrences are marked blocking
+    # individually: the per-occurrence report never collapses duplicates.
+    assert report.count("[expected Phase A residual - Phase B deletion candidate]") == 0
+    assert report.count("[blocking: beyond the Phase A baseline]") == 2
+    assert "RESULT blocked: 2 blocking finding(s)" in report
 
 
 def test_same_line_duplicate_imports_keep_separate_findings(tmp_path: Path) -> None:
@@ -734,8 +712,9 @@ def test_same_line_duplicate_imports_keep_separate_findings(tmp_path: Path) -> N
 
     assert len(imports) == 2
     assert imports[0] == imports[1]  # same line: only occurrence count separates them
-    assert len([item for item in expected if item.site == "broker-import"]) == 1
-    assert len([item for item in unexpected if item.site == "broker-import"]) == 1
+    assert expected == []
+    assert len([item for item in unexpected if item.site == "broker-import"]) == 2
+    assert stale == []
 
 
 def test_same_line_duplicate_dispatch_tokens_keep_separate_findings(
@@ -755,5 +734,5 @@ def test_same_line_duplicate_dispatch_tokens_keep_separate_findings(
 
     assert len(dispatches) == 2
     assert dispatches[0] == dispatches[1]
-    assert len([item for item in expected if item.site == "broker-dispatch"]) == 1
-    assert len([item for item in unexpected if item.site == "broker-dispatch"]) == 1
+    assert expected == []
+    assert len([item for item in unexpected if item.site == "broker-dispatch"]) == 2

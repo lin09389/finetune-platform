@@ -64,17 +64,14 @@ PI_HOST_EXCLUDED = frozenset(
     {"electron/pi-runtime/sdk-probe.ts", "electron/pi-runtime/ws.d.ts"}
 )
 
-# --- Pi runtime convergence boundaries (Phase A baseline) -------------------
+# --- Pi runtime convergence boundaries (Phase B complete) -------------------
 #
-# The entries below record each of the 13 residual findings verified by
-# server/tests/test_pi_runtime_convergence.py at
-# codex/agent-coding-workbench@5d53425, keyed by the stable
-# (rule_id, path, site) signature with an expected count (multiset
-# semantics).  Phase B deletes the underlying code; when a signature's
-# findings fall short of its count the CLI prints a STALE line so the
-# baseline gets pruned.  Never widen a count or add a signature to silence a
-# new residual: an occurrence beyond the recorded count, a new site, or a
-# new file blocks immediately.
+# Phase B deleted every residual the Phase A baseline recorded (B1 fixed the
+# grant teardown, B2 removed the core host, B3 removed the broker chain), so
+# the expected baseline is now EMPTY by design: any PI009/PI010/PI011 finding
+# is a blocking regression. Never add an entry here to silence a new
+# residual; reintroducing the core host, a model.sample producer/dispatcher,
+# or incomplete grant teardown must fail the checker outright.
 
 CONVERGENCE_TURN_HOST = "electron/pi-runtime/turn-host.ts"
 CONVERGENCE_SESSION_RUNNER = "electron/pi-runtime/session-runner.ts"
@@ -85,17 +82,7 @@ _GRANT_RELEASE_RE = re.compile(r"\bmodelGrants\s*\.\s*(?:delete|clear)\s*\(")
 
 ConvergenceSignature = tuple[str, str, str]
 
-EXPECTED_CONVERGENCE_FINDINGS: Mapping[ConvergenceSignature, int] = MappingProxyType(
-    {
-        ("PI010", "server/agent_runtime/model_broker.py", "broker-module"): 1,
-        ("PI010", "server/agent_runtime/websocket.py", "broker-import"): 1,
-        ("PI010", "server/agent_runtime/websocket.py", "broker-construction"): 1,
-        ("PI010", "server/agent_runtime/websocket.py", "broker-dispatch"): 1,
-        ("PI010", "server/agent_runtime/pi_provider.py", "broker-wiring"): 1,
-        ("PI010", "electron/pi-runtime/session-runner.ts", "session-runner-module"): 1,
-        ("PI010", "electron/pi-runtime/coding-agent-host.ts", "session-runner-import"): 1,
-    }
-)
+EXPECTED_CONVERGENCE_FINDINGS: Mapping[ConvergenceSignature, int] = MappingProxyType({})
 
 
 @dataclass(frozen=True, order=True)
@@ -692,9 +679,17 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
                     )
                 )
         for pattern, site, reason in (
-            (r"handle_model_sample\s*\(", "broker-dispatch", "model.sample broker dispatcher"),
+            (
+                r"handle_model_sample\s*\(",
+                "broker-dispatch",
+                "model.sample broker dispatcher",
+            ),
             (r"ModelBroker\s*\(", "broker-construction", "model broker construction"),
-            (r"self\._model_broker\s*=", "broker-wiring", "injected model broker wiring"),
+            (
+                r"self\._model_broker\s*=",
+                "broker-wiring",
+                "injected model broker wiring",
+            ),
         ):
             for match in re.finditer(pattern, source):
                 findings.append(
@@ -899,7 +894,9 @@ def scan_repository(root: str | Path) -> list[Finding]:
             "Pi host enables Pi JSONL session authority",
         ),
         (
-            re.compile(r"\.\s*(?:loadExtensions|loadPackages|loadExecutableResources)\s*\("),
+            re.compile(
+                r"\.\s*(?:loadExtensions|loadPackages|loadExecutableResources)\s*\("
+            ),
             "Pi host enables executable resources or provider loaders",
         ),
     )
@@ -917,7 +914,9 @@ def scan_repository(root: str | Path) -> list[Finding]:
             "native model grant module must not log",
         ),
         (
-            re.compile(r"\b(?:writeFileSync|appendFileSync|createWriteStream|writeFile)\s*\("),
+            re.compile(
+                r"\b(?:writeFileSync|appendFileSync|createWriteStream|writeFile)\s*\("
+            ),
             "native model grant module must not persist the grant",
         ),
     )
