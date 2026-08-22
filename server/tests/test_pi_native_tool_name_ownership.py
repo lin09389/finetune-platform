@@ -48,9 +48,9 @@ Frozen policy (this file is the cross-language golden for the mapping):
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
-
 from agent_runtime.contracts import CanonicalToolInvocation
 from agent_runtime.repository import sanitize_public_payload
 from agent_runtime.tool_bridge import (
@@ -146,7 +146,7 @@ def test_legacy_model_facing_names_stay_live_canonical_catalog_names() -> None:
     recovery semantics keyed on canonical names keep working.
     """
 
-    assert MIGRATED_LEGACY_MODEL_FACING_NAMES <= set(PI_TOOL_NAMES)
+    assert set(PI_TOOL_NAMES) >= MIGRATED_LEGACY_MODEL_FACING_NAMES
     projection = compile_pi_tool_projection(
         {
             "runtime_provider": "pi",
@@ -209,9 +209,9 @@ def test_python_projection_shrinks_on_unknown_native_names() -> None:
     for schema in default_projection.schemas:
         name = str(schema["name"])
         assert name in PI_TOOL_NAMES
-        assert name.startswith(("workspace.", "git.", "workflow.")), (
-            "Python must never project a bare native tool name"
-        )
+        assert name.startswith(
+            ("workspace.", "git.", "workflow.")
+        ), "Python must never project a bare native tool name"
 
 
 def test_approval_title_uses_the_python_canonical_name() -> None:

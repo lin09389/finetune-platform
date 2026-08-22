@@ -86,9 +86,37 @@ export interface PlatformToolFailure {
 
 export type PlatformToolDetails = Record<string, unknown>;
 
+/**
+ * Structured outcome of one Canonical Tool Gateway invocation, used by the
+ * native-tool-definitions adapter (Phase D). `resultRef` carries the
+ * tool.result frame's result_ref object when the Gateway fell back to the
+ * managed result store for an oversized payload.
+ */
+export type GatewayToolOutcome =
+  | {
+    readonly status: "success";
+    readonly inlineText: string;
+    readonly output: unknown;
+    readonly resultRef: unknown;
+  }
+  | {
+    readonly status: "error";
+    readonly code: string;
+    readonly message: string;
+  };
+
+interface RawGatewayResult {
+  readonly success: boolean;
+  readonly inlineText: string;
+  readonly output: unknown;
+  readonly resultRef: unknown;
+  readonly code: string;
+  readonly message: string;
+}
+
 interface PendingInvocation {
   readonly invocationId: string;
-  readonly resolve: (result: AgentToolResult<PlatformToolDetails>) => void;
+  readonly resolve: (result: RawGatewayResult) => void;
   readonly reject: (error: Error) => void;
 }
 
@@ -291,7 +319,13 @@ export class PlatformToolOperations {
     return new Promise<AgentToolResult<PlatformToolDetails>>((resolve, reject) => {
       this.queue.push(async () => {
         try {
-          resolve(await this.dispatch(canonicalToolName, toolCallId, params, signal));
+          const raw = await this.request(canonicalToolName, toolCallId, params, signal);
+          resolve(raw.success
+            ? {
+              content: [{ type: "text", text: raw.inlineText }],
+              details: safeDetails(raw.output),
+            }
+            : failResult(raw.code, raw.message));
         } catch (error) {
           reject(error);
         }
@@ -300,33 +334,58 @@ export class PlatformToolOperations {
     });
   }
 
-  private drainQueue(): void {
-    if (this.busy) return;
-    const next = this.queue.shift();
-    if (!next) return;
-    this.busy = true;
-    void next().finally(() => {
-      this.busy = false;
+  /**
+   * Invoke one projected canonical tool for a native-tool operations seam.
+   * The structured outcome keeps the raw Gateway output and result_ref so
+   * native adapters can rebuild Buffers or page managed results; projection
+   * membership and credential hygiene fail closed exactly like the
+   * projection-driven tool path.
+   */
+  invokeGatewayTool(
+    canonicalToolName: string,
+    params: unknown,
+    signal?: AbortSignal,
+  ): Promise<GatewayToolOutcome> {
+    return new Promise<GatewayToolOutcome>((resolve, reject) => {
+      this.queue.push(async () => {
+        try {
+          const raw = await this.request(
+            canonicalToolName,
+            `native-op-${(++this.invocationCounter).toString(36)}`,
+            params,
+            signal,
+          );
+          resolve(raw.success
+            ? { status: "success", inlineText: raw.inlineText, output: raw.output, resultRef: raw.resultRef }
+            : { status: "error", code: raw.code, message: raw.message });
+        } catch (error) {
+          reject(error);
+        }
+      });
       this.drainQueue();
     });
   }
 
-  private async dispatch(
+  private async request(
     canonicalToolName: string,
     toolCallId: string,
     params: unknown,
     signal?: AbortSignal,
-  ): Promise<AgentToolResult<PlatformToolDetails>> {
+  ): Promise<RawGatewayResult> {
     if (this.failure || !this.projection || !this.workspace || !this.approval || !this.sendFrame) {
       const failure = this.failure || { failClosed: true, code: "gateway_unavailable", message: "the Python Gateway boundary is unavailable" };
-      return failResult(failure.code, failure.message);
+      return { success: false, inlineText: "", output: undefined, resultRef: undefined, code: failure.code, message: failure.message };
     }
     const argumentsRecord = requireObject(params, "tool arguments");
-    if (hasForbiddenKey(argumentsRecord)) return failResult("arguments_forbidden", "tool arguments contain a forbidden credential field");
-    if (!this.projection.tools.some((tool) => tool.name === canonicalToolName)) {
-      return failResult("tool_not_projected", "tool is not enabled for this Pi turn");
+    if (hasForbiddenKey(argumentsRecord)) {
+      return { success: false, inlineText: "", output: undefined, resultRef: undefined, code: "arguments_forbidden", message: "tool arguments contain a forbidden credential field" };
     }
-    if (signal?.aborted) return failResult("cancelled", "tool invocation was cancelled");
+    if (!this.projection.tools.some((tool) => tool.name === canonicalToolName)) {
+      return { success: false, inlineText: "", output: undefined, resultRef: undefined, code: "tool_not_projected", message: "tool is not enabled for this Pi turn" };
+    }
+    if (signal?.aborted) {
+      return { success: false, inlineText: "", output: undefined, resultRef: undefined, code: "cancelled", message: "tool invocation was cancelled" };
+    }
     const invocationId = id("pi-tool-invocation", ++this.invocationCounter);
     const invocation = {
       contract_kind: "request",
@@ -342,13 +401,13 @@ export class PlatformToolOperations {
       attempt: 1,
       requested_at: new Date().toISOString(),
     } as JsonObject;
-    return new Promise<AgentToolResult<PlatformToolDetails>>((resolve, reject) => {
+    return new Promise<RawGatewayResult>((resolve, reject) => {
       const pending: PendingInvocation = { invocationId, resolve, reject };
       this.pending.set(invocationId, pending);
       if (signal) {
         const abort = (): void => {
           if (!this.pending.delete(invocationId)) return;
-          resolve(failResult("cancelled", "tool invocation was cancelled"));
+          resolve({ success: false, inlineText: "", output: undefined, resultRef: undefined, code: "cancelled", message: "tool invocation was cancelled" });
         };
         if (signal.aborted) {
           abort();
@@ -370,12 +429,23 @@ export class PlatformToolOperations {
         };
         void Promise.resolve(this.sendFrame?.(decodeFrame(encodeFrame(frame)))).catch(() => {
           if (!this.pending.delete(invocationId)) return;
-          resolve(failResult("gateway_transport_error", "the Python Gateway transport failed"));
+          resolve({ success: false, inlineText: "", output: undefined, resultRef: undefined, code: "gateway_transport_error", message: "the Python Gateway transport failed" });
         });
       } catch (_error) {
         this.pending.delete(invocationId);
-        resolve(failResult("gateway_transport_error", "the Python Gateway transport failed"));
+        resolve({ success: false, inlineText: "", output: undefined, resultRef: undefined, code: "gateway_transport_error", message: "the Python Gateway transport failed" });
       }
+    });
+  }
+
+  private drainQueue(): void {
+    if (this.busy) return;
+    const next = this.queue.shift();
+    if (!next) return;
+    this.busy = true;
+    void next().finally(() => {
+      this.busy = false;
+      this.drainQueue();
     });
   }
 
@@ -391,13 +461,17 @@ export class PlatformToolOperations {
     if (result.status === "success") {
       const inlineText = typeof result.inline_text === "string" ? result.inline_text : "";
       pending.resolve({
-        content: [{ type: "text", text: inlineText }],
-        details: safeDetails(result.output),
+        success: true,
+        inlineText,
+        output: result.output,
+        resultRef: result.result_ref === undefined || result.result_ref === null ? undefined : result.result_ref,
+        code: "",
+        message: "",
       });
     } else {
       const code = typeof result.error_code === "string" ? result.error_code : "tool_gateway_error";
       const message = safeGatewayMessage(code);
-      pending.resolve(failResult(code, message));
+      pending.resolve({ success: false, inlineText: "", output: undefined, resultRef: undefined, code, message });
     }
     return true;
   }
@@ -405,7 +479,7 @@ export class PlatformToolOperations {
   abort(): void {
     for (const [invocationId, pending] of this.pending) {
       this.pending.delete(invocationId);
-      pending.resolve(failResult("cancelled", "tool invocation was cancelled"));
+      pending.resolve({ success: false, inlineText: "", output: undefined, resultRef: undefined, code: "cancelled", message: "tool invocation was cancelled" });
     }
   }
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -862,3 +863,108 @@ def test_new_model_sample_producer_fails_the_standard_checker_run(
     report = capsys.readouterr().out
     assert "PI010" in report
     assert "model.sample" in report
+
+
+# --- Phase D native tool factory containment (narrow PI007 exemption) --------
+
+_VALID_NATIVE_MODULE = """export const NATIVE_TOOL_GATEWAY_NAMES = Object.freeze({
+  read: "workspace.read_file",
+  ls: "workspace.ls",
+  find: "workspace.glob",
+  write: "workspace.write_file",
+  edit: "workspace.edit_file",
+  bash: "workspace.execute",
+});
+export const MIGRATED_NATIVE_FAMILIES = Object.freeze(["read"]);
+const def = factories.createReadToolDefinition("/workspace", {});
+"""
+
+
+def test_native_tool_factory_reference_outside_the_adapter_fails(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/coding-agent-host.ts",
+        "const def = sdk.createReadToolDefinition('/workspace', {});\n",
+    )
+
+    assert "PI007" in _ids(root)
+
+
+def test_blocked_native_grep_factory_fails_inside_and_outside_the_adapter(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/native-tool-definitions.ts",
+        "const def = sdk.createGrepToolDefinition('/workspace', {});\n",
+    )
+    # sdk-probe.ts is excluded from the legacy host rules but the factory
+    # containment scan still covers it.
+    _write(
+        root,
+        "electron/pi-runtime/sdk-probe.ts",
+        "const grep = sdk.createGrepToolDefinition('/workspace', {});\n",
+    )
+
+    findings = [item for item in scan_repository(root) if item.rule_id == "PI007"]
+    assert any("grep factory" in item.reason for item in findings)
+    assert {item.path for item in findings if "grep factory" in item.reason} == {
+        "electron/pi-runtime/native-tool-definitions.ts",
+        "electron/pi-runtime/sdk-probe.ts",
+    }
+
+
+def test_native_tool_mapping_divergence_fails(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/native-tool-definitions.ts",
+        _VALID_NATIVE_MODULE.replace(
+            'read: "workspace.read_file"', 'read: "workspace.read"'
+        ),
+    )
+
+    findings = [item for item in scan_repository(root) if item.rule_id == "PI007"]
+    assert any("golden" in item.reason for item in findings)
+
+
+def test_unknown_migrated_native_family_fails(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/native-tool-definitions.ts",
+        _VALID_NATIVE_MODULE.replace('["read"]', '["read", "grep"]'),
+    )
+
+    findings = [item for item in scan_repository(root) if item.rule_id == "PI007"]
+    assert any("unknown family" in item.reason for item in findings)
+
+
+def test_valid_native_tool_module_produces_no_containment_findings(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/native-tool-definitions.ts", _VALID_NATIVE_MODULE)
+
+    assert not [item for item in scan_repository(root) if item.rule_id == "PI007"]
+
+
+def test_real_repo_native_tool_mapping_matches_the_frozen_golden() -> None:
+    from scripts.check_pi_sdk_architecture import FROZEN_NATIVE_TOOL_GATEWAY_NAMES
+
+    real_root = Path(__file__).resolve().parents[2]
+    source = (real_root / "electron/pi-runtime/native-tool-definitions.ts").read_text(
+        encoding="utf-8"
+    )
+    mapping = re.search(
+        r"NATIVE_TOOL_GATEWAY_NAMES[^=]*=\s*Object\.freeze\(\{(.*?)\}\)",
+        source,
+        re.DOTALL,
+    )
+    assert mapping is not None
+    pairs = dict(re.findall(r'(\w+)\s*:\s*"([a-z_.]+)"', mapping.group(1)))
+    assert pairs == dict(FROZEN_NATIVE_TOOL_GATEWAY_NAMES)

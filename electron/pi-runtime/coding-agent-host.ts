@@ -26,6 +26,11 @@ import {
   PLATFORM_MODEL_SCHEMA_VERSION,
 } from "./native-model-runtime";
 import {
+  createNativeToolDefinitions,
+  migratedLegacyToolNames,
+  nativeModelFacingName,
+} from "./native-tool-definitions";
+import {
   PlatformToolOperations,
   PLATFORM_TOOL_PROJECTION_SCHEMA_VERSION,
   type PlatformToolProjection,
@@ -651,6 +656,7 @@ export class CodingAgentHost {
   private session: AgentSession | null = null;
   private store: PlatformSessionStore | null = null;
   private toolOperations: PlatformToolOperations | null = null;
+  private nativeDefinitions: ReadonlyMap<string, ToolDefinition> | null = null;
   private modelRuntime: ModelRuntime | null = null;
   private model: Model<Api> | null = null;
   private sessionToolDefinitions: readonly ToolDefinition[] | null = null;
@@ -1006,6 +1012,7 @@ export class CodingAgentHost {
     }
     this.session = null;
     this.toolOperations = null;
+    this.nativeDefinitions = null;
     this.modelRuntime = null;
     this.model = null;
     this.sessionToolDefinitions = null;
@@ -1084,28 +1091,51 @@ export class CodingAgentHost {
       sendFrame: (frame) => this.emitFrame(frame),
     });
     if (!this.modelRuntime || !this.model) throw new Error("coding-agent native model runtime is unavailable");
-    const customTools = this.toolOperations.getToolDefinitions();
-    if (customTools.length !== turn.tools.length) throw new Error("coding-agent tool projection failed closed");
+    const projectedTools = this.toolOperations.getToolDefinitions();
+    if (projectedTools.length !== turn.tools.length) throw new Error("coding-agent tool projection failed closed");
+    // Phase D composition: migrated families render from the Pi-native
+    // factories (model-facing native names, native schema/truncation); the
+    // remaining canonical tools stay projection-driven. Order follows the
+    // Python projection exactly.
+    const nativeByCanonical = this.nativeDefinitions ?? new Map<string, ToolDefinition>();
+    const composedTools = turn.tools.map((tool, index) => {
+      const canonical = text(asRecord(tool)?.name, `tool ${index} name`);
+      return nativeByCanonical.get(canonical) ?? projectedTools[index];
+    });
+    const modelFacingNames = turn.tools.map((tool) => {
+      const canonical = text(asRecord(tool)?.name, "tool name");
+      return nativeModelFacingName(canonical) ?? canonical;
+    });
     if (!this.sessionToolDefinitions) {
-      this.sessionToolDefinitions = customTools.map((definition) => ({
-        ...definition,
-        execute: (...args: unknown[]) => {
-          const active = this.toolOperations;
-          const current = active?.getToolDefinitions().find((item) => item.name === definition.name);
-          if (!current) throw new Error("coding-agent tool operation is unavailable");
-          return (current.execute as unknown as (...parameters: unknown[]) => Promise<unknown>)(...args);
-        },
-      })) as unknown as readonly ToolDefinition[];
-    } else if (this.sessionToolDefinitions.some((definition, index) => definition.name !== customTools[index]?.name)) {
+      this.sessionToolDefinitions = turn.tools.map((tool, index) => {
+        const canonical = text(asRecord(tool)?.name ?? "", `tool ${index} name`);
+        const native = nativeByCanonical.get(canonical);
+        if (native) return native;
+        // Projection-driven definitions re-dispatch through the current
+        // turn's operations; native definitions already resolve the current
+        // Gateway transport inside their operations closures, so they keep
+        // their own execute.
+        const definition = projectedTools[index];
+        return {
+          ...definition,
+          execute: (...args: unknown[]) => {
+            const active = this.toolOperations;
+            const current = active?.getToolDefinitions().find((item) => item.name === canonical);
+            if (!current) throw new Error("coding-agent tool operation is unavailable");
+            return (current.execute as unknown as (...parameters: unknown[]) => Promise<unknown>)(...args);
+          },
+        } as unknown as ToolDefinition;
+      }) as unknown as readonly ToolDefinition[];
+    } else if (this.sessionToolDefinitions.some((definition, index) => definition.name !== composedTools[index]?.name)) {
       throw new Error("coding-agent tool projection changed across turns");
     }
     if (this.session) {
       const active = this.session.getActiveToolNames();
-      if (active.length !== turn.tools.length || active.some((name, index) => name !== turn.tools[index].name)) {
+      if (active.length !== modelFacingNames.length || active.some((name, index) => name !== modelFacingNames[index])) {
         throw new Error("coding-agent tool activation changed across turns");
       }
     }
-    this.activeToolNames = [...customTools.map((tool) => tool.name)];
+    this.activeToolNames = [...modelFacingNames];
   }
 
   private async initialize(
@@ -1186,6 +1216,19 @@ export class CodingAgentHost {
       ...(restoreState ? { restoreState } : {}),
     });
     for (const message of initialMessages) this.store.appendMessage(message as unknown as Message);
+    if (restoreState) this.assertRestorableNativeToolContract();
+    if (!this.nativeDefinitions) {
+      this.nativeDefinitions = await createNativeToolDefinitions({
+        dispatch: {
+          invoke: (canonicalName, args, signal) => {
+            const operations = this.toolOperations;
+            if (!operations) return Promise.reject(new Error("coding-agent tool operation is unavailable"));
+            return operations.invokeGatewayTool(canonicalName, args, signal);
+          },
+        },
+        projectionTools: turn.tools.map((tool) => text(asRecord(tool)?.name, "tool name")),
+      });
+    }
     this.createTurnAdapters(turn);
     const resourceLoader = await createPlatformResourceLoader({
       workspaceRoot: root,
@@ -1223,7 +1266,7 @@ export class CodingAgentHost {
       model: this.model,
       thinkingLevel: (restoreState?.thinking_level || (turn.facts.model.reasoning ? "medium" : "off")) as ThinkingLevel,
         noTools: "all",
-      tools: turn.tools.map((tool) => text(asRecord(tool)?.name, "tool name")),
+      tools: this.modelFacingToolNames(turn),
       customTools: [...this.sessionToolDefinitions],
     });
     this.session = result.session;
@@ -1231,7 +1274,8 @@ export class CodingAgentHost {
     // manifest ResourceLoader contributions before each turn.  No mutable
     // internal systemPrompt field is assigned here.
     const active = this.session.getActiveToolNames();
-    if (active.length !== turn.tools.length || active.some((name, index) => name !== turn.tools[index].name)) {
+    const expectedNames = this.modelFacingToolNames(turn);
+    if (active.length !== expectedNames.length || active.some((name, index) => name !== expectedNames[index])) {
       throw new Error("coding-agent tool activation failed closed");
     }
     this.activeToolNames = [...active];
@@ -1241,6 +1285,44 @@ export class CodingAgentHost {
   private requireTurn(): TurnRecord {
     if (!this.turn) throw new Error("coding-agent turn is not initialized");
     return this.turn;
+  }
+
+  /** Model-facing activation names: native names for migrated families. */
+  private modelFacingToolNames(turn: TurnRecord): string[] {
+    return turn.tools.map((tool) => {
+      const canonical = text(asRecord(tool)?.name, "tool name");
+      return nativeModelFacingName(canonical) ?? canonical;
+    });
+  }
+
+  /**
+   * Fail closed on restoring a pre-native session whose persisted SDK
+   * history references migrated legacy canonical tool names (D4 policy: no
+   * silent upgrades — the user creates a new session instead).
+   */
+  private assertRestorableNativeToolContract(): void {
+    const legacy = migratedLegacyToolNames();
+    if (legacy.size === 0 || !this.store) return;
+    const findLegacyName = (value: unknown): string | undefined => {
+      const record = asRecord(value);
+      if (!record) return undefined;
+      if (typeof record.toolName === "string" && legacy.has(record.toolName)) return record.toolName;
+      const content = Array.isArray(record.content) ? record.content : [];
+      for (const block of content) {
+        const blockRecord = asRecord(block);
+        if (blockRecord?.type === "toolCall" && typeof blockRecord.name === "string" && legacy.has(blockRecord.name)) {
+          return String(blockRecord.name);
+        }
+      }
+      const message = asRecord(record.message);
+      return message ? findLegacyName(message) : undefined;
+    };
+    for (const entry of [...this.store.getState().entries, ...this.store.getState().branch]) {
+      const found = findLegacyName(entry);
+      if (found) {
+        throw new Error(`coding-agent restore rejected a legacy ${found} tool session; create a new session`);
+      }
+    }
   }
 
   private handleNativeEvent(event: AgentSessionEvent): void {

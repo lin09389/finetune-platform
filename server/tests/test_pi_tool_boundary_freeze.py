@@ -50,16 +50,17 @@ def test_pi_tool_name_taxonomy_snapshot() -> None:
         "workspace.git.recovery_restore",
     )
     assert PI_COMMAND_TOOL_NAMES == ("workspace.execute", "workspace.run_tests")
-    assert PI_GIT_TOOL_NAMES == tuple(
-        name
-        for name in PI_MUTATING_TOOL_NAMES
-        if name.startswith("workspace.git.")
+    assert (
+        tuple(
+            name for name in PI_MUTATING_TOOL_NAMES if name.startswith("workspace.git.")
+        )
+        == PI_GIT_TOOL_NAMES
     )
-    assert PI_TOOL_NAMES == (
+    assert (
         *PI_READ_ONLY_TOOL_NAMES,
         *PI_SESSION_TOOL_NAMES,
         *PI_MUTATING_TOOL_NAMES,
-    )
+    ) == PI_TOOL_NAMES
 
 
 def test_taxonomy_sets_are_disjoint_and_ordered() -> None:
@@ -138,9 +139,7 @@ def test_default_build_projection_is_read_only_plus_session_tools() -> None:
     )
     assert projection.blocked is False
     assert len(projection.schemas) == len(projection.tool_names)
-    for name, schema in zip(
-        projection.tool_names, projection.schemas, strict=True
-    ):
+    for name, schema in zip(projection.tool_names, projection.schemas, strict=True):
         assert schema["name"] == name
         assert schema["description"]
         assert isinstance(schema["parameters"], dict)

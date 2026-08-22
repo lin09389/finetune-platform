@@ -64,6 +64,132 @@ PI_HOST_EXCLUDED = frozenset(
     {"electron/pi-runtime/sdk-probe.ts", "electron/pi-runtime/ws.d.ts"}
 )
 
+# --- Phase D native tool definitions (narrow PI007 exemption) ----------------
+NATIVE_TOOL_DEFINITIONS_MODULE = "electron/pi-runtime/native-tool-definitions.ts"
+# The only production module allowed to reference native tool factories —
+# and only the six delegable ones. createGrepToolDefinition can never
+# delegate its search through GrepOperations (BLOCKED BY PINNED SDK
+# OPERATIONS SEAM), so wiring it anywhere is a finding.
+ALLOWED_NATIVE_TOOL_FACTORIES = frozenset(
+    {
+        "createReadToolDefinition",
+        "createLsToolDefinition",
+        "createFindToolDefinition",
+        "createWriteToolDefinition",
+        "createEditToolDefinition",
+        "createBashToolDefinition",
+    }
+)
+FORBIDDEN_NATIVE_TOOL_FACTORIES = frozenset({"createGrepToolDefinition"})
+# Cross-language golden: mirrors server/tests/test_pi_native_tool_name_ownership.py.
+FROZEN_NATIVE_TOOL_GATEWAY_NAMES = {
+    "read": "workspace.read_file",
+    "ls": "workspace.ls",
+    "find": "workspace.glob",
+    "write": "workspace.write_file",
+    "edit": "workspace.edit_file",
+    "bash": "workspace.execute",
+}
+_NATIVE_TOOL_FACTORY_PATTERN = re.compile(
+    r"\b(create(?:Read|Write|Edit|Bash|Grep|Find|Ls)ToolDefinition)\b"
+)
+
+
+def _scan_native_tool_factory_containment(
+    root_path: Path, findings: list[Finding]
+) -> None:
+    """Phase D PI007 narrow exemption enforcement.
+
+    Native tool factories may be referenced only by the adapter module, only
+    by the six delegable families (never grep), and the frozen native→
+    canonical mapping must stay byte-identical to the cross-language golden.
+    The scan deliberately includes PI_HOST_EXCLUDED modules: sdk-probe.ts
+    must not quietly gain a production factory path either.
+    """
+    for path in sorted(root_path.glob(PI_HOST_GLOB)):
+        relative = _relative(root_path, path)
+        if relative.endswith(".d.ts"):
+            continue
+        source = _read(path)
+        for match in _NATIVE_TOOL_FACTORY_PATTERN.finditer(source):
+            factory = match.group(1)
+            if factory in FORBIDDEN_NATIVE_TOOL_FACTORIES:
+                findings.append(
+                    Finding(
+                        "PI007",
+                        relative,
+                        _line(source, match.start()),
+                        "Pi host references the blocked native grep factory "
+                        "(BLOCKED BY PINNED SDK OPERATIONS SEAM)",
+                    )
+                )
+            elif relative != NATIVE_TOOL_DEFINITIONS_MODULE:
+                findings.append(
+                    Finding(
+                        "PI007",
+                        relative,
+                        _line(source, match.start()),
+                        "Pi host references native tool factories outside the "
+                        "native-tool-definitions adapter",
+                    )
+                )
+            elif factory not in ALLOWED_NATIVE_TOOL_FACTORIES:
+                findings.append(
+                    Finding(
+                        "PI007",
+                        relative,
+                        _line(source, match.start()),
+                        "native-tool-definitions references a factory outside "
+                        "the six delegable families",
+                    )
+                )
+        if relative != NATIVE_TOOL_DEFINITIONS_MODULE:
+            continue
+        mapping = re.search(
+            r"NATIVE_TOOL_GATEWAY_NAMES[^=]*=\s*Object\.freeze\(\{(.*?)\}\)",
+            source,
+            re.DOTALL,
+        )
+        pairs = (
+            dict(re.findall(r'(\w+)\s*:\s*"([a-z_.]+)"', mapping.group(1)))
+            if mapping
+            else {}
+        )
+        if pairs != FROZEN_NATIVE_TOOL_GATEWAY_NAMES:
+            findings.append(
+                Finding(
+                    "PI007",
+                    relative,
+                    _line(source, mapping.start()) if mapping else 1,
+                    "native-tool-definitions mapping diverges from the frozen "
+                    "native→canonical golden",
+                )
+            )
+        migrated = re.search(
+            r"MIGRATED_NATIVE_FAMILIES[^=]*=\s*Object\.freeze\(\[(.*?)\]\)",
+            source,
+            re.DOTALL,
+        )
+        enabled = (
+            {
+                item.strip('" ')
+                for item in migrated.group(1).split(",")
+                if item.strip('" ')
+            }
+            if migrated
+            else set()
+        )
+        if not enabled <= set(FROZEN_NATIVE_TOOL_GATEWAY_NAMES):
+            findings.append(
+                Finding(
+                    "PI007",
+                    relative,
+                    _line(source, migrated.start()) if migrated else 1,
+                    "MIGRATED_NATIVE_FAMILIES contains an unknown family",
+                )
+            )
+
+
 # --- Pi runtime convergence boundaries (Phase B complete) -------------------
 #
 # Phase B deleted every residual the Phase A baseline recorded (B1 fixed the
@@ -1006,6 +1132,7 @@ def scan_repository(root: str | Path) -> list[Finding]:
                 )
                 break
 
+    _scan_native_tool_factory_containment(root_path, findings)
     _scan_runtime_dependencies(root_path, findings)
     # Legacy rules keep exact-duplicate collapsing, but convergence findings
     # must preserve per-occurrence multiplicity: two violations of the same
