@@ -167,5 +167,9 @@ Docker configuration, ADR, or acceptance report was touched, and no real
 Agent session, database, or Electron userData was read or migrated. The five
 red tests in `test_pi_runtime_convergence.py` are the intended Phase A
 result; the standard `scripts/check_pi_sdk_architecture.py` run stays green
-via the `EXPECTED_CONVERGENCE_FINDINGS` baseline, and `--audit` reproduces
-the red light on demand.
+via the `EXPECTED_CONVERGENCE_FINDINGS` baseline — a per-finding multiset
+keyed by `(rule_id, path, site)` with expected counts, so each of the 13
+residual findings is recorded individually: an occurrence beyond the
+recorded count, a new site, or a new file blocks immediately, and a missing
+site is reported as STALE — and `--audit` reproduces the red light on
+demand.

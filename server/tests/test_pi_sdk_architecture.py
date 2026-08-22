@@ -11,7 +11,6 @@ from scripts.check_pi_sdk_architecture import (
     main,
     partition_convergence_findings,
     scan_repository,
-    stale_convergence_expectations,
 )
 
 PINNED_VERSION = "0.83.0"
@@ -576,9 +575,7 @@ def test_worker_without_grant_map_is_outside_the_teardown_rule(tmp_path: Path) -
     assert not [item for item in scan_repository(root) if item.rule_id == "PI011"]
 
 
-def test_expected_convergence_baseline_partitions_and_reports_stale(
-    tmp_path: Path,
-) -> None:
+def test_new_file_and_stale_baseline_entries_are_separated(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _write(root, "electron/pi-runtime/turn-host.ts", "export class PiTurnHost {}\n")
     _write(
@@ -588,33 +585,113 @@ def test_expected_convergence_baseline_partitions_and_reports_stale(
     )
 
     findings = scan_repository(root)
-    expected, unexpected = partition_convergence_findings(findings)
-    stale = stale_convergence_expectations(findings)
+    expected, unexpected, stale = partition_convergence_findings(findings)
 
     assert any(
         item.rule_id == "PI009" and item.path == "electron/pi-runtime/turn-host.ts"
         for item in expected
     )
     assert any(item.path == "electron/pi-runtime/new-host.ts" for item in unexpected)
-    assert ("PI009", "electron/pi-runtime/turn-host.ts") not in stale
-    assert ("PI011", "electron/pi-runtime/worker.ts") in stale
+    assert (
+        "PI009",
+        "electron/pi-runtime/turn-host.ts",
+        "turn-host-module",
+    ) not in stale
+    assert (
+        "PI011",
+        "electron/pi-runtime/worker.ts",
+        "grant-teardown:removeCodingHost",
+    ) in stale
 
 
-def test_expected_baseline_covers_every_documented_residual_pair() -> None:
-    verified_pairs = {
-        ("PI009", "electron/pi-runtime/turn-host.ts"),
-        ("PI009", "electron/pi-runtime/worker.ts"),
-        ("PI009", "electron/pi-runtime/coding-agent-host.ts"),
-        ("PI010", "server/agent_runtime/model_broker.py"),
-        ("PI010", "server/agent_runtime/websocket.py"),
-        ("PI010", "server/agent_runtime/pi_provider.py"),
-        ("PI010", "electron/pi-runtime/session-runner.ts"),
-        ("PI010", "electron/pi-runtime/coding-agent-host.ts"),
-        ("PI010", "electron/pi-runtime/turn-host.ts"),
-        ("PI011", "electron/pi-runtime/worker.ts"),
+def test_duplicate_broker_import_beyond_baseline_count_blocks(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "server/agent_runtime/websocket.py",
+        "from .model_broker import ModelBroker\n"
+        "from agent_runtime.model_broker import ModelBroker as BrokerAgain\n",
+    )
+
+    findings = scan_repository(root)
+    expected, unexpected, stale = partition_convergence_findings(findings)
+
+    assert len([item for item in findings if item.site == "broker-import"]) == 2
+    assert len([item for item in expected if item.site == "broker-import"]) == 1
+    assert len([item for item in unexpected if item.site == "broker-import"]) == 1
+    assert ("PI010", "server/agent_runtime/websocket.py", "broker-import") not in stale
+
+
+def test_missing_site_in_a_partially_deleted_file_reports_stale(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "server/agent_runtime/websocket.py",
+        "from .model_broker import ModelBroker\n"
+        "async def relay(frame):\n"
+        "    await broker.handle_model_sample(frame)\n",
+    )
+
+    findings = scan_repository(root)
+    expected, unexpected, stale = partition_convergence_findings(findings)
+
+    assert unexpected == []
+    assert (
+        "PI010",
+        "server/agent_runtime/websocket.py",
+        "broker-construction",
+    ) in stale
+    assert ("PI010", "server/agent_runtime/websocket.py", "broker-import") not in stale
+    assert (
+        "PI010",
+        "server/agent_runtime/websocket.py",
+        "broker-dispatch",
+    ) not in stale
+
+
+def test_expected_baseline_records_each_residual_finding_signature() -> None:
+    verified_signatures = {
+        ("PI009", "electron/pi-runtime/turn-host.ts", "turn-host-module"),
+        ("PI009", "electron/pi-runtime/worker.ts", "turn-host-import"),
+        ("PI009", "electron/pi-runtime/coding-agent-host.ts", "turn-host-import"),
+        ("PI010", "server/agent_runtime/model_broker.py", "broker-module"),
+        ("PI010", "server/agent_runtime/websocket.py", "broker-import"),
+        ("PI010", "server/agent_runtime/websocket.py", "broker-construction"),
+        ("PI010", "server/agent_runtime/websocket.py", "broker-dispatch"),
+        ("PI010", "server/agent_runtime/pi_provider.py", "broker-wiring"),
+        ("PI010", "electron/pi-runtime/session-runner.ts", "session-runner-module"),
+        ("PI010", "electron/pi-runtime/coding-agent-host.ts", "session-runner-import"),
+        ("PI010", "electron/pi-runtime/turn-host.ts", "session-runner-import"),
+        ("PI011", "electron/pi-runtime/worker.ts", "grant-teardown:removeCodingHost"),
+        (
+            "PI011",
+            "electron/pi-runtime/worker.ts",
+            "grant-teardown:closeAllCodingHosts",
+        ),
     }
 
-    assert verified_pairs == set(EXPECTED_CONVERGENCE_FINDINGS)
+    assert set(EXPECTED_CONVERGENCE_FINDINGS) == verified_signatures
+    assert set(EXPECTED_CONVERGENCE_FINDINGS.values()) == {1}
+    assert sum(EXPECTED_CONVERGENCE_FINDINGS.values()) == 13
+
+
+def test_real_repository_convergence_baseline_stays_fully_expected(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = find_repository_root(Path(__file__))
+    findings = scan_repository(root)
+    expected, unexpected, stale = partition_convergence_findings(findings)
+
+    assert len(expected) == 13
+    assert unexpected == []
+    assert stale == []
+    assert main(["--root", str(root)]) == 0
+    assert main(["--root", str(root), "--audit"]) == 1
+    report = capsys.readouterr().out
+    assert (
+        "RESULT pass: 0 blocking findings (13 expected Phase A residual(s))" in report
+    )
+    assert "RESULT blocked: 13 blocking finding(s)" in report
 
 
 def test_cli_stays_green_with_expected_residuals_and_red_under_audit(

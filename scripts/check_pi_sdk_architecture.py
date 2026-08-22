@@ -7,10 +7,12 @@ modules are classified outside the blocking surface.
 
 PI009–PI011 enumerate the runtime convergence residual clusters (legacy core
 turn host, model broker execution chain, incomplete session model grant
-teardown).  On the Phase A baseline every finding they produce matches
-``EXPECTED_CONVERGENCE_FINDINGS``, so the standard CI run stays green; any
-residual beyond that baseline blocks immediately.  ``--audit`` turns the
-expected residuals into blocking findings for an explicit red-light audit run.
+teardown).  ``EXPECTED_CONVERGENCE_FINDINGS`` records each baseline finding
+individually as a multiset entry keyed by ``(rule_id, path, site)`` with an
+expected count, so the standard CI run stays green while any additional
+occurrence, new site, or new file blocks immediately; a baseline entry whose
+findings fall short is reported as STALE.  ``--audit`` turns the expected
+residuals into blocking findings for an explicit red-light audit run.
 """
 
 from __future__ import annotations
@@ -20,9 +22,11 @@ import ast
 import json
 import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 PINNED_PI_VERSION = "0.83.0"
 PI_PACKAGES = (
@@ -62,12 +66,15 @@ PI_HOST_EXCLUDED = frozenset(
 
 # --- Pi runtime convergence boundaries (Phase A baseline) -------------------
 #
-# The pairs below are the residuals verified by
+# The entries below record each of the 13 residual findings verified by
 # server/tests/test_pi_runtime_convergence.py at
-# codex/agent-coding-workbench@5d53425.  Phase B deletes the underlying code;
-# when a pair stops reproducing, prune it here (the CLI prints STALE lines to
-# make a forgotten entry visible).  Never widen this set to silence a new
-# residual: an unexpected finding must stay blocking.
+# codex/agent-coding-workbench@5d53425, keyed by the stable
+# (rule_id, path, site) signature with an expected count (multiset
+# semantics).  Phase B deletes the underlying code; when a signature's
+# findings fall short of its count the CLI prints a STALE line so the
+# baseline gets pruned.  Never widen a count or add a signature to silence a
+# new residual: an occurrence beyond the recorded count, a new site, or a
+# new file blocks immediately.
 
 CONVERGENCE_TURN_HOST = "electron/pi-runtime/turn-host.ts"
 CONVERGENCE_SESSION_RUNNER = "electron/pi-runtime/session-runner.ts"
@@ -76,18 +83,23 @@ CONVERGENCE_WORKER = "electron/pi-runtime/worker.ts"
 CONVERGENCE_GRANT_TEARDOWN_METHODS = ("removeCodingHost", "closeAllCodingHosts")
 _GRANT_RELEASE_RE = re.compile(r"\bmodelGrants\s*\.\s*(?:delete|clear)\s*\(")
 
-EXPECTED_CONVERGENCE_FINDINGS = frozenset(
+ConvergenceSignature = tuple[str, str, str]
+
+EXPECTED_CONVERGENCE_FINDINGS: Mapping[ConvergenceSignature, int] = MappingProxyType(
     {
-        ("PI009", "electron/pi-runtime/turn-host.ts"),
-        ("PI009", "electron/pi-runtime/worker.ts"),
-        ("PI009", "electron/pi-runtime/coding-agent-host.ts"),
-        ("PI010", "server/agent_runtime/model_broker.py"),
-        ("PI010", "server/agent_runtime/websocket.py"),
-        ("PI010", "server/agent_runtime/pi_provider.py"),
-        ("PI010", "electron/pi-runtime/session-runner.ts"),
-        ("PI010", "electron/pi-runtime/coding-agent-host.ts"),
-        ("PI010", "electron/pi-runtime/turn-host.ts"),
-        ("PI011", "electron/pi-runtime/worker.ts"),
+        ("PI009", "electron/pi-runtime/turn-host.ts", "turn-host-module"): 1,
+        ("PI009", "electron/pi-runtime/worker.ts", "turn-host-import"): 1,
+        ("PI009", "electron/pi-runtime/coding-agent-host.ts", "turn-host-import"): 1,
+        ("PI010", "server/agent_runtime/model_broker.py", "broker-module"): 1,
+        ("PI010", "server/agent_runtime/websocket.py", "broker-import"): 1,
+        ("PI010", "server/agent_runtime/websocket.py", "broker-construction"): 1,
+        ("PI010", "server/agent_runtime/websocket.py", "broker-dispatch"): 1,
+        ("PI010", "server/agent_runtime/pi_provider.py", "broker-wiring"): 1,
+        ("PI010", "electron/pi-runtime/session-runner.ts", "session-runner-module"): 1,
+        ("PI010", "electron/pi-runtime/coding-agent-host.ts", "session-runner-import"): 1,
+        ("PI010", "electron/pi-runtime/turn-host.ts", "session-runner-import"): 1,
+        ("PI011", "electron/pi-runtime/worker.ts", "grant-teardown:removeCodingHost"): 1,
+        ("PI011", "electron/pi-runtime/worker.ts", "grant-teardown:closeAllCodingHosts"): 1,
     }
 )
 
@@ -98,6 +110,7 @@ class Finding:
     path: str
     line: int
     reason: str
+    site: str = ""
 
 
 def _portable_path(value: str | Path) -> Path:
@@ -604,6 +617,8 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
     Producer/dispatcher sites are flagged; the reserved private-protocol
     ``model.*`` frame decoders (protocol.py / protocol.ts / golden fixture)
     and the non-production sdk-probe harness are deliberately not flagged.
+    Every finding carries a stable ``site`` so the baseline can be keyed per
+    finding, not per file.
     """
 
     root_path = _portable_path(root).resolve()
@@ -611,15 +626,33 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
 
     if (root_path / CONVERGENCE_TURN_HOST).is_file():
         findings.append(
-            Finding("PI009", CONVERGENCE_TURN_HOST, 1, "legacy core turn host module still exists")
+            Finding(
+                "PI009",
+                CONVERGENCE_TURN_HOST,
+                1,
+                "legacy core turn host module still exists",
+                site="turn-host-module",
+            )
         )
     if (root_path / CONVERGENCE_MODEL_BROKER).is_file():
         findings.append(
-            Finding("PI010", CONVERGENCE_MODEL_BROKER, 1, "Python model broker execution module still exists")
+            Finding(
+                "PI010",
+                CONVERGENCE_MODEL_BROKER,
+                1,
+                "Python model broker execution module still exists",
+                site="broker-module",
+            )
         )
     if (root_path / CONVERGENCE_SESSION_RUNNER).is_file():
         findings.append(
-            Finding("PI010", CONVERGENCE_SESSION_RUNNER, 1, "Node model.sample producer module still exists")
+            Finding(
+                "PI010",
+                CONVERGENCE_SESSION_RUNNER,
+                1,
+                "Node model.sample producer module still exists",
+                site="session-runner-module",
+            )
         )
 
     for relative, path in _convergence_host_modules(root_path):
@@ -628,11 +661,23 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
                 continue
             if _host_import_target(imported.specifier, "turn-host"):
                 findings.append(
-                    Finding("PI009", relative, imported.line, "production Pi host imports the legacy core turn host")
+                    Finding(
+                        "PI009",
+                        relative,
+                        imported.line,
+                        "production Pi host imports the legacy core turn host",
+                        site="turn-host-import",
+                    )
                 )
             if _host_import_target(imported.specifier, "session-runner"):
                 findings.append(
-                    Finding("PI010", relative, imported.line, "production Pi host imports the model.sample producer")
+                    Finding(
+                        "PI010",
+                        relative,
+                        imported.line,
+                        "production Pi host imports the model.sample producer",
+                        site="session-runner-import",
+                    )
                 )
 
     runtime_glob = sorted((root_path / "server/agent_runtime").glob("*.py"))
@@ -644,20 +689,27 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
         for module, line_number in _python_imports(source, relative):
             if module == "model_broker" or module.endswith(".model_broker"):
                 findings.append(
-                    Finding("PI010", relative, line_number, "production Pi runtime imports the model broker")
+                    Finding(
+                        "PI010",
+                        relative,
+                        line_number,
+                        "production Pi runtime imports the model broker",
+                        site="broker-import",
+                    )
                 )
-        for token, reason in (
-            ("handle_model_sample(", "model.sample broker dispatcher"),
-            ("_model_broker", "injected model broker wiring"),
+        for pattern, site, reason in (
+            (r"handle_model_sample\s*\(", "broker-dispatch", "model.sample broker dispatcher"),
+            (r"ModelBroker\s*\(", "broker-construction", "model broker construction"),
+            (r"self\._model_broker\s*=", "broker-wiring", "injected model broker wiring"),
         ):
-            match = re.search(re.escape(token), source)
-            if match:
+            for match in re.finditer(pattern, source):
                 findings.append(
                     Finding(
                         "PI010",
                         relative,
                         _line(source, match.start()),
                         f"production Pi runtime keeps the {reason}",
+                        site=site,
                     )
                 )
 
@@ -674,6 +726,7 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
                             CONVERGENCE_WORKER,
                             1,
                             f"coding host teardown '{method}' not found while session model grants exist",
+                            site=f"grant-teardown:{method}",
                         )
                     )
                     continue
@@ -685,30 +738,45 @@ def scan_convergence_residuals(root: str | Path) -> list[Finding]:
                             CONVERGENCE_WORKER,
                             line_number,
                             f"coding host teardown '{method}' does not release session model grants",
+                            site=f"grant-teardown:{method}",
                         )
                     )
     return findings
 
 
+def _convergence_signature(item: Finding) -> ConvergenceSignature:
+    return (item.rule_id, item.path, item.site)
+
+
 def partition_convergence_findings(
     findings: Sequence[Finding],
-) -> tuple[list[Finding], list[Finding]]:
-    """Split findings into expected Phase A residuals and blocking ones."""
+) -> tuple[list[Finding], list[Finding], list[ConvergenceSignature]]:
+    """Multiset split of findings into expected baseline residuals and extras.
 
-    expected = [
-        item for item in findings if (item.rule_id, item.path) in EXPECTED_CONVERGENCE_FINDINGS
-    ]
-    unexpected = [
-        item for item in findings if (item.rule_id, item.path) not in EXPECTED_CONVERGENCE_FINDINGS
-    ]
-    return expected, unexpected
+    Findings are matched against ``EXPECTED_CONVERGENCE_FINDINGS`` by the
+    stable ``(rule_id, path, site)`` signature.  Occurrences beyond the
+    recorded count are blocking (an extra violation in an already-listed
+    file cannot hide as "known"), and baseline signatures whose findings
+    fall short of the recorded count are returned as stale so a partially
+    deleted cluster cannot silently shrink the baseline.
+    """
 
-
-def stale_convergence_expectations(findings: Sequence[Finding]) -> list[tuple[str, str]]:
-    """Baseline pairs that no longer reproduce (advisory: prune the baseline)."""
-
-    seen = {(item.rule_id, item.path) for item in findings}
-    return sorted(pair for pair in EXPECTED_CONVERGENCE_FINDINGS if pair not in seen)
+    seen: Counter[ConvergenceSignature] = Counter()
+    expected: list[Finding] = []
+    unexpected: list[Finding] = []
+    for item in findings:
+        signature = _convergence_signature(item)
+        seen[signature] += 1
+        if seen[signature] <= EXPECTED_CONVERGENCE_FINDINGS.get(signature, 0):
+            expected.append(item)
+        else:
+            unexpected.append(item)
+    stale = sorted(
+        signature
+        for signature, count in EXPECTED_CONVERGENCE_FINDINGS.items()
+        if seen[signature] < count
+    )
+    return expected, unexpected, stale
 
 
 def scan_repository(root: str | Path) -> list[Finding]:
@@ -965,24 +1033,24 @@ def _print_report(
     findings: Sequence[Finding],
     *,
     expected: Sequence[Finding] = (),
-    stale: Sequence[tuple[str, str]] = (),
+    stale: Sequence[ConvergenceSignature] = (),
     blocking: Sequence[Finding] = (),
 ) -> None:
     print(f"Pi SDK architecture inventory: {root}")
     for category, path, reason in architecture_inventory(root):
         print(f"INVENTORY {category}: {path} - {reason}")
-    expected_pairs = {(item.rule_id, item.path) for item in expected}
+    expected_signatures = {_convergence_signature(item) for item in expected}
     if findings:
         for item in findings:
             suffix = (
                 " [expected Phase A residual - Phase B deletion candidate]"
-                if (item.rule_id, item.path) in expected_pairs
+                if _convergence_signature(item) in expected_signatures
                 else ""
             )
             print(f"[{item.rule_id}] {item.path}:{item.line} - {item.reason}{suffix}")
-    for rule_id, path in stale:
+    for rule_id, path, site in stale:
         print(
-            f"STALE {rule_id} {path} - expected Phase A residual no longer reproduces; "
+            f"STALE {rule_id} {path} ({site}) - expected residual no longer reproduces; "
             "prune EXPECTED_CONVERGENCE_FINDINGS"
         )
     if blocking:
@@ -1018,8 +1086,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[PI000] <root>:1 - {exc}", file=sys.stderr)
         return 2
     findings = scan_repository(root)
-    expected, unexpected = partition_convergence_findings(findings)
-    stale = stale_convergence_expectations(findings)
+    expected, unexpected, stale = partition_convergence_findings(findings)
     blocking = list(unexpected)
     if args.audit:
         blocking = blocking + expected
