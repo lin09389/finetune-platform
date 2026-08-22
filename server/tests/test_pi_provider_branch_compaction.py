@@ -6,7 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from agent_runtime.client_gateway import AgentClientGateway, DefaultAgentClientDispatcher
+from agent_runtime.client_gateway import (
+    AgentClientGateway,
+    DefaultAgentClientDispatcher,
+)
 from agent_runtime.client_protocol import ClientCommandFrame
 from agent_runtime.pi_provider import (
     PiRuntimeProvider,
@@ -21,6 +24,27 @@ from tests.test_pi_steering_queue import _runtime, _start
 NOW = datetime(2026, 8, 10, 4, 0, tzinfo=UTC)
 
 
+class _FakeCloudProviderRepository:
+    """Grant assembly source: stable non-secret test credentials only."""
+
+    def get(self, provider_id: str) -> dict[str, object]:
+        return {
+            "api_key": "branch-test-grant-secret",
+            "base_url": "http://127.0.0.1:9/v1",
+            "interface_format": "openai",
+        }
+
+
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The steering-queue fixture is module-scoped; this file drives the same
+    # start_turn grant path through its own tests.
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
+
+
 async def _settle(provider: PiRuntimeProvider, handle: object) -> None:
     """Drive the started turn to its committed terminal state."""
     await provider.handle_frame(
@@ -31,13 +55,18 @@ async def _settle(provider: PiRuntimeProvider, handle: object) -> None:
             operation_id=str(handle.operation_id),
             sequence=1,
             sent_at=NOW,
-            payload=LifecyclePayload(turn_id=str(handle.turn_id)),
+            payload=LifecyclePayload(
+                turn_id=str(handle.turn_id),
+                final_message_id="branch-final-message",
+            ),
         ),
         runtime_instance_id="runtime-1",
     )
 
 
-def _client_command(kind: str, data: dict[str, object], *, command_id: str, idempotency_key: str) -> ClientCommandFrame:
+def _client_command(
+    kind: str, data: dict[str, object], *, command_id: str, idempotency_key: str
+) -> ClientCommandFrame:
     return ClientCommandFrame(
         schema_version="agent.client.v2",
         type="client.command",
@@ -92,7 +121,9 @@ async def test_branch_session_commits_and_sends_navigate_frame(tmp_path: Path) -
     assert outbound.type.value == "runtime.navigate_tree"
     assert outbound.payload.navigate.target_id == "entry-1"
     assert outbound.payload.navigate.summarize is True
-    assert outbound.payload.navigate.custom_instructions == "keep the failing test context"
+    assert (
+        outbound.payload.navigate.custom_instructions == "keep the failing test context"
+    )
     assert outbound.correlation_id == result["command_id"]
 
     outbox = repository.list_public_outbox("session-1")
@@ -105,7 +136,9 @@ async def test_compact_session_commits_and_sends_compact_frame(tmp_path: Path) -
     handle = await _start(provider, registry)
     await _settle(provider, handle)
 
-    result = await provider.compact_session("session-1", idempotency_key="compact-idem-1")
+    result = await provider.compact_session(
+        "session-1", idempotency_key="compact-idem-1"
+    )
     assert result["status"] == "accepted"
     assert result["detail"] == "compaction"
 
@@ -127,16 +160,22 @@ async def test_compact_session_commits_and_sends_compact_frame(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_branch_and_compaction_idempotent_replay_returns_existing_result(tmp_path: Path) -> None:
+async def test_branch_and_compaction_idempotent_replay_returns_existing_result(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider = _runtime(tmp_path)
     handle = await _start(provider, registry)
     await _settle(provider, handle)
 
-    first = await provider.branch_session("session-1", "entry-1", idempotency_key="branch-idem-2")
+    first = await provider.branch_session(
+        "session-1", "entry-1", idempotency_key="branch-idem-2"
+    )
     registry.require("runtime-1").connection.pop_outbound(0.1)
     journal_count = len(repository.list_journal("session-1"))
 
-    replay = await provider.branch_session("session-1", "entry-1", idempotency_key="branch-idem-2")
+    replay = await provider.branch_session(
+        "session-1", "entry-1", idempotency_key="branch-idem-2"
+    )
     assert replay["duplicate"] is True
     assert replay["operation_id"] == first["operation_id"]
     assert replay["command_id"] == first["command_id"]
@@ -150,10 +189,14 @@ async def test_branch_and_compaction_idempotent_replay_returns_existing_result(t
 
     # A restarted provider process recovers the same idempotent outcome.
     restarted = PiRuntimeProvider(registry=registry, repository=repository)
-    compact_first = await restarted.compact_session("session-1", idempotency_key="compact-idem-2")
+    compact_first = await restarted.compact_session(
+        "session-1", idempotency_key="compact-idem-2"
+    )
     registry.require("runtime-1").connection.pop_outbound(0.1)
     journal_count = len(repository.list_journal("session-1"))
-    compact_replay = await restarted.compact_session("session-1", idempotency_key="compact-idem-2")
+    compact_replay = await restarted.compact_session(
+        "session-1", idempotency_key="compact-idem-2"
+    )
     assert compact_replay["duplicate"] is True
     assert compact_replay["operation_id"] == compact_first["operation_id"]
     assert len(repository.list_journal("session-1")) == journal_count
@@ -161,7 +204,9 @@ async def test_branch_and_compaction_idempotent_replay_returns_existing_result(t
 
 
 @pytest.mark.asyncio
-async def test_branch_and_compaction_fail_closed_without_live_session(tmp_path: Path) -> None:
+async def test_branch_and_compaction_fail_closed_without_live_session(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider = _runtime(tmp_path)
 
     with pytest.raises(PiRuntimeSelectionError, match="not found"):
@@ -192,7 +237,9 @@ async def test_branch_and_compaction_fail_closed_without_live_session(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_branch_rejects_invalid_target_id_and_instructions(tmp_path: Path) -> None:
+async def test_branch_rejects_invalid_target_id_and_instructions(
+    tmp_path: Path,
+) -> None:
     _, registry, provider = _runtime(tmp_path)
     handle = await _start(provider, registry)
     await _settle(provider, handle)
@@ -203,11 +250,15 @@ async def test_branch_rejects_invalid_target_id_and_instructions(tmp_path: Path)
     with pytest.raises(PiRuntimeSelectionError):
         await provider.branch_session("session-1", "entry-1", custom_instructions="   ")
     with pytest.raises(PiRuntimeSelectionError):
-        await provider.compact_session("session-1", custom_instructions="drop \x00 context")
+        await provider.compact_session(
+            "session-1", custom_instructions="drop \x00 context"
+        )
 
 
 @pytest.mark.asyncio
-async def test_worker_unavailable_fails_closed_without_dangling_command(tmp_path: Path) -> None:
+async def test_worker_unavailable_fails_closed_without_dangling_command(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider = _runtime(tmp_path)
     handle = await _start(provider, registry)
     await _settle(provider, handle)
@@ -216,7 +267,9 @@ async def test_worker_unavailable_fails_closed_without_dangling_command(tmp_path
     empty_registry = WorkerRegistry(repository=repository)
     degraded = PiRuntimeProvider(registry=empty_registry, repository=repository)
     with pytest.raises(PiRuntimeUnavailable):
-        await degraded.branch_session("session-1", "entry-1", idempotency_key="branch-idem-3")
+        await degraded.branch_session(
+            "session-1", "entry-1", idempotency_key="branch-idem-3"
+        )
     with pytest.raises(PiRuntimeUnavailable):
         await degraded.compact_session("session-1", idempotency_key="compact-idem-3")
     # The worker gate runs before the durable write: nothing was committed.
@@ -224,7 +277,9 @@ async def test_worker_unavailable_fails_closed_without_dangling_command(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_gateway_branch_and_compaction_are_not_service_unavailable(tmp_path: Path) -> None:
+async def test_gateway_branch_and_compaction_are_not_service_unavailable(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider = _runtime(tmp_path)
     handle = await _start(provider, registry)
     await _settle(provider, handle)
