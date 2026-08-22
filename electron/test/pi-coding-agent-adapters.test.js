@@ -330,6 +330,60 @@ test('platform tools expose zero tools when projection, handler, Workspace, or a
   }
 });
 
+test('platform tools reject credential-bearing arguments fail closed before transport', async () => {
+  const sent = [];
+  const operations = new PlatformToolOperations({
+    sessionId: 'session-1',
+    operationId: 'operation-1',
+    turnId: 'turn-1',
+    projection: projection(),
+    workspace: { workspaceId: 'workspace-1' },
+    approval: { policyVersion: 'approval.v1' },
+    sendFrame: (frame) => { sent.push(frame); },
+  });
+  const tool = operations.getToolDefinitions()[0];
+  const result = await tool.execute('call-secret', { path: 'README.md', api_key: SECRET });
+  assert.equal(sent.length, 0, 'forbidden arguments must never reach the transport');
+  assert.deepEqual(result.details, {
+    code: 'arguments_forbidden',
+    message: 'tool arguments contain a forbidden credential field',
+  });
+  assert.match(result.content[0].text, /arguments_forbidden/);
+});
+
+test('platform tool cancellation resolves pending invocations without crossing identities', async () => {
+  const sent = [];
+  const operations = new PlatformToolOperations({
+    sessionId: 'session-1',
+    operationId: 'operation-1',
+    turnId: 'turn-1',
+    projection: projection(),
+    workspace: { workspaceId: 'workspace-1' },
+    approval: { policyVersion: 'approval.v1' },
+    sendFrame: (frame) => { sent.push(frame); },
+  });
+  const tool = operations.getToolDefinitions()[0];
+  const pending = tool.execute('call-cancel', { path: 'README.md' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+  const invocation = sent[0].payload.invocation;
+  // Every dispatched frame binds the invocation to the exact durable turn
+  // identity it belongs to; cancellation must not loosen that binding.
+  assert.equal(invocation.session_id, 'session-1');
+  assert.equal(invocation.operation_id, 'operation-1');
+  assert.equal(invocation.turn_id, 'turn-1');
+  assert.ok(invocation.invocation_id.startsWith('pi-tool-invocation-'));
+  operations.abort();
+  const result = await pending;
+  assert.deepEqual(result.details, {
+    code: 'cancelled',
+    message: 'tool invocation was cancelled',
+  });
+  // A late Gateway result for the aborted invocation is dropped, not resolved.
+  const stale = operations.handleFrame(toolResultFrame(invocation, { text: 'late' }, 2));
+  assert.equal(stale, false);
+});
+
 test('platform resource loader uses only bounded canonical resources and has no executable/provider registrations', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'pi-adapter-resources-'));
   try {
