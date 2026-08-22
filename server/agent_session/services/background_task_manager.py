@@ -36,7 +36,6 @@ from agent_session.runtime_policy import build_agent_runtime_policy
 from agent_session.services.utils import ensure_failed_metadata
 from agent_session.state import ensure_session_state
 from agent_session.work_unit import compile_work_units
-from context.deepagents import build_deepagents_context_pack
 from core.db_manager import run_sync
 
 if TYPE_CHECKING:
@@ -100,12 +99,12 @@ class BackgroundTaskManagerService:
                 "command_id and idempotency_key must identify the same prompt"
             )
         return str(
-            request.command_id
-            or request.idempotency_key
-            or f"agcmd_{uuid.uuid4().hex}"
+            request.command_id or request.idempotency_key or f"agcmd_{uuid.uuid4().hex}"
         )
 
-    def _prompt_busy_response(self, session_id: str, *, reason_code: str) -> AgentSessionResponse:
+    def _prompt_busy_response(
+        self, session_id: str, *, reason_code: str
+    ) -> AgentSessionResponse:
         self.service.repository.add_event(
             session_id,
             "prompt_already_running",
@@ -194,7 +193,9 @@ class BackgroundTaskManagerService:
         except asyncio.CancelledError:
             raise
 
-    async def _stop_prompt_lease_renewal(self, renewal_task: asyncio.Task[Any] | None) -> None:
+    async def _stop_prompt_lease_renewal(
+        self, renewal_task: asyncio.Task[Any] | None
+    ) -> None:
         if renewal_task is None:
             return
         renewal_task.cancel()
@@ -207,7 +208,9 @@ class BackgroundTaskManagerService:
             return
 
     @staticmethod
-    def _lease_terminal_state(session: dict[str, Any] | None, current_lease: dict[str, Any]) -> str | None:
+    def _lease_terminal_state(
+        session: dict[str, Any] | None, current_lease: dict[str, Any]
+    ) -> str | None:
         if current_lease.get("state") != "active":
             return str(current_lease.get("state") or "released")
         status = str((session or {}).get("status") or "")
@@ -283,7 +286,9 @@ class BackgroundTaskManagerService:
         if provider is None:
             # Pi was explicitly selected; this is a hard readiness failure,
             # never permission to use the legacy DeepAgents runner.
-            raise AgentConfigurationError("Pi runtime worker is not ready; retry after the desktop runtime connects.")
+            raise AgentConfigurationError(
+                "Pi runtime worker is not ready; retry after the desktop runtime connects."
+            )
         return provider
 
     def _prepare_controlled_work_units(
@@ -468,11 +473,18 @@ class BackgroundTaskManagerService:
         current_task = asyncio.current_task()
         renewal_task: asyncio.Task[Any] | None = None
         if prompt_id is not None:
-            if command_id is None or attempt is None or not self._is_active_prompt(session_id, prompt_id):
+            if (
+                command_id is None
+                or attempt is None
+                or not self._is_active_prompt(session_id, prompt_id)
+            ):
                 return
             if current_task is not None:
                 with self._prompt_tasks_lock:
-                    self._prompt_tasks[session_id] = (asyncio.get_running_loop(), current_task)
+                    self._prompt_tasks[session_id] = (
+                        asyncio.get_running_loop(),
+                        current_task,
+                    )
                 renewal_task = asyncio.create_task(
                     self._renew_prompt_lease_loop(
                         session_id,
@@ -523,8 +535,14 @@ class BackgroundTaskManagerService:
                 self._work_unit_pending_sessions.discard(session_id)
             if renewal_task is not None:
                 await self._stop_prompt_lease_renewal(renewal_task)
-                if prompt_id is not None and command_id is not None and attempt is not None:
-                    self._finish_prompt_lease(session_id, prompt_id, command_id, attempt)
+                if (
+                    prompt_id is not None
+                    and command_id is not None
+                    and attempt is not None
+                ):
+                    self._finish_prompt_lease(
+                        session_id, prompt_id, command_id, attempt
+                    )
                 with self._prompt_tasks_lock:
                     record = self._prompt_tasks.get(session_id)
                     if record and record[1] is current_task:
@@ -604,7 +622,9 @@ class BackgroundTaskManagerService:
         background_tasks: BackgroundTasks | None,
     ) -> AgentSessionResponse:
         if self._shutdown_started.is_set():
-            raise RuntimeError("Agent service is shutting down; new background prompts are unavailable")
+            raise RuntimeError(
+                "Agent service is shutting down; new background prompts are unavailable"
+            )
         repository = self.service.repository
         with self._session_start_lock(session_id):
             session = repository.get_session(session_id)
@@ -612,9 +632,10 @@ class BackgroundTaskManagerService:
                 raise ValueError("Agent session not found")
             metadata = ensure_session_state(dict(session.get("metadata") or {}))
             current_lease = repository.get_prompt_lease(session_id)
-            session_has_active_execution = (
-                str(session.get("status") or "") in self.service.ACTIVE_STATUSES
-                or self._has_running_prompt_task(session_id)
+            session_has_active_execution = str(
+                session.get("status") or ""
+            ) in self.service.ACTIVE_STATUSES or self._has_running_prompt_task(
+                session_id
             )
             if session_has_active_execution and current_lease is None:
                 # A legacy/stale active metadata record without durable
@@ -642,13 +663,19 @@ class BackgroundTaskManagerService:
             command_id = self._prompt_command_id(request)
             now = datetime.now().isoformat()
             agent_id = str(session.get("agent_id") or "build")
-            effective_provider, effective_model, model_configured = self.service.lifecycle.resolve_session_model_availability(
+            (
+                effective_provider,
+                effective_model,
+                model_configured,
+            ) = self.service.lifecycle.resolve_session_model_availability(
                 agent_id,
                 request.provider or session.get("provider"),
                 request.model or session.get("model"),
             )
             metadata["model_configured"] = model_configured
-            metadata["model_configuration"] = self.service.lifecycle.get_model_configuration_status(
+            metadata[
+                "model_configuration"
+            ] = self.service.lifecycle.get_model_configuration_status(
                 effective_provider,
                 effective_model,
                 model_configured,
@@ -674,11 +701,18 @@ class BackgroundTaskManagerService:
                 or effective_model != session.get("model")
                 or pi_runtime
             ):
-                session = {**session, "provider": effective_provider, "model": effective_model, "metadata": metadata}
+                session = {
+                    **session,
+                    "provider": effective_provider,
+                    "model": effective_model,
+                    "metadata": metadata,
+                }
             if (
                 not self._is_pi_runtime(metadata)
                 and self.service.model_call is None
-                and (not model_configured or not (effective_provider and effective_model))
+                and (
+                    not model_configured or not (effective_provider and effective_model)
+                )
             ):
                 metadata["failure_kind"] = "configuration_error"
                 metadata["next_action"] = "configure_model"
@@ -713,10 +747,14 @@ class BackgroundTaskManagerService:
                 if admission.get("status") == "busy":
                     return self._prompt_busy_response(
                         session_id,
-                        reason_code=str(admission.get("reason_code") or "prompt_lease_busy"),
+                        reason_code=str(
+                            admission.get("reason_code") or "prompt_lease_busy"
+                        ),
                     )
                 response = self.service.lifecycle.get_session(session_id)
-                response.metadata["prompt_admission_status"] = str(admission.get("status"))
+                response.metadata["prompt_admission_status"] = str(
+                    admission.get("status")
+                )
                 response.metadata["prompt_admission_reason"] = str(
                     admission.get("reason_code") or "prompt_lease_idempotent"
                 )
@@ -781,7 +819,9 @@ class BackgroundTaskManagerService:
                         )
                         raise
                 session["parts"] = repository.list_parts(session_id)
-                return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(session))
+                return AgentSessionResponse(
+                    **self.service.event_service._attach_recovery_diagnostics(session)
+                )
             policy = build_agent_runtime_policy(
                 agent=self.service.agent_registry.get(agent_id),
                 agent_id=agent_id,
@@ -817,11 +857,16 @@ class BackgroundTaskManagerService:
                         "session_id": session_id,
                         "summary": "已生成结构化 Goal Plan，Build 将按该计划推进。",
                         "goal_plan_status": goal_plan_status,
-                        "schema_version": (metadata.get("execution_plan") or {}).get("goal_plan", {}).get("schema_version"),
+                        "schema_version": (metadata.get("execution_plan") or {})
+                        .get("goal_plan", {})
+                        .get("schema_version"),
                     },
                 )
             elif goal_plan_status == GOAL_PLAN_STATUS_FAILED:
-                diagnostics = dict(metadata.get("goal_plan_diagnostics") or build_goal_plan_diagnostics(error="unknown", attempts=0))
+                diagnostics = dict(
+                    metadata.get("goal_plan_diagnostics")
+                    or build_goal_plan_diagnostics(error="unknown", attempts=0)
+                )
                 self.service.event_service._event(
                     session_id,
                     "goal_plan_failed",
@@ -833,7 +878,9 @@ class BackgroundTaskManagerService:
                         "goal_plan_diagnostics": diagnostics,
                     },
                 )
-            if agent_id == "build" and str(metadata.get("task_mode") or session.get("task_mode") or "build") not in {
+            if agent_id == "build" and str(
+                metadata.get("task_mode") or session.get("task_mode") or "build"
+            ) not in {
                 "train",
                 "hybrid",
             }:
@@ -947,22 +994,33 @@ class BackgroundTaskManagerService:
                     )
                     raise
             session["parts"] = repository.list_parts(session_id)
-            return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(session))
+            return AgentSessionResponse(
+                **self.service.event_service._attach_recovery_diagnostics(session)
+            )
 
     async def start_prompt_detached(
         self,
         session_id: str,
         request: AgentPromptRequest,
     ) -> AgentSessionResponse:
-        response = await run_sync(self.start_prompt_background, session_id, request, None)
-        prompt_id = response.metadata.get("active_prompt_id") if isinstance(response.metadata, dict) else None
+        response = await run_sync(
+            self.start_prompt_background, session_id, request, None
+        )
+        prompt_id = (
+            response.metadata.get("active_prompt_id")
+            if isinstance(response.metadata, dict)
+            else None
+        )
         if (
             response.status == "running"
             and prompt_id
-            and response.metadata.get("prompt_admission_status") not in {"busy", "idempotent"}
+            and response.metadata.get("prompt_admission_status")
+            not in {"busy", "idempotent"}
         ):
             lease = self.service.repository.get_prompt_lease(session_id) or {}
-            command_id = str(lease.get("command_id") or self._prompt_command_id(request))
+            command_id = str(
+                lease.get("command_id") or self._prompt_command_id(request)
+            )
             lease_attempt = int(lease.get("attempt") or 1)
             typed_work_units = self._typed_work_unit_orchestration_active(
                 dict(response.metadata or {})
@@ -978,9 +1036,21 @@ class BackgroundTaskManagerService:
                 args=(
                     (session_id, str(prompt_id), command_id, lease_attempt)
                     if typed_work_units
-                    else (session_id, request, str(prompt_id), command_id, lease_attempt)
+                    else (
+                        session_id,
+                        request,
+                        str(prompt_id),
+                        command_id,
+                        lease_attempt,
+                    )
                     if str(response.metadata.get("runtime_provider") or "") == "pi"
-                    else (session_id, request, str(prompt_id), command_id, lease_attempt)
+                    else (
+                        session_id,
+                        request,
+                        str(prompt_id),
+                        command_id,
+                        lease_attempt,
+                    )
                 ),
                 name=f"agent-prompt-{session_id}",
                 daemon=False,
@@ -999,30 +1069,41 @@ class BackgroundTaskManagerService:
                 raise
         return response
 
-    async def prompt(self, session_id: str, request: AgentPromptRequest) -> AgentSessionResponse:
+    async def prompt(
+        self, session_id: str, request: AgentPromptRequest
+    ) -> AgentSessionResponse:
         repository = self.service.repository
         session = repository.get_session(session_id)
         if not session:
             raise ValueError("Agent session not found")
         metadata = ensure_session_state(dict(session.get("metadata") or {}))
-        if session.get("status") == "interrupted" or metadata.get("interrupt_requested"):
+        if session.get("status") == "interrupted" or metadata.get(
+            "interrupt_requested"
+        ):
             return self.service.lifecycle.get_session(session_id)
 
         if request.provider or request.model:
-            resolved_provider, resolved_model = self.service.lifecycle._resolve_session_model_defaults(
+            (
+                resolved_provider,
+                resolved_model,
+            ) = self.service.lifecycle._resolve_session_model_defaults(
                 str(session.get("agent_id") or "build"),
                 request.provider or session.get("provider"),
                 request.model or session.get("model"),
             )
             metadata["model_configured"] = bool(
                 (request.provider and request.model)
-                or self.service.lifecycle._is_local_tool_capable_provider(resolved_provider)
+                or self.service.lifecycle._is_local_tool_capable_provider(
+                    resolved_provider
+                )
                 or self.service.lifecycle._has_saved_cloud_model(
                     resolved_provider,
                     resolved_model,
                 )
             )
-            metadata["model_configuration"] = self.service.lifecycle.get_model_configuration_status(
+            metadata[
+                "model_configuration"
+            ] = self.service.lifecycle.get_model_configuration_status(
                 resolved_provider,
                 resolved_model,
                 bool(metadata["model_configured"]),
@@ -1036,7 +1117,11 @@ class BackgroundTaskManagerService:
             session = repository.get_session(session_id) or session
 
         metadata = ensure_session_state(dict(session.get("metadata") or {}))
-        provider, model, configured = self.service.lifecycle.resolve_session_model_availability(
+        (
+            provider,
+            model,
+            configured,
+        ) = self.service.lifecycle.resolve_session_model_availability(
             str(session.get("agent_id") or "build"),
             session.get("provider"),
             session.get("model"),
@@ -1046,8 +1131,15 @@ class BackgroundTaskManagerService:
             and self.service.model_call is None
             and (not configured or not (provider and model))
         ):
-            status = self.service.lifecycle.get_model_configuration_status(provider, model, configured)
-            raise AgentConfigurationError(str(status["message"] or "Agent 模型未配置：请先在模型运行/Agent 工作台选择 provider 和 model。"))
+            status = self.service.lifecycle.get_model_configuration_status(
+                provider, model, configured
+            )
+            raise AgentConfigurationError(
+                str(
+                    status["message"]
+                    or "Agent 模型未配置：请先在模型运行/Agent 工作台选择 provider 和 model。"
+                )
+            )
         pi_runtime = self._is_pi_runtime(metadata)
         if pi_runtime:
             metadata = self.service.lifecycle.refresh_pi_adapter_facts(
@@ -1062,8 +1154,14 @@ class BackgroundTaskManagerService:
                 model_configured=configured,
                 metadata=metadata,
             )
-        if provider != session.get("provider") or model != session.get("model") or pi_runtime:
-            repository.update_session(session_id, provider=provider, model=model, metadata=metadata)
+        if (
+            provider != session.get("provider")
+            or model != session.get("model")
+            or pi_runtime
+        ):
+            repository.update_session(
+                session_id, provider=provider, model=model, metadata=metadata
+            )
             session = repository.get_session(session_id) or session
 
         if pi_runtime:
@@ -1092,7 +1190,9 @@ class BackgroundTaskManagerService:
                 return self.record_prompt_failure(session_id, exc)
             result = repository.get_session(session_id) or session
             result["parts"] = repository.list_parts(session_id)
-            return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(result))
+            return AgentSessionResponse(
+                **self.service.event_service._attach_recovery_diagnostics(result)
+            )
 
         preparing_part = repository.add_part(
             session_id,
@@ -1123,7 +1223,11 @@ class BackgroundTaskManagerService:
             get_task_scope,
         )
 
-        if request.clear_scope or request.scope_paths is not None or request.scope_notes is not None:
+        if (
+            request.clear_scope
+            or request.scope_paths is not None
+            or request.scope_notes is not None
+        ):
             if request.clear_scope:
                 metadata = apply_task_scope_to_metadata(
                     metadata,
@@ -1146,7 +1250,9 @@ class BackgroundTaskManagerService:
                     metadata,
                     session.get("project_path"),
                     paths=paths,
-                    notes=notes if isinstance(notes, str) or notes is None else str(notes),
+                    notes=notes
+                    if isinstance(notes, str) or notes is None
+                    else str(notes),
                 )
         verify_recipe = discover_verify_recipe(session.get("project_path"))
         if verify_recipe:
@@ -1157,6 +1263,10 @@ class BackgroundTaskManagerService:
                 "markdown": verify_recipe.get("markdown"),
             }
         task_scope = get_task_scope(metadata)
+        # Imported here (legacy prompt path only) so the Pi Build branch never
+        # loads the DeepAgents context builder.
+        from context.deepagents import build_deepagents_context_pack
+
         context_pack = await build_deepagents_context_pack(
             goal=request.content,
             active_context=request.active_context,
@@ -1224,14 +1334,18 @@ class BackgroundTaskManagerService:
 
         try:
             self.service.model_call_coordinator._sync_async_service_model_call()
-            result = await self.service.deepagents_runner.run_prompt(session_id, prompt_content, context_files=context_pack.files)
+            result = await self.service.deepagents_runner.run_prompt(
+                session_id, prompt_content, context_files=context_pack.files
+            )
         except AgentLoopGuardTriggered:
             result = repository.get_session(session_id) or session
             result["parts"] = repository.list_parts(session_id)
         except Exception as exc:
             result = self.record_prompt_failure(session_id, exc)
 
-        return AgentSessionResponse(**self.service.event_service._attach_recovery_diagnostics(result))
+        return AgentSessionResponse(
+            **self.service.event_service._attach_recovery_diagnostics(result)
+        )
 
     def _run_prompt_thread_entry(
         self,
@@ -1256,19 +1370,30 @@ class BackgroundTaskManagerService:
             )
             loop.run_until_complete(task)
         except Exception:
-            logger.exception("Agent prompt background thread failed for session %s", session_id)
+            logger.exception(
+                "Agent prompt background thread failed for session %s", session_id
+            )
         finally:
             try:
-                pending = [pending_task for pending_task in asyncio.all_tasks(loop) if not pending_task.done()]
+                pending = [
+                    pending_task
+                    for pending_task in asyncio.all_tasks(loop)
+                    if not pending_task.done()
+                ]
                 for pending_task in pending:
                     pending_task.cancel()
                 if pending:
-                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
             finally:
                 asyncio.set_event_loop(None)
                 loop.close()
                 with self._prompt_tasks_lock:
-                    if self._prompt_threads.get(session_id) is threading.current_thread():
+                    if (
+                        self._prompt_threads.get(session_id)
+                        is threading.current_thread()
+                    ):
                         self._prompt_threads.pop(session_id, None)
 
     def _run_pi_prompt_thread_entry(
@@ -1294,19 +1419,30 @@ class BackgroundTaskManagerService:
             )
             loop.run_until_complete(task)
         except Exception:
-            logger.exception("Pi prompt background thread failed for session %s", session_id)
+            logger.exception(
+                "Pi prompt background thread failed for session %s", session_id
+            )
         finally:
             try:
-                pending = [pending_task for pending_task in asyncio.all_tasks(loop) if not pending_task.done()]
+                pending = [
+                    pending_task
+                    for pending_task in asyncio.all_tasks(loop)
+                    if not pending_task.done()
+                ]
                 for pending_task in pending:
                     pending_task.cancel()
                 if pending:
-                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
             finally:
                 asyncio.set_event_loop(None)
                 loop.close()
                 with self._prompt_tasks_lock:
-                    if self._prompt_threads.get(session_id) is threading.current_thread():
+                    if (
+                        self._prompt_threads.get(session_id)
+                        is threading.current_thread()
+                    ):
                         self._prompt_threads.pop(session_id, None)
 
     def _run_work_unit_thread_entry(
@@ -1419,7 +1555,9 @@ class BackgroundTaskManagerService:
                     ),
                     name=f"agent-prompt-lease-renew-{session_id}",
                 )
-            await self._await_with_session_timeout(self.service.prompt(session_id, request), label="prompt")
+            await self._await_with_session_timeout(
+                self.service.prompt(session_id, request), label="prompt"
+            )
         except asyncio.CancelledError:
             session = self.service.repository.get_session(session_id)
             owns_active_lease = bool(
@@ -1430,7 +1568,8 @@ class BackgroundTaskManagerService:
             if (
                 owns_active_lease
                 and session
-                and str(session.get("status") or "") not in self.service.TERMINAL_STATUSES
+                and str(session.get("status") or "")
+                not in self.service.TERMINAL_STATUSES
             ):
                 self.interrupt_session(session_id, "Agent 后台任务已取消。")
             raise
@@ -1440,17 +1579,23 @@ class BackgroundTaskManagerService:
                     self._record_session_timeout(session_id, exc)
             except Exception as failure_exc:
                 if self._is_active_prompt(session_id, prompt_id):
-                    self._record_background_failure_fallback(session_id, exc, failure_exc)
+                    self._record_background_failure_fallback(
+                        session_id, exc, failure_exc
+                    )
         except Exception as exc:
             try:
                 if self._is_active_prompt(session_id, prompt_id):
                     self.service.record_prompt_failure(session_id, exc)
             except Exception as failure_exc:
                 if self._is_active_prompt(session_id, prompt_id):
-                    self._record_background_failure_fallback(session_id, exc, failure_exc)
+                    self._record_background_failure_fallback(
+                        session_id, exc, failure_exc
+                    )
         finally:
             await self._stop_prompt_lease_renewal(renewal_task)
-            self.service.recovery_service._clear_recovery_latch_for_prompt(session_id, prompt_id)
+            self.service.recovery_service._clear_recovery_latch_for_prompt(
+                session_id, prompt_id
+            )
             if effective_command_id is not None and effective_attempt is not None:
                 self._finish_prompt_lease(
                     session_id,
@@ -1528,7 +1673,9 @@ class BackgroundTaskManagerService:
                 self.service.record_prompt_failure(session_id, exc)
         finally:
             await self._stop_prompt_lease_renewal(renewal_task)
-            self.service.recovery_service._clear_recovery_latch_for_prompt(session_id, prompt_id)
+            self.service.recovery_service._clear_recovery_latch_for_prompt(
+                session_id, prompt_id
+            )
             if effective_command_id is not None and effective_attempt is not None:
                 self._finish_prompt_lease(
                     session_id,
@@ -1599,7 +1746,8 @@ class BackgroundTaskManagerService:
             if (
                 owns_active_lease
                 and session
-                and str(session.get("status") or "") not in self.service.TERMINAL_STATUSES
+                and str(session.get("status") or "")
+                not in self.service.TERMINAL_STATUSES
             ):
                 self.interrupt_session(session_id, "Agent WorkUnit 后台任务已取消。")
             raise
@@ -1685,7 +1833,9 @@ class BackgroundTaskManagerService:
                 "timeout": True,
             },
         )
-        self.service.state_machine.mark_failed(session_id, metadata=metadata, status="needs_manual_review")
+        self.service.state_machine.mark_failed(
+            session_id, metadata=metadata, status="needs_manual_review"
+        )
         self.service.event_service._event(
             session_id,
             "session_failed",
@@ -1712,7 +1862,10 @@ class BackgroundTaskManagerService:
         lease = self.service.repository.get_prompt_lease(session_id)
         if not lease:
             return False
-        if lease.get("prompt_id") != prompt_id or lease.get("owner_instance_id") != self._owner_instance_id:
+        if (
+            lease.get("prompt_id") != prompt_id
+            or lease.get("owner_instance_id") != self._owner_instance_id
+        ):
             return False
         if lease.get("state") != "active":
             return False
@@ -1723,7 +1876,9 @@ class BackgroundTaskManagerService:
         except (TypeError, ValueError):
             return False
 
-    def interrupt_session(self, session_id: str, reason: str | None = None) -> AgentSessionResponse:
+    def interrupt_session(
+        self, session_id: str, reason: str | None = None
+    ) -> AgentSessionResponse:
         repository = self.service.repository
         session = repository.get_session(session_id)
         if not session:
@@ -1757,18 +1912,27 @@ class BackgroundTaskManagerService:
             title="已中断",
         )
 
-        metadata = ensure_session_state(dict((repository.get_session(session_id) or session).get("metadata") or {}))
+        metadata = ensure_session_state(
+            dict((repository.get_session(session_id) or session).get("metadata") or {})
+        )
         metadata["failure_kind"] = "user_interrupted"
         metadata["next_action"] = "rerun_prompt"
         metadata["recoverable"] = True
-        self.service.state_machine.mark_interrupted(session_id, reason=message, metadata=metadata)
+        self.service.state_machine.mark_interrupted(
+            session_id, reason=message, metadata=metadata
+        )
         repository.add_part(
             session_id,
             "summary",
             status="completed",
             title="已中断",
             content=f"{message} 已停止继续调用模型和工具，当前 transcript 已保留。",
-            payload={"summary": message, "interrupted": True, "failure_kind": "user_interrupted", "next_action": "rerun_prompt"},
+            payload={
+                "summary": message,
+                "interrupted": True,
+                "failure_kind": "user_interrupted",
+                "next_action": "rerun_prompt",
+            },
         )
         if not is_pi:
             repository.add_event(
@@ -1803,7 +1967,9 @@ class BackgroundTaskManagerService:
             return False
         return not record[1].done()
 
-    async def shutdown_prompt_tasks(self, timeout_seconds: float = 10.0) -> dict[str, int]:
+    async def shutdown_prompt_tasks(
+        self, timeout_seconds: float = 10.0
+    ) -> dict[str, int]:
         """Persist interruption and cancel prompt work before app shutdown.
 
         Detached prompts run in non-daemon threads, while approval/recovery
@@ -1836,7 +2002,10 @@ class BackgroundTaskManagerService:
                 # The session was removed while shutdown was in progress.
                 continue
             except Exception:
-                logger.exception("Failed to persist Agent shutdown interruption for session %s", session_id)
+                logger.exception(
+                    "Failed to persist Agent shutdown interruption for session %s",
+                    session_id,
+                )
 
         deadline = asyncio.get_running_loop().time() + max(timeout_seconds, 0.0)
         for _session_id, (loop, task) in task_records.items():
@@ -1855,10 +2024,11 @@ class BackgroundTaskManagerService:
             remaining_tasks = sum(
                 not task.done() for _, task in self._prompt_tasks.values()
             ) + sum(
-                not task.done()
-                for _, task in self._work_unit_reconcile_tasks.values()
+                not task.done() for _, task in self._work_unit_reconcile_tasks.values()
             )
-            remaining_threads = sum(thread.is_alive() for thread in self._prompt_threads.values())
+            remaining_threads = sum(
+                thread.is_alive() for thread in self._prompt_threads.values()
+            )
         if remaining_tasks or remaining_threads:
             logger.warning(
                 "Agent prompt shutdown timed out: tasks=%s threads=%s; sessions are persisted as interrupted",
@@ -1877,7 +2047,13 @@ class BackgroundTaskManagerService:
         if not session:
             raise ValueError("Agent session not found")
         message = f"模型调用失败或内部错误，已停止且没有继续执行动作。错误：{str(exc)[:600]}"
-        metadata = ensure_failed_metadata(session, message, failure_kind="runtime_error", next_action="manual_review", recoverable=True)
+        metadata = ensure_failed_metadata(
+            session,
+            message,
+            failure_kind="runtime_error",
+            next_action="manual_review",
+            recoverable=True,
+        )
         # Phase 4: keep a durable, non-secret failure fingerprint on execution_trace.
         try:
             from agent_session.model_adapter import get_last_chat_model_resolution
@@ -1912,7 +2088,9 @@ class BackgroundTaskManagerService:
             content=message,
             payload={"summary": message, "fallback": False, "error": str(exc)[:1200]},
         )
-        self.service.state_machine.mark_failed(session_id, metadata=metadata, status="needs_manual_review")
+        self.service.state_machine.mark_failed(
+            session_id, metadata=metadata, status="needs_manual_review"
+        )
         self.service.event_service._event(
             session_id,
             "session_failed",
@@ -1933,8 +2111,11 @@ class BackgroundTaskManagerService:
         result["parts"] = repository.list_parts(session_id)
         return result
 
-    def _record_background_failure_fallback(self, session_id: str, original_exc: Exception, failure_exc: Exception) -> None:
+    def _record_background_failure_fallback(
+        self, session_id: str, original_exc: Exception, failure_exc: Exception
+    ) -> None:
         import logging
+
         logger = logging.getLogger(__name__)
         logger.exception(
             "Failed to record Agent background failure for session %s after original error: %s",
@@ -1943,6 +2124,7 @@ class BackgroundTaskManagerService:
             exc_info=failure_exc,
         )
         try:
+
             def write_failure() -> None:
                 session = self.service.repository.get_session(session_id)
                 if not session:
@@ -1951,8 +2133,16 @@ class BackgroundTaskManagerService:
                     "Agent 后台任务失败，且标准失败记录也失败。"
                     f"原始错误：{str(original_exc)[:500]}；记录错误：{str(failure_exc)[:500]}"
                 )
-                metadata = ensure_failed_metadata(session, message, failure_kind="runtime_error", next_action="manual_review", recoverable=True)
-                self.service.state_machine.mark_failed(session_id, metadata=metadata, status="needs_manual_review")
+                metadata = ensure_failed_metadata(
+                    session,
+                    message,
+                    failure_kind="runtime_error",
+                    next_action="manual_review",
+                    recoverable=True,
+                )
+                self.service.state_machine.mark_failed(
+                    session_id, metadata=metadata, status="needs_manual_review"
+                )
                 event = self.service.repository.add_event(
                     session_id,
                     "session_failed",
@@ -1972,4 +2162,7 @@ class BackgroundTaskManagerService:
 
             self.service.repository.run_write_with_retry(write_failure)
         except Exception:
-            logger.exception("Failed to apply minimal Agent failure fallback for session %s", session_id)
+            logger.exception(
+                "Failed to apply minimal Agent failure fallback for session %s",
+                session_id,
+            )

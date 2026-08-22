@@ -34,7 +34,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from .adapters.deepagents import DeepAgentsEnforcementCapability
+from .enforcement import DeepAgentsEnforcementCapability
 from .handlers import (
     ApprovalAdapter,
     HandlerMissingError,
@@ -43,7 +43,14 @@ from .handlers import (
     ToolEventSink,
     dispatch_handler,
 )
-from .models import ToolError, ToolEvent, ToolInvocation, ToolResult, redact_json, thaw_json_object
+from .models import (
+    ToolError,
+    ToolEvent,
+    ToolInvocation,
+    ToolResult,
+    redact_json,
+    thaw_json_object,
+)
 from .policy import ToolPolicyFacts, evaluate_tool_policy
 from .taxonomy import ToolRisk
 
@@ -83,7 +90,9 @@ class ToolGateway:
         self._registry = registry
         self._sink = event_sink
         self._handlers: dict[str, Any] = dict(handlers) if handlers else {}
-        self._approval: ApprovalAdapter = approval_adapter or SuspensionApprovalAdapter()
+        self._approval: ApprovalAdapter = (
+            approval_adapter or SuspensionApprovalAdapter()
+        )
         self._availability_timeout = availability_timeout
         self._handler_timeout = handler_timeout
         self._terminal_cache_max = terminal_cache_max
@@ -127,7 +136,9 @@ class ToolGateway:
 
         def terminal(
             decision: Literal["allow", "ask", "deny"],
-            status: Literal["success", "needs_approval", "denied", "error", "cancelled"],
+            status: Literal[
+                "success", "needs_approval", "denied", "error", "cancelled"
+            ],
             *,
             canonical_name: str,
             risk: ToolRisk,
@@ -165,7 +176,10 @@ class ToolGateway:
         definition = self._registry.resolve(invocation.tool_name)
         if definition is None:
             canonical_name = invocation.tool_name
-            emit("tool.started", {"tool_name": invocation.tool_name, "canonical_name": None})
+            emit(
+                "tool.started",
+                {"tool_name": invocation.tool_name, "canonical_name": None},
+            )
             return terminal(
                 "deny",
                 "denied",
@@ -183,10 +197,15 @@ class ToolGateway:
         meta = definition.meta
         canonical_name = meta.canonical_name
         risk = meta.risk
-        emit("tool.started", {"tool_name": invocation.tool_name, "canonical_name": canonical_name})
+        emit(
+            "tool.started",
+            {"tool_name": invocation.tool_name, "canonical_name": canonical_name},
+        )
 
         # 2. explicit availability from the registry (never None, never skipped)
-        availability = await self._explicit_availability(invocation.tool_name, canonical_name)
+        availability = await self._explicit_availability(
+            invocation.tool_name, canonical_name
+        )
 
         # 3. enforcement gate (before policy: allow can never override UNSUPPORTED)
         if enforcement_capability is DeepAgentsEnforcementCapability.UNSUPPORTED:
@@ -207,7 +226,9 @@ class ToolGateway:
 
         # 4. strict input validation
         try:
-            validated_input = definition.validate_input(thaw_json_object(invocation.arguments))
+            validated_input = definition.validate_input(
+                thaw_json_object(invocation.arguments)
+            )
         except ValidationError:
             return terminal(
                 "deny",
@@ -226,7 +247,10 @@ class ToolGateway:
 
         # 5. policy
         policy_decision = evaluate_tool_policy(
-            definition, facts, requested_name=invocation.tool_name, availability=availability
+            definition,
+            facts,
+            requested_name=invocation.tool_name,
+            availability=availability,
         )
         if policy_decision.decision == "deny":
             return terminal(
@@ -354,7 +378,9 @@ class ToolGateway:
 
         # 8. redact + terminal success
         redacted_output = redact_json(validated_output.model_dump(mode="json"))
-        result = ToolResult(invocation_id=invocation_id, status="success", output=redacted_output)
+        result = ToolResult(
+            invocation_id=invocation_id, status="success", output=redacted_output
+        )
         return terminal(
             "allow",
             "success",

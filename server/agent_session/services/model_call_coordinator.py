@@ -25,7 +25,13 @@ class ModelCallCoordinatorService:
 
     def _sync_async_service_model_call(self) -> None:
         self.service.async_subagent_service.set_model_call(self.service.model_call)
-        self.service.deepagents_runner.model_call = self.service.model_call
+        # Only an already-constructed legacy runner is updated in place; the
+        # lazy runner picks up the current model_call when a legacy path
+        # first builds it, so Pi-only services never construct DeepAgents
+        # merely to synchronize the model wiring.
+        runner = self.service.__dict__.get("deepagents_runner")
+        if runner is not None:
+            runner.model_call = self.service.model_call
 
     async def _complete_planner_messages(
         self,
@@ -39,7 +45,9 @@ class ModelCallCoordinatorService:
             return str(await model_call(messages))
 
         if not policy.provider or not policy.model:
-            raise RuntimeError("Goal planner requires a configured model_call hook or provider/model")
+            raise RuntimeError(
+                "Goal planner requires a configured model_call hook or provider/model"
+            )
 
         from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -49,7 +57,9 @@ class ModelCallCoordinatorService:
         session_payload = dict(session or {})
         context = RuntimeExecutionContext(
             session_id=str(session_payload.get("id") or ""),
-            goal=str(session_payload.get("current_goal") or session_payload.get("goal") or ""),
+            goal=str(
+                session_payload.get("current_goal") or session_payload.get("goal") or ""
+            ),
             project_path=session_payload.get("project_path"),
             provider=str(policy.provider or ""),
             model=policy.model,
@@ -73,7 +83,10 @@ class ModelCallCoordinatorService:
         if isinstance(content, str):
             return content
         if isinstance(content, list):
-            return "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in content)
+            return "".join(
+                str(item.get("text", item)) if isinstance(item, dict) else str(item)
+                for item in content
+            )
         return str(content)
 
     async def invoke_bounded_goal_planner_call(
@@ -88,7 +101,10 @@ class ModelCallCoordinatorService:
     ) -> str:
         messages: list[dict[str, str]] = [
             {"role": "system", "content": _planner_system_prompt()},
-            {"role": "user", "content": _planner_user_prompt(user_goal=user_goal, policy=policy)},
+            {
+                "role": "user",
+                "content": _planner_user_prompt(user_goal=user_goal, policy=policy),
+            },
         ]
         if repair:
             messages.append(

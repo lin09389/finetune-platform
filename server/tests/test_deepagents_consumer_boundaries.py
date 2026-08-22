@@ -70,10 +70,20 @@ BOUNDARY_IMPORT_MODULES = frozenset(
         "agent_session.deepagents_runtime",
         "agent_session.deepagents_checkpoint",
         "agent_session.deepagents_events",
+        "agent_session.deepagents_compat",
+        "agent_session.platform_shell",
+        "agent_session.runtime",
+        "agent_session.runtime_factory",
+        "agent_session.trajectory",
         "context.deepagents",
+        "skills.deepagents",
         "tool_platform.adapters.deepagents",
     }
 )
+
+# In-repo DeepAgents-domain modules: importing one is enough to pull legacy
+# machinery, so importers must carry a matrix owner.
+FAMILY_INTERNAL_MODULES = BOUNDARY_IMPORT_MODULES
 
 # Every production module with a runtime DeepAgents/LangGraph import must
 # map to a named product owner here.  A new unclassified consumer fails the
@@ -86,6 +96,10 @@ MATRIX_OWNERS = {
     ),
     "server/agent_session/deepagents_checkpoint.py": (
         "LangGraph checkpoint store for the legacy DeepAgents runtime"
+    ),
+    "server/agent_session/deepagents_compat.py": (
+        "Torch/pytree compatibility patch for the legacy runtime's transformers "
+        "models (imports nothing from the DeepAgents/LangGraph family)"
     ),
     "server/agent_session/deepagents_events.py": (
         "Legacy DeepAgents event mapper (Project Chat / legacy sessions)"
@@ -111,6 +125,9 @@ MATRIX_OWNERS = {
     "server/agent_session/runtime_factory.py": (
         "Legacy DeepAgents runtime factory (Project Chat / legacy dispatch)"
     ),
+    "server/agent_session/runtime_policy.py": (
+        "Shared runtime policy; DeepAgents VFS mount facts via agent_session.runtime"
+    ),
     "server/agent_session/service.py": (
         "Legacy DeepAgents runner holder; constructed lazily on legacy paths only"
     ),
@@ -123,6 +140,13 @@ MATRIX_OWNERS = {
     "server/agent_session/tool_result_limits.py": (
         "Legacy DeepAgents tool eviction defaults (lazy middleware import)"
     ),
+    "server/agent_session/trajectory.py": (
+        "Legacy DeepAgents trajectory guard middleware (LangChain/LangGraph types; "
+        "the shared failure classifier moved to failure_guard)"
+    ),
+    "server/api/agents.py": (
+        "Agent metadata API; skill registry description via agent_session.runtime"
+    ),
     "server/api/cloud_chat.py": "Cloud Chat streaming (context pack consumer)",
     "server/context/__init__.py": "Context pack package re-exports (Cloud Chat / legacy)",
     "server/context/deepagents.py": "DeepAgents context pack builder (Cloud Chat / legacy prompts)",
@@ -132,6 +156,9 @@ MATRIX_OWNERS = {
     "server/tool_platform/adapters/__init__.py": "Tool adapter package re-exports (DeepAgents contract surface)",
     "server/tool_platform/adapters/deepagents.py": (
         "DeepAgents tool contract adapter (neutral enums live in tool_platform.enforcement)"
+    ),
+    "server/tool_platform/builtins/execute.py": (
+        "Gateway execute builtin; lazy platform_shell path rewrite for the legacy runtime"
     ),
 }
 
@@ -396,8 +423,13 @@ def _type_checking_guarded(node: ast.AST) -> bool:
     )
 
 
-def _runtime_import_targets(tree: ast.Module, module_path: str) -> set[str]:
-    package_parts = module_path.split(".")[:-1]
+def _runtime_import_targets(
+    tree: ast.Module, module_path: str, *, is_package: bool
+) -> set[str]:
+    # For a package __init__ the relative-import base is the package itself.
+    package_parts = (
+        module_path.split(".")[:-1] if not is_package else module_path.split(".")
+    )
     targets: set[str] = set()
 
     def _visit(node: ast.AST, guarded: bool) -> None:
@@ -434,20 +466,29 @@ def _production_deepagents_importers() -> set[str]:
         module_path = (
             path.relative_to(SERVER_ROOT).with_suffix("").as_posix().replace("/", ".")
         )
-        if module_path.endswith(".__init__"):
+        is_package = module_path.endswith(".__init__")
+        if is_package:
             module_path = module_path[: -len(".__init__")]
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except SyntaxError:
             continue
-        targets = _runtime_import_targets(tree, module_path)
-        if any(
+        targets = _runtime_import_targets(tree, module_path, is_package=is_package)
+        imports_family = any(
             target == forbidden
             or target.startswith(forbidden + ".")
             or target in BOUNDARY_IMPORT_MODULES
+            or target in FAMILY_INTERNAL_MODULES
             for target in targets
             for forbidden in ("deepagents", "langgraph")
-        ):
+        )
+        if imports_family:
+            importers.add(relative)
+            continue
+        # A module whose own name places it in the DeepAgents domain (event
+        # mapper, context builder, adapter, skills surface) is a consumer
+        # even when it currently imports nothing from the family.
+        if module_path.rsplit(".", 1)[-1].startswith("deepagents"):
             importers.add(relative)
     return importers
 

@@ -14,7 +14,11 @@ def _source(path: Path) -> str:
 
 def test_tool_platform_imports_use_the_canonical_package_name() -> None:
     forbidden_import = "server" + ".tool_platform"
-    offenders = [path.relative_to(SERVER) for path in SERVER.rglob("*.py") if forbidden_import in _source(path)]
+    offenders = [
+        path.relative_to(SERVER)
+        for path in SERVER.rglob("*.py")
+        if forbidden_import in _source(path)
+    ]
 
     assert offenders == []
 
@@ -37,7 +41,11 @@ def test_deepagents_runtime_keeps_handler_dispatch_inside_the_gateway() -> None:
 
 
 def test_tool_kind_has_one_production_definition() -> None:
-    definitions = [path.relative_to(SERVER) for path in PRODUCTION if "class ToolKind(" in _source(path)]
+    definitions = [
+        path.relative_to(SERVER)
+        for path in PRODUCTION
+        if "class ToolKind(" in _source(path)
+    ]
 
     assert definitions == [Path("tool_platform/taxonomy.py")]
 
@@ -53,7 +61,9 @@ def test_milestone_one_adds_no_agent_session_approval_state_machine() -> None:
     assert prohibited.isdisjoint(found)
 
 
-def test_typed_work_unit_orchestration_keeps_one_loop_and_blocks_child_delegation() -> None:
+def test_typed_work_unit_orchestration_keeps_one_loop_and_blocks_child_delegation() -> (
+    None
+):
     agent_session = SERVER / "agent_session"
     runtime_factory = _source(agent_session / "runtime_factory.py")
     orchestrator = _source(agent_session / "subagent_orchestrator.py")
@@ -77,6 +87,9 @@ def test_tool_platform_production_package_has_only_expected_files() -> None:
         "handlers.py",
         "gateway.py",
         "projection.py",
+        # Runtime-neutral enforcement contract shared by the DeepAgents
+        # adapter, the Pi bridge, and the Canonical Tool Gateway (Phase C).
+        "enforcement.py",
     }
     tool_platform_files = {
         path.name for path in (SERVER / "tool_platform").glob("*.py") if path.is_file()
@@ -95,13 +108,17 @@ def test_tool_platform_builtins_package_has_only_expected_files() -> None:
         "registry.py",
     }
     builtins_files = {
-        path.name for path in (SERVER / "tool_platform" / "builtins").glob("*.py") if path.is_file()
+        path.name
+        for path in (SERVER / "tool_platform" / "builtins").glob("*.py")
+        if path.is_file()
     }
 
     assert builtins_files == expected
 
 
-def test_tool_platform_builtins_define_no_second_toolkind_and_keep_deepagents_free() -> None:
+def test_tool_platform_builtins_define_no_second_toolkind_and_keep_deepagents_free() -> (
+    None
+):
     builtins_dir = SERVER / "tool_platform" / "builtins"
     offenders_kind = [
         path.relative_to(SERVER)
