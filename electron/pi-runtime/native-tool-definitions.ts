@@ -17,6 +17,7 @@
  * SDK OPERATIONS SEAM), so `workspace.grep` stays projection-driven.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GatewayToolOutcome } from "./platform-tool-operations";
 import {
@@ -93,7 +94,7 @@ export interface NativeGatewayDispatch {
     canonicalName: string,
     args: JsonObject,
     signal?: AbortSignal,
-    options?: { readonly platformInternal?: boolean },
+    options?: { readonly platformInternal?: boolean; readonly toolCallId?: string },
   ): Promise<GatewayToolOutcome>;
 }
 
@@ -101,6 +102,38 @@ export interface NativeToolDefinitionsOptions {
   readonly dispatch: NativeGatewayDispatch;
   /** Canonical names projected for this session; unmapped families stay projection-driven. */
   readonly projectionTools: readonly string[];
+}
+
+/**
+ * The SDK gives the model tool-call id only to ToolDefinition.execute().
+ * Operations are deliberately a smaller, id-free SDK seam, so carry that
+ * identity through the async call graph instead of a process-global mutable
+ * field. AsyncLocalStorage keeps concurrent or nested tool executions
+ * isolated, including while an operation awaits the Gateway.
+ */
+const nativeToolCallContext = new AsyncLocalStorage<string>();
+
+function invokeGateway(
+  dispatch: NativeGatewayDispatch,
+  canonicalName: string,
+  args: JsonObject,
+  signal?: AbortSignal,
+  options?: { readonly platformInternal?: boolean },
+): Promise<GatewayToolOutcome> {
+  const platformInternal = options?.platformInternal === true;
+  const toolCallId = platformInternal ? undefined : nativeToolCallContext.getStore();
+  return dispatch.invoke(canonicalName, args, signal, {
+    ...(platformInternal ? { platformInternal: true } : {}),
+    ...(toolCallId === undefined ? {} : { toolCallId }),
+  });
+}
+
+function bindToolCallContext(definition: ToolDefinition): ToolDefinition {
+  return {
+    ...definition,
+    execute: (toolCallId, params, signal, onUpdate, context) =>
+      nativeToolCallContext.run(toolCallId, () => definition.execute(toolCallId, params, signal, onUpdate, context)),
+  } as ToolDefinition;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -127,7 +160,8 @@ async function readWorkspaceFile(
   gatewayPath: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  const outcome = await dispatch.invoke(
+  const outcome = await invokeGateway(
+    dispatch,
     "workspace.read_file",
     { file_path: gatewayPath, offset: 0, limit: 100_000 },
     signal,
@@ -145,7 +179,8 @@ async function readWorkspaceFile(
   // reassembles what the Gateway already returned by reference and must not
   // depend on the turn's projection listing the reader.
   for (;;) {
-    const page = await dispatch.invoke(
+    const page = await invokeGateway(
+      dispatch,
       "workspace.read_result",
       { ref_id: refId, offset, limit: 32_000 },
       signal,
@@ -171,7 +206,8 @@ async function readWorkspaceFile(
 
 /** Probe readability (native `access`) with a one-line Gateway read. */
 async function probeReadable(dispatch: NativeGatewayDispatch, gatewayPath: string): Promise<void> {
-  const outcome = await dispatch.invoke(
+  const outcome = await invokeGateway(
+    dispatch,
     "workspace.read_file",
     { file_path: gatewayPath, offset: 0, limit: 1 },
   );
@@ -179,7 +215,7 @@ async function probeReadable(dispatch: NativeGatewayDispatch, gatewayPath: strin
 }
 
 async function listDirectory(dispatch: NativeGatewayDispatch, gatewayPath: string): Promise<string[]> {
-  const outcome = await dispatch.invoke("workspace.ls", { path: gatewayPath });
+  const outcome = await invokeGateway(dispatch, "workspace.ls", { path: gatewayPath });
   if (outcome.status === "error") throw gatewayError(outcome.code, outcome.message);
   const entries = asRecord(outcome.output)?.entries;
   return Array.isArray(entries) ? entries.map((item) => String(item)) : [];
@@ -220,7 +256,7 @@ function createLsOperations(dispatch: NativeGatewayDispatch) {
       const slash = relative.lastIndexOf("/");
       const parent = slash < 0 ? GATEWAY_WORKSPACE_PREFIX : `${GATEWAY_WORKSPACE_PREFIX}${relative.slice(0, slash)}/`;
       const basename = slash < 0 ? relative : relative.slice(slash + 1);
-      const outcome = await dispatch.invoke("workspace.glob", { pattern: basename, path: parent });
+      const outcome = await invokeGateway(dispatch, "workspace.glob", { pattern: basename, path: parent });
       if (outcome.status === "error") throw gatewayError(outcome.code, outcome.message);
       const matches = asRecord(outcome.output)?.matches;
       const isFile = Array.isArray(matches) && matches.some((item) => String(item) === relative);
@@ -248,7 +284,7 @@ function createFindOperations(dispatch: NativeGatewayDispatch) {
       options: { ignore: string[]; limit: number },
     ): Promise<string[]> => {
       const gatewayPath = toGatewayVirtualPath(searchPath);
-      const outcome = await dispatch.invoke("workspace.glob", { pattern, path: gatewayPath });
+      const outcome = await invokeGateway(dispatch, "workspace.glob", { pattern, path: gatewayPath });
       if (outcome.status === "error") throw gatewayError(outcome.code, outcome.message);
       const matches = asRecord(outcome.output)?.matches;
       const listed = Array.isArray(matches) ? matches.map((item) => String(item)) : [];
@@ -286,7 +322,7 @@ function createWriteOperations(dispatch: NativeGatewayDispatch) {
       return Promise.resolve();
     },
     writeFile: (absolutePath: string, content: string): Promise<void> => {
-      const outcomePromise = dispatch.invoke("workspace.write_file", {
+      const outcomePromise = invokeGateway(dispatch, "workspace.write_file", {
         file_path: toGatewayVirtualPath(absolutePath),
         content,
       });
@@ -307,7 +343,7 @@ function createEditOperations(dispatch: NativeGatewayDispatch) {
     // side, and no old/new text has to survive the Gateway read's line
     // normalization.
     writeFile: (absolutePath: string, content: string): Promise<void> => {
-      const outcomePromise = dispatch.invoke("workspace.write_file", {
+      const outcomePromise = invokeGateway(dispatch, "workspace.write_file", {
         file_path: toGatewayVirtualPath(absolutePath),
         content,
       });
@@ -373,7 +409,7 @@ function createBashOperations(dispatch: NativeGatewayDispatch) {
       const args: JsonObject = timeout === undefined
         ? { command }
         : { command, timeout };
-      return dispatch.invoke("workspace.execute", args, options.signal).then((outcome) => {
+      return invokeGateway(dispatch, "workspace.execute", args, options.signal).then((outcome) => {
         if (outcome.status === "error") {
           throw new Error(outcome.code === "cancelled" ? "aborted" : `${outcome.code}: ${outcome.message}`);
         }
@@ -460,7 +496,7 @@ export async function createNativeToolDefinitions(
         }) as unknown as ToolDefinition;
         break;
     }
-    byCanonical.set(canonical, definition);
+    byCanonical.set(canonical, bindToolCallContext(definition));
   }
   return byCanonical;
 }

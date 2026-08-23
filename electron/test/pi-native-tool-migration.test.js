@@ -165,8 +165,10 @@ test('native read family is migrated with the canonical Gateway name', async () 
   // Invocation 0 is the native access probe (one-line read); invocation 1
   // is the content read the native truncation consumes.
   assert.equal(invokeOf(harness.gateway, 0).canonical_tool_name, 'workspace.read_file');
+  assert.equal(invokeOf(harness.gateway, 0).tool_call_id, 'call-1');
   assert.equal(invokeOf(harness.gateway, 0).arguments.limit, 1);
   assert.equal(invokeOf(harness.gateway, 1).canonical_tool_name, 'workspace.read_file');
+  assert.equal(invokeOf(harness.gateway, 1).tool_call_id, 'call-1');
   assert.equal(invokeOf(harness.gateway, 1).arguments.file_path, '/workspace/a.txt');
   assert.equal(invokeOf(harness.gateway, 1).arguments.offset, 0);
   assert.equal(invokeOf(harness.gateway, 1).arguments.limit, 100_000);
@@ -256,6 +258,7 @@ test('native read reassembles managed result refs through workspace.read_result 
   assert.equal(names[1], 'workspace.read_file');
   assert.ok(names.length > 2);
   assert.ok(names.slice(2).every((name) => name === 'workspace.read_result'));
+  assert.ok(gateway.invocations.slice(2).every((invocation) => invocation.tool_call_id.startsWith('native-op-')));
 });
 
 test('native read surfaces unprojected tools fail closed', async () => {
@@ -350,6 +353,7 @@ test('native ls family is migrated with the canonical Gateway name', async () =>
     'workspace.glob',
     'workspace.glob',
   ]);
+  assert.ok(harness.gateway.invocations.every((invocation) => invocation.tool_call_id === 'call-1'));
 });
 
 test('native ls fails closed on escapes and missing paths', async () => {
@@ -399,6 +403,7 @@ test('native find family is migrated with the canonical Gateway name', async () 
   assert.doesNotMatch(text, /\.git/);
   const invoked = harness.gateway.invocations.map((invocation) => invocation.canonical_tool_name);
   assert.deepEqual(invoked, ['workspace.ls', 'workspace.glob']);
+  assert.ok(harness.gateway.invocations.every((invocation) => invocation.tool_call_id === 'call-1'));
 });
 
 test('native find honors limits and fails closed on escapes', async () => {
@@ -445,11 +450,32 @@ test('native write family is migrated with the canonical Gateway name', async ()
   // only validates the virtual path (no extra invocation).
   assert.equal(harness.gateway.invocations.length, 1);
   assert.equal(harness.gateway.invocations[0].canonical_tool_name, 'workspace.write_file');
+  assert.equal(harness.gateway.invocations[0].tool_call_id, 'call-1');
   assert.deepEqual(writes, [{
     file_path: '/workspace/deep/dir/new.txt',
     content: 'written through the gateway\n',
   }]);
   assert.match(result.content[0].text, /deep\/dir\/new\.txt/);
+});
+
+test('native tool-call identity stays isolated across queued executions', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.write_file'],
+    handlers: {
+      'workspace.write_file': (args) => ({ file_path: args.file_path }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.write_file');
+  assert.ok(definition);
+  await Promise.all([
+    definition.execute('call-a', { path: 'a.txt', content: 'a' }),
+    definition.execute('call-b', { path: 'b.txt', content: 'b' }),
+  ]);
+  assert.deepEqual(
+    harness.gateway.invocations.map((invocation) => invocation.tool_call_id),
+    ['call-a', 'call-b'],
+  );
 });
 
 test('native write preserves approval errors and fails closed on escapes', async () => {

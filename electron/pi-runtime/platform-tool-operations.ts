@@ -360,15 +360,22 @@ export class PlatformToolOperations {
     canonicalToolName: string,
     params: unknown,
     signal?: AbortSignal,
-    options?: { readonly platformInternal?: boolean },
+    options?: { readonly platformInternal?: boolean; readonly toolCallId?: string },
   ): Promise<GatewayToolOutcome> {
     const platformInternal = options?.platformInternal === true && canonicalToolName === "workspace.read_result";
+    // Native SDK definitions receive the model's real tool-call identity in
+    // ToolDefinition.execute(). The identity is passed through the narrow
+    // dispatch seam; only the adapter-internal result reader keeps its
+    // synthetic identity because it is not a model capability.
+    const toolCallId = platformInternal
+      ? `native-op-${(++this.invocationCounter).toString(36)}`
+      : options?.toolCallId ?? `native-op-${(++this.invocationCounter).toString(36)}`;
     return new Promise<GatewayToolOutcome>((resolve, reject) => {
       this.queue.push(async () => {
         try {
           const raw = await this.request(
             canonicalToolName,
-            `native-op-${(++this.invocationCounter).toString(36)}`,
+            toolCallId,
             params,
             signal,
             platformInternal,

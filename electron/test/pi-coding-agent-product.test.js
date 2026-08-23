@@ -754,6 +754,7 @@ test('product composition: approval pause survives utility-process restart throu
   t.after(() => { boundary.close(); provider.server.close(); });
   let invocation = null;
   let workerBHandshake = false;
+  let workerBFrameStart = 0;
 
   boundary.onFrame = (value, socket, connection) => {
     if (value.type === 'runtime.handshake') {
@@ -778,6 +779,7 @@ test('product composition: approval pause survives utility-process restart throu
       }
       if (connection === 2) {
         workerBHandshake = true;
+        workerBFrameStart = boundary.frames.length;
         setTimeout(() => {
           assert.ok(invocation, 'worker A must have recorded the pending gateway invocation');
           // The restarted worker process has an empty in-memory grant store:
@@ -885,10 +887,23 @@ test('product composition: approval pause survives utility-process restart throu
   await workerB.waitStatus((status) => status.type === 'ready');
   await waitFor(() => workerBHandshake);
   // The exact restore state mirrors what Python durably recorded.
-  try { await boundary.waitForFrame((item) => item.type === 'turn.started' && item.session_id === 'session-write-1', 8_000); } catch (e) { console.error('FRAMES:', boundary.frames.map((f) => f.type + '/' + f.session_id + '/' + f.operation_id).join(' | '), 'STDERR_A:', workerA.stderr?.slice(-500)); throw e; }
+  try {
+    await waitFor(() => {
+      const protocolRejection = workerB.allStatuses().find((status) => status.type === 'rejected' && status.code === 'PI_WORKER_PROTOCOL_ERROR');
+      if (protocolRejection) throw new Error(`worker B rejected restore: ${JSON.stringify(protocolRejection)}`);
+      return boundary.frames.slice(workerBFrameStart).some((item) => item.type === 'turn.started'
+        && item.session_id === 'session-write-1'
+        && item.operation_id === 'operation-write-1');
+    }, 8_000);
+  } catch (e) {
+    console.error('RESTORE FRAMES:', boundary.frames.map((f) => f.type + '/' + f.session_id + '/' + f.operation_id).join(' | '));
+    console.error('WORKER_B_STATUSES:', JSON.stringify(workerB.allStatuses()));
+    console.error('WORKER_B_STDERR:', workerB.stderrAccumulated().slice(-1500));
+    throw e;
+  }
   // Worker B's continuation is the second native provider request; it must
   // already carry the exact persisted tool result in history.
-  try { await waitFor(() => provider.requests.length >= 2, 8_000); } catch (e) { console.error('L890 FRAMES:', boundary.frames.map((f) => f.type + '/' + f.session_id + '/' + f.operation_id).join(' | ')); console.error('WORKER_B_STDERR:', workerB.stderrAccumulated ? workerB.stderrAccumulated().slice(-1500) : 'none'); console.error('WORKER_B_EXITED:', workerB.exitCode); throw e; }
+  try { await waitFor(() => provider.requests.length >= 2, 8_000); } catch (e) { console.error('L890 FRAMES:', boundary.frames.map((f) => f.type + '/' + f.session_id + '/' + f.operation_id).join(' | ')); console.error('WORKER_B_STATUSES:', JSON.stringify(workerB.allStatuses())); console.error('WORKER_B_STDERR:', workerB.stderrAccumulated ? workerB.stderrAccumulated().slice(-1500) : 'none'); console.error('WORKER_B_EXITED:', workerB.exitCode); throw e; }
   await boundary.waitForFrame((item) => item.type === 'turn.completed' && item.session_id === 'session-write-1', 8_000);
 
   const continuationBody = provider.requests[1].body;
@@ -917,6 +932,7 @@ test('product composition: approval pause survives utility-process restart throu
   for (const worker of [workerA, workerB]) {
     assert.equal(worker.allStatuses().some((status) => status.type === 'rejected' && status.code === 'PI_RUNTIME_APPROVAL_REJECTED'), false);
   }
+  assert.equal(workerB.allStatuses().some((status) => status.type === 'rejected' && status.code === 'PI_WORKER_PROTOCOL_ERROR'), false);
   workerB.stdin.write('{"type":"close"}\n');
   await once(workerB, 'exit');
 });
