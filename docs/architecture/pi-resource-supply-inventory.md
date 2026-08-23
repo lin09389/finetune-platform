@@ -38,3 +38,52 @@ Phase E does not change `agent.client.v2`, the private runtime transport, model
 grants, the Gateway, the public projection, dependency or lock files, Phase D's
 grep seam blocker, or Task 16D's `WAIVED / DEFERRED — NOT PASS` status. Memory
 injection (Phase F) and headless hosting (Phase G) are out of scope.
+
+## E1–E4 final facts
+
+The Phase E implementation keeps Python as the only resource-selection and
+ownership authority. It populates the existing `platform.resource-manifest.v1`
+facts; it does not add a loader or transport:
+
+| Kind | Workspace source | Platform source | Precedence |
+| --- | --- | --- | --- |
+| `context` | bounded `AGENTS.md` hierarchy | fixed `AGENTS.md`/`context/` files | workspace `0 + depth`, platform `100 + fixed offset` |
+| `skill` | immediate `skills/*/SKILL.md` declarations | fixed platform `skills/*/SKILL.md` | `10000` / `10100` |
+| `template` | immediate `prompts/` and `templates/` Markdown files | same fixed directories under the process-owned root | `20000` / `20100` |
+| `append_prompt` | root `append.md`, `append-prompt.md`, `policy.md`, plus fixed append-policy directories | same fixed names under the process-owned root | `30000` / `30100` |
+
+Selection is deterministic by precedence, trust origin, kind, and UTF-8
+canonical reference. Discovery never follows symlink/reparse entries, skips
+generated/hidden directories, and is bounded to 8 levels and 512 directories.
+The manifest admits at most 128 entries, 8 KiB per resource, and 32 KiB total;
+the deterministic admission estimate is `ceil(bytes / 4)` with 2,048 tokens per
+resource and 8,192 tokens total. SHA-256 resource and aggregate digests are
+computed from the canonical manifest payload; caller-supplied digests, sizes,
+roots, secrets, executable resources, unknown fields, and unsupported versions
+fail closed.
+
+Python resolves Workspace ownership, selects declarations, reads bytes,
+resolves canonical paths, applies precedence and budgets, computes digests, and
+owns durable recovery facts. Node consumes only the verified manifest and
+re-reads the same bytes immediately before invoking Pi's public `loadSkills`,
+`DefaultResourceLoader`, context override, native prompt assembly, and append
+prompt path. The authenticated Worker frame carries the verified descriptors
+and roots; the journal marker and diagnostic summary are aggregate-only. Node
+does not scan a Workspace or grant extensions/providers.
+
+An admitted turn and its retry/reconnect/worker restart reuse persisted
+declarations and the same manifest digest; a changed byte or precedence image
+fails recovery with manual review. A new turn refreshes facts through the
+Python lifecycle. The root consistency check rejects a `project_path` versus
+`metadata.workspace.path` mismatch, and two Workspace roots produce distinct
+digests without cross-scope private roots in safe projections. Snapshot/journal
+restore correlation remains digest-bound; Python remains the durable writer.
+
+The loader's bounded diagnostic summary exposes only resource count, kind
+counts, aggregate bytes, and aggregate digest. Full resource text, absolute
+paths, private roots/provenance, secrets, and runtime credentials remain out of
+public frames, journal markers, and diagnostic summaries. Python-owned session
+metadata retains bounded relative declarations as private recovery authority;
+it is not projected to public frames or logs. Phase D remains
+`PARTIAL` at the native grep seam; Task 16D remains `WAIVED / DEFERRED — NOT
+PASS`; Phase F–I were not entered.
