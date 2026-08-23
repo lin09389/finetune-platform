@@ -744,7 +744,8 @@ test('product composition: approval pause survives utility-process restart throu
   const provider = await startFakeOpenAIProvider({
     replyFor: (call) => (
       call === 1
-        ? { toolCalls: [{ id: 'call-write-1', name: 'workspace.write_file', arguments: { file_path: '/workspace/approved.md', content: 'approved' } }] }
+        // Phase D: the model-facing write name with native arguments.
+        ? { toolCalls: [{ id: 'call-write-1', name: 'write', arguments: { path: 'approved.md', content: 'approved' } }] }
         : { text: 'write acknowledged after restart' }
     ),
   });
@@ -805,8 +806,8 @@ test('product composition: approval pause survives utility-process restart throu
                     content: [{
                       type: 'toolCall',
                       id: 'call-write-1',
-                      name: 'workspace.write_file',
-                      arguments: { file_path: '/workspace/approved.md', content: 'approved' },
+                      name: 'write',
+                      arguments: { path: 'approved.md', content: 'approved' },
                     }],
                   },
                 ],
@@ -879,14 +880,15 @@ test('product composition: approval pause survives utility-process restart throu
   await once(workerA, 'exit');
 
   const workerB = spawnProductWorker(url);
+  workerB.stderr.on('data', (chunk) => process.stderr.write('[WB] ' + chunk));
   t.after(() => { if (!workerB.killed) workerB.kill(); });
   await workerB.waitStatus((status) => status.type === 'ready');
   await waitFor(() => workerBHandshake);
   // The exact restore state mirrors what Python durably recorded.
-  await boundary.waitForFrame((item) => item.type === 'turn.started' && item.session_id === 'session-write-1', 8_000);
+  try { await boundary.waitForFrame((item) => item.type === 'turn.started' && item.session_id === 'session-write-1', 8_000); } catch (e) { console.error('FRAMES:', boundary.frames.map((f) => f.type + '/' + f.session_id + '/' + f.operation_id).join(' | '), 'STDERR_A:', workerA.stderr?.slice(-500)); throw e; }
   // Worker B's continuation is the second native provider request; it must
   // already carry the exact persisted tool result in history.
-  await waitFor(() => provider.requests.length >= 2, 8_000);
+  try { await waitFor(() => provider.requests.length >= 2, 8_000); } catch (e) { console.error('L890 FRAMES:', boundary.frames.map((f) => f.type + '/' + f.session_id + '/' + f.operation_id).join(' | ')); console.error('WORKER_B_STDERR:', workerB.stderrAccumulated ? workerB.stderrAccumulated().slice(-1500) : 'none'); console.error('WORKER_B_EXITED:', workerB.exitCode); throw e; }
   await boundary.waitForFrame((item) => item.type === 'turn.completed' && item.session_id === 'session-write-1', 8_000);
 
   const continuationBody = provider.requests[1].body;

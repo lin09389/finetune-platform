@@ -419,3 +419,60 @@ test('native find honors limits and fails closed on escapes', async () => {
   assert.equal(limited.details.resultLimitReached, 3);
   await assert.rejects(definition.execute('call-2', { pattern: '*', path: '../outside' }), /escapes the virtual Workspace/);
 });
+
+// --- write family ------------------------------------------------------------
+
+test('native write family is migrated with the canonical Gateway name', async () => {
+  const writes = [];
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.write_file'],
+    handlers: {
+      'workspace.write_file': (args) => {
+        writes.push(args);
+        return { bytes_written: Buffer.byteLength(args.content, 'utf8'), path: args.file_path };
+      },
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.write_file');
+  assert.ok(definition, 'the write family must be migrated to a native definition');
+  assert.equal(definition.name, 'write');
+  const result = await definition.execute('call-1', {
+    path: 'deep/dir/new.txt',
+    content: 'written through the gateway\n',
+  });
+  // Parent creation is owned by the Gateway write handler; the mkdir seam
+  // only validates the virtual path (no extra invocation).
+  assert.equal(harness.gateway.invocations.length, 1);
+  assert.equal(harness.gateway.invocations[0].canonical_tool_name, 'workspace.write_file');
+  assert.deepEqual(writes, [{
+    file_path: '/workspace/deep/dir/new.txt',
+    content: 'written through the gateway\n',
+  }]);
+  assert.match(result.content[0].text, /deep\/dir\/new\.txt/);
+});
+
+test('native write preserves approval errors and fails closed on escapes', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.write_file'],
+    handlers: {
+      'workspace.write_file': () => ({ error: 'approval_required', message: 'approval is required by the Python Gateway' }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.write_file');
+  assert.ok(definition);
+  await assert.rejects(
+    definition.execute('call-1', { path: 'a.txt', content: 'x' }),
+    (error) => {
+      assert.match(error.message, /approval_required/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    definition.execute('call-2', { path: '../escape.txt', content: 'x' }),
+    /escapes the virtual Workspace/,
+  );
+  // The escape never reached the Gateway.
+  assert.equal(harness.gateway.invocations.length, 1);
+});
