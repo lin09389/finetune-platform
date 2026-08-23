@@ -19,6 +19,29 @@
 > historical Phase A snapshot and are intentionally not rewritten. Task 16D
 > remains **WAIVED / DEFERRED — NOT PASS**.
 
+> **Phase D status (2026-08-23, current branch): PARTIAL — BLOCKED BY PINNED
+> SDK OPERATIONS SEAM (grep only).** `read`, `ls`, `find`, `write`, `edit`, and
+> `bash` now have Gateway-backed Pi-native definitions. `MIGRATED_NATIVE_FAMILIES`
+> is `read, ls, find, write, edit, bash`; `workspace.grep` remains the
+> projection-driven Python definition because the pinned 0.83.0 grep factory
+> still performs matching with local `ensureTool("rg", true)` + `spawn` even
+> when its context-read operations are injected. The production adapter never
+> calls `createGrepToolDefinition`, and PI007 blocks future references in both
+> the adapter and `sdk-probe.ts`. Task 16D remains **WAIVED / DEFERRED — NOT
+> PASS**; Phase E–I have not started.
+
+> **Phase D restore correction.** The previous handover's §5 diagnosis of an
+> `initialize()` hang was wrong. Commit `679f282` established the actual root
+> cause: a Gateway invocation used synthetic `native-op-1` while the restored
+> assistant tool call carried the model's `call-write-1`; the exact protocol
+> check rejected the mismatch before `host.restore()`. `AsyncLocalStorage`
+> now carries the real SDK `ToolDefinition.execute(toolCallId)` identity across
+> the operations seam, while platform-internal result paging keeps its separate
+> identity. The worker-B restore wait is scoped to its restore operation, so an
+> old worker-A frame cannot satisfy it. The untracked main-worktree handover is
+> intentionally not modified; this tracked inventory and the tests supersede
+> its stale suspicion.
+
 Baseline: `codex/agent-coding-workbench@5d53425` (Task 17 / Coding Workbench
 accepted for local development preview). This document is the inventory behind
 `server/tests/test_pi_runtime_convergence.py` and the PI009–PI011 rules in
@@ -192,3 +215,22 @@ residual findings is recorded individually: an occurrence beyond the
 recorded count, a new site, or a new file blocks immediately, and a missing
 site is reported as STALE — and `--audit` reproduces the red light on
 demand.
+
+## 7. Phase D native tool convergence record
+
+Phase D is append-only on top of the Phase B/C branch. The independently
+reviewed commits are:
+
+| Commit | Scope |
+| --- | --- |
+| `679f282` | Preserve the real SDK/model `toolCallId` through native operations and exact restore; correct the stale worker-frame diagnosis. |
+| `00b3faa` | Enable native `edit`; SDK owns edit application and diff metadata, Python Gateway owns whole-file `workspace.write_file`, approval, ledger, and mutation. |
+| `245c2a2` | Enable native `bash`; Python Gateway owns command execution, with Node-side env suppression, timeout clamping, pre-bounded output, and no local shell. |
+| `77cd4bc` | Freeze the projection-driven `workspace.grep` boundary and standard-checker blocking regression. |
+
+The seven-factory contract and runtime evidence live in
+`docs/architecture/pi-native-tool-factory-contract.md` and the two Electron
+test suites named there. No public `agent.client.v2`/transport/protocol,
+frontend, dependency, lockfile, SSE, DeepAgents, core-host, or model-broker
+surface was changed by Phase D. The only unfinished native factory is grep,
+and it is intentionally blocked rather than shimmed around the pinned SDK.
