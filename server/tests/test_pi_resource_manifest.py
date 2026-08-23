@@ -146,6 +146,38 @@ def test_resource_order_is_utf8_byte_lexicographic_for_non_bmp_references(
     ]
 
 
+def test_manifest_golden_payload_matches_ts_wire_contract(tmp_path: Path) -> None:
+    _write(tmp_path / "AGENTS.md", "context\n")
+    _write(tmp_path / "append.md", "append\n")
+    _write(tmp_path / "prompts" / "review.md", "review\n")
+    platform = tmp_path / "platform"
+    platform.mkdir()
+    _write(platform / "append.md", "platform\n")
+
+    binding = build_trusted_resource_manifest(
+        _session(
+            tmp_path,
+            [
+                _declaration("context", "AGENTS.md", precedence=0),
+                _declaration("template", "prompts/review.md", precedence=20_000),
+                _declaration("append_prompt", "append.md", precedence=30_000),
+                _declaration(
+                    "append_prompt",
+                    "append.md",
+                    precedence=30_100,
+                    trust_origin="platform",
+                ),
+            ],
+        ),
+        platform_root=platform,
+    )
+
+    assert binding.manifest.manifest_digest == (
+        "ae0a09f1b51e5e6c097e5fc498913d119b9b1541aab99e4cdafad1e358dd463b"
+    )
+    assert "workspaceRoot" not in binding.to_wire(include_private=False)
+
+
 def test_resource_budgets_are_conservative_and_frozen_to_inline_wire() -> None:
     assert MAX_SINGLE_RESOURCE_BYTES == 8 * 1024
     assert MAX_TOTAL_RESOURCE_BYTES == 32 * 1024

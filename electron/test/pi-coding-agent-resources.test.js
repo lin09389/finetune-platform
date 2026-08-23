@@ -12,10 +12,13 @@ const { fakeAssistantStream, testGrantFor } = require('./pi-native-model-helpers
 const {
   MAX_CANONICAL_REFERENCE_BYTES,
   MAX_SINGLE_RESOURCE_BYTES,
+  MAX_SINGLE_RESOURCE_TOKENS,
   MAX_TOTAL_RESOURCE_BYTES,
+  MAX_TOTAL_RESOURCE_TOKENS,
   PlatformResourceLoader,
   createPlatformResourceLoader,
   computePlatformManifestDigest,
+  estimatePlatformResourceTokens,
 } = require('../pi-runtime/dist/platform-resource-loader');
 const { createPlatformSessionStore } = require('../pi-runtime/dist/platform-session-store');
 
@@ -74,6 +77,11 @@ test('empty legacy manifest keeps Task 10 resource behavior', async () => {
 test('resource budgets and canonical ordering are frozen across the Node wire boundary', async () => {
   assert.equal(MAX_SINGLE_RESOURCE_BYTES, 8 * 1024);
   assert.equal(MAX_TOTAL_RESOURCE_BYTES, 32 * 1024);
+  assert.equal(MAX_SINGLE_RESOURCE_TOKENS, 2_048);
+  assert.equal(MAX_TOTAL_RESOURCE_TOKENS, 8_192);
+  assert.equal(estimatePlatformResourceTokens(0), 1);
+  assert.equal(estimatePlatformResourceTokens(4), 1);
+  assert.equal(estimatePlatformResourceTokens(5), 2);
   assert.equal(MAX_CANONICAL_REFERENCE_BYTES, 256);
   assert.ok(MAX_SINGLE_RESOURCE_BYTES < 65_536);
   assert.ok(MAX_TOTAL_RESOURCE_BYTES < 65_536);
@@ -96,6 +104,37 @@ test('resource budgets and canonical ordering are frozen across the Node wire bo
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('resource manifest and loader options reject missing fields fail closed', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-resource-schema-'));
+  try {
+    assert.throws(
+      () => new PlatformResourceLoader({ resources: [] }),
+      /required field|safely/i,
+    );
+    const incomplete = manifest([]);
+    delete incomplete.manifestDigest;
+    assert.throws(
+      () => new PlatformResourceLoader({ workspaceRoot: root, manifest: incomplete }),
+      /required field|safely/i,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('manifest golden payload matches Python authority byte-for-byte', () => {
+  const resources = [
+    entry('context', 'AGENTS.md', Buffer.from('context\n'), 0, 'workspace'),
+    entry('template', 'prompts/review.md', Buffer.from('review\n'), 20_000, 'workspace'),
+    entry('append_prompt', 'append.md', Buffer.from('append\n'), 30_000, 'workspace'),
+    entry('append_prompt', 'append.md', Buffer.from('platform\n'), 30_100, 'platform'),
+  ];
+  assert.equal(
+    manifest(resources).manifestDigest,
+    'ae0a09f1b51e5e6c097e5fc498913d119b9b1541aab99e4cdafad1e358dd463b',
+  );
 });
 
 test('canonical reference limits count UTF-8 bytes and never imply a platform root', async () => {
