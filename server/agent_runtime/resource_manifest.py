@@ -205,21 +205,40 @@ class TrustedResourceManifest:
     workspace_root: Path
     platform_root: Path | None
 
+    def to_safe_summary(self) -> dict[str, Any]:
+        """Return the aggregate-only representation safe for durable output.
+
+        Resource references, per-resource digests, sizes, and trust origins
+        are private selection provenance.  The authenticated Worker receives
+        the full manifest through :meth:`to_wire`, while journals and other
+        durable/public projections receive only bounded aggregate facts.
+        """
+        kind_counts = {
+            kind: sum(item.kind == kind for item in self.manifest.resources)
+            for kind in ("context", "append_prompt", "template", "skill")
+        }
+        return {
+            "schemaVersion": self.manifest.schema_version,
+            "resourceCount": len(self.manifest.resources),
+            "kindCounts": kind_counts,
+            "totalByteSize": self.manifest.total_byte_size,
+            "manifestDigest": self.manifest.manifest_digest,
+        }
+
     def to_wire(self, *, include_private: bool) -> dict[str, Any]:
+        if not include_private:
+            return self.to_safe_summary()
         value = self.manifest.model_dump(mode="json", by_alias=True)
-        if include_private:
-            # These fields are transported only in the authenticated local
-            # Python -> Worker frame.  The provider persists a safe copy.
-            if self.manifest.resources:
-                value["workspaceRoot"] = str(self.workspace_root)
-            if (
-                self.manifest.resources
-                and self.platform_root is not None
-                and any(
-                    item.trust_origin == "platform" for item in self.manifest.resources
-                )
-            ):
-                value["platformRoot"] = str(self.platform_root)
+        # These fields are transported only in the authenticated local
+        # Python -> Worker frame.  The provider persists a safe copy.
+        if self.manifest.resources:
+            value["workspaceRoot"] = str(self.workspace_root)
+        if (
+            self.manifest.resources
+            and self.platform_root is not None
+            and any(item.trust_origin == "platform" for item in self.manifest.resources)
+        ):
+            value["platformRoot"] = str(self.platform_root)
         return value
 
 
