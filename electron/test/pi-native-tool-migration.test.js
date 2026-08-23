@@ -604,3 +604,100 @@ test('native edit preserves Gateway approval and abort failures without local ef
   assert.equal(harness.gateway.invocations.length, beforeAbort, 'pre-aborted edit must not invoke the Gateway');
   assert.ok(harness.gateway.invocations.every((invocation) => invocation.tool_call_id === 'edit-call-approval'));
 });
+
+// --- bash family ------------------------------------------------------------
+
+test('native bash family delegates bounded execution to Python Gateway with no session env', async () => {
+  const calls = [];
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.execute'],
+    handlers: {
+      'workspace.execute': (args, invocation) => {
+        calls.push({ args, invocation });
+        return { output: 'gateway execution\n', exit_code: 0 };
+      },
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.execute');
+  assert.ok(definition, 'the bash family must be migrated to a native definition');
+  assert.equal(definition.name, 'bash');
+  assert.equal(definition.promptGuidelines, undefined, 'session environment must stay hidden');
+
+  const first = await definition.execute('bash-call-1', { command: 'echo through gateway', timeout: 0.25 });
+  const second = await definition.execute('bash-call-2', { command: 'echo clamped', timeout: 9_999 });
+  assert.match(first.content[0].text, /gateway execution/);
+  assert.match(second.content[0].text, /gateway execution/);
+  assert.deepEqual(calls.map(({ args }) => args), [
+    { command: 'echo through gateway', timeout: 1 },
+    { command: 'echo clamped', timeout: 3_600 },
+  ]);
+  assert.ok(calls.every(({ invocation }) => invocation.tool_call_id === 'bash-call-1' || invocation.tool_call_id === 'bash-call-2'));
+  assert.ok(calls.every(({ args }) => !Object.hasOwn(args, 'env') && !Object.hasOwn(args, 'cwd')));
+  assert.equal(harness.gateway.invocations.length, 2);
+  assert.equal(harness.gateway.invocations[0].canonical_tool_name, 'workspace.execute');
+  assert.equal(harness.gateway.invocations[1].canonical_tool_name, 'workspace.execute');
+});
+
+test('native bash pre-bounds output before the SDK accumulator without host temp paths', async () => {
+  // Stay below the v1 inline frame bound while exceeding the native 50 KiB
+  // pre-bound budget; a real oversized Gateway response would use result_ref.
+  const largeOutput = Array.from({ length: 1_200 }, (_unused, index) => `gateway-line-${index}-${'x'.repeat(32)}`).join('\n');
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.execute'],
+    handlers: {
+      'workspace.execute': () => ({ output: largeOutput, exit_code: 0 }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.execute');
+  assert.ok(definition);
+  const result = await definition.execute('bash-call-large', { command: 'produce output' });
+  const text = result.content[0].text;
+  assert.match(text, /pi-bash: gateway output pre-bounded/);
+  assert.match(text, /gateway-line-1199/);
+  assert.doesNotMatch(text, /Full output:/);
+  assert.doesNotMatch(text, /[A-Za-z]:\\|\/tmp\/|\/var\/tmp\//);
+  assert.equal(result.details, undefined, 'the SDK accumulator must not create a local truncation artifact');
+  assert.equal(harness.gateway.invocations[0].tool_call_id, 'bash-call-large');
+});
+
+test('native bash preserves Gateway approval and nonzero failures, and aborts before execution', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.execute'],
+    handlers: {
+      'workspace.execute': (args) => {
+        if (args.command === 'approval') return { error: 'approval_required', message: 'approval is required by the Python Gateway' };
+        if (args.command === 'failure') return { output: 'partial failure output\n', exit_code: 7 };
+        return { output: 'unexpected', exit_code: 0 };
+      },
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.execute');
+  assert.ok(definition);
+  await assert.rejects(
+    definition.execute('bash-call-approval', { command: 'approval' }),
+    /approval_required/,
+  );
+  await assert.rejects(
+    definition.execute('bash-call-failure', { command: 'failure' }),
+    (error) => {
+      assert.match(error.message, /partial failure output/);
+      assert.match(error.message, /Command exited with code 7/);
+      return true;
+    },
+  );
+  const beforeAbort = harness.gateway.invocations.length;
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    definition.execute('bash-call-abort', { command: 'must-not-run' }, controller.signal),
+    /Command aborted/,
+  );
+  assert.equal(harness.gateway.invocations.length, beforeAbort, 'pre-aborted bash must not execute through the Gateway');
+  assert.deepEqual(
+    harness.gateway.invocations.map((invocation) => invocation.tool_call_id),
+    ['bash-call-approval', 'bash-call-failure'],
+  );
+});
