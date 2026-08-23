@@ -37,7 +37,7 @@ export type { NativeToolFamily } from "./native-tool-names";
  * empty the host behavior is byte-identical to the pre-Phase-D projection
  * path. grep is never a member (blocked by the pinned SDK operations seam).
  */
-export const MIGRATED_NATIVE_FAMILIES: readonly NativeToolFamily[] = Object.freeze(["read"]);
+export const MIGRATED_NATIVE_FAMILIES: readonly NativeToolFamily[] = Object.freeze(["read", "ls"]);
 
 /** Model-facing names of the legacy canonical tools for migrated families. */
 export function migratedLegacyToolNames(): ReadonlySet<string> {
@@ -195,8 +195,12 @@ function createReadOperations(dispatch: NativeGatewayDispatch) {
 function createLsOperations(dispatch: NativeGatewayDispatch) {
   return {
     exists: async (absolutePath: string): Promise<boolean> => {
+      // Path validation happens before the try so an escape attempt
+      // propagates its fail-closed error instead of looking like a missing
+      // path.
+      const gatewayPath = toGatewayVirtualPath(absolutePath);
       try {
-        await listDirectory(dispatch, toGatewayVirtualPath(absolutePath));
+        await listDirectory(dispatch, gatewayPath);
         return true;
       } catch (_error) {
         return false;
@@ -207,11 +211,11 @@ function createLsOperations(dispatch: NativeGatewayDispatch) {
       if (gatewayPath === GATEWAY_WORKSPACE_PREFIX) {
         return { isDirectory: () => true };
       }
-      // The Gateway ls returns bare names, so a file target is detected
-      // through the glob handler's files-only semantics (matches are
-      // workspace-root-relative). Anything that is not a file is presented
-      // as a directory — the same information level the platform's own ls
-      // projection exposes today.
+      // The Gateway ls returns bare names, so file-ness is detected through
+      // the glob handler's files-only semantics (matches are
+      // workspace-root-relative): anything that is not a file is presented
+      // as a directory. One bounded probe per stat call — the native entry
+      // cap bounds the worst case.
       const relative = gatewayPath.slice(GATEWAY_WORKSPACE_PREFIX.length);
       const slash = relative.lastIndexOf("/");
       const parent = slash < 0 ? GATEWAY_WORKSPACE_PREFIX : `${GATEWAY_WORKSPACE_PREFIX}${relative.slice(0, slash)}/`;
@@ -229,8 +233,10 @@ function createLsOperations(dispatch: NativeGatewayDispatch) {
 function createFindOperations(dispatch: NativeGatewayDispatch) {
   return {
     exists: async (absolutePath: string): Promise<boolean> => {
+      // Validate before the try so path escapes propagate fail-closed.
+      const gatewayPath = toGatewayVirtualPath(absolutePath);
       try {
-        await listDirectory(dispatch, toGatewayVirtualPath(absolutePath));
+        await listDirectory(dispatch, gatewayPath);
         return true;
       } catch (_error) {
         return false;

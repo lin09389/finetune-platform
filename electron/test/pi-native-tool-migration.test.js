@@ -306,3 +306,63 @@ test('platform-internal reader paging works without projection and other tools s
   assert.equal(denied.status, 'error');
   assert.equal(denied.code, 'tool_not_projected');
 });
+
+// --- ls family ---------------------------------------------------------------
+
+test('native ls family is migrated with the canonical Gateway name', async () => {
+  // glob matches are workspace-root-relative file paths; alpha.ts and
+  // zeta.ts are files, so only Beta renders as a directory.
+  const files = new Set(['src/alpha.ts', 'src/zeta.ts']);
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.ls', 'workspace.glob'],
+    handlers: {
+      'workspace.ls': (args) => {
+        if (args.path === '/workspace/src') return { entries: ['zeta.ts', 'Beta', 'alpha.ts'] };
+        if (args.path === '/workspace/') return { entries: ['src'] };
+        return { error: 'handler_error', message: 'not found' };
+      },
+      'workspace.glob': (args) => {
+        // Probes ask whether <parent>/<pattern> is a file, root-relative.
+        const trimmed = args.path.replace(/\/+$/, '').slice('/workspace/'.length);
+        const prefix = trimmed === '' ? '' : `${trimmed}/`;
+        return { matches: [...files].filter((match) => match === `${prefix}${args.pattern}`) };
+      },
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.ls');
+  assert.ok(definition, 'the ls family must be migrated to a native definition');
+  assert.equal(definition.name, 'ls');
+  const result = await definition.execute('call-1', { path: 'src' });
+  const text = result.content[0].text;
+  // Native sorting is case-insensitive alphabetical; the files-only glob
+  // probe marks directories with '/' and files without.
+  assert.match(text, /^Beta\/$/m);
+  assert.match(text, /^alpha\.ts$/m);
+  assert.match(text, /^zeta\.ts$/m);
+  const invoked = harness.gateway.invocations.map((invocation) => invocation.canonical_tool_name);
+  // exists + target stat (glob) + readdir + one stat per entry (glob).
+  assert.deepEqual(invoked, [
+    'workspace.ls',
+    'workspace.glob',
+    'workspace.ls',
+    'workspace.glob',
+    'workspace.glob',
+    'workspace.glob',
+  ]);
+});
+
+test('native ls fails closed on escapes and missing paths', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.ls', 'workspace.glob'],
+    handlers: {
+      'workspace.ls': () => ({ error: 'handler_error', message: 'not found' }),
+      'workspace.glob': () => ({ matches: [] }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.ls');
+  assert.ok(definition);
+  await assert.rejects(definition.execute('call-1', { path: '../outside' }), /escapes the virtual Workspace/);
+  await assert.rejects(definition.execute('call-2', { path: 'missing' }), /Path not found/);
+});
