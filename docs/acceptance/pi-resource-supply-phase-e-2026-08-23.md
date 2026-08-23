@@ -1,10 +1,11 @@
 # Phase E Pi resource supply acceptance — 2026-08-23
 
-Status: **PASS for Phase E implementation scope**. The repository-wide
-Ruff/Black gate retains pre-existing findings documented below; no Phase E
-resource source/test file is newly responsible for those findings. This
-acceptance covers E0 through E4 on branch `codex/pi-runtime-convergence-phase-e`, based on
-`cc9f14bbd9b49776c2179be91d1726a3c45cc19b`. It was not merged or pushed.
+Status: **PASS for Phase E implementation scope after independent review correction**.
+The repository-wide Ruff/Black gate retains pre-existing findings documented
+below; no Phase E resource source file is newly responsible for those
+findings. This acceptance covers E0 through E4 on branch
+`codex/pi-runtime-convergence-phase-e`, based on correction commit `ee5de30`
+and the validation evidence below. It was not merged or pushed.
 
 ## Commits
 
@@ -18,7 +19,9 @@ acceptance covers E0 through E4 on branch `codex/pi-runtime-convergence-phase-e`
 | E4 correction | `8d804faf` | `e7c225a7` | Aggregate-only durable marker; per-resource provenance stays worker-private. |
 | Docs | `1c90dbb6` | `8d804faf` | Initial Phase E inventory and acceptance record. |
 | E3 correction | `d6aeb1c` | `1c90dbb6` | Bind restart/reconnect to the admitted durable resource digest. |
-| Docs correction | this commit | `d6aeb1c` | Record the restart drift gate and final evidence. |
+| Docs correction | `032202ea` | `d6aeb1c` | Record the restart drift gate and final evidence. |
+| Review correction | `ee5de30` | `032202ea` | Remove descendant AGENTS discovery and root append filenames; use UTF-8 byte-count token admission in Python and TypeScript with red regressions. |
+| Docs correction | this commit | `ee5de30` | Record the independent review findings, corrected boundaries, and red-to-green evidence. |
 
 Only the files belonging to each phase were staged. No merge, rebase, push,
 dependency installation, lockfile change, or public protocol change occurred.
@@ -35,24 +38,32 @@ extensions.
 
 | Kind | Workspace source | Platform source | Precedence |
 | --- | --- | --- | --- |
-| `context` | bounded `AGENTS.md` hierarchy | fixed `AGENTS.md`/`context/` files | `0 + depth` / `100 + fixed offset` |
+| `context` | Workspace-root `AGENTS.md` only | fixed `context/` files under the process-owned platform root | `0` / `100 + fixed offset` |
 | `skill` | immediate `skills/*/SKILL.md` | fixed platform `skills/*/SKILL.md` | `10000` / `10100` |
 | `template` | immediate `prompts/` and `templates/` Markdown files | same fixed names under process-owned platform root | `20000` / `20100` |
-| `append_prompt` | root append-policy names plus fixed append-policy directories | same fixed names under process-owned platform root | `30000` / `30100` |
+| `append_prompt` | fixed `append-prompts/` and `policies/` directories | same fixed directories under process-owned platform root | `30000` / `30100` |
 
 The manifest admits at most 128 entries, 8 KiB per entry, and 32 KiB total.
-The deterministic token estimate is `ceil(bytes / 4)`, capped at 2,048 per
-entry and 8,192 total. Canonical references are UTF-8 bounded to 256 bytes;
+Admission keeps the product budgets at 2,048 per entry and 8,192 total, but
+charges the exact UTF-8 byte count as a provider-independent upper bound;
+`bytes / 4` is not used. Canonical references are UTF-8 bounded to 256 bytes;
 unknown fields/kinds/versions, malformed data, credential-shaped content,
 executables, traversal, and unsafe symlink/reparse containment fail closed.
 Selection is ordered by precedence, trust origin, kind, and UTF-8 reference.
 
 ## E0 red and E3/E4 red-first evidence
 
-- E0 first red: `server/tests/test_pi_session_adapter_facts.py -q -x`,
-  **1 failed, 2 passed**. The exact failure was the lifecycle emitting only
-  `[context, AGENTS.md]` while the real-file contract required nested context,
-  skill, template, and append-policy resources.
+- E0 first red: after adding the independent review regressions,
+  `test_pi_resource_manifest.py` plus `test_pi_session_adapter_facts.py -q`
+  produced **55 passed, 1 skipped, 4 failed**. The failures reproduced all
+  three findings: descendant `AGENTS.md` and root policy filenames were
+  selected, and the old `ceil(bytes / 4)` estimate accepted a deterministic
+  high-entropy ASCII resource above the 2,048-token budget.
+- Review correction green: the focused Python resource/session tests passed
+  **59 passed, 1 skipped**; the Node resource suite passed **9/9**. The real
+  AgentSession product test also confirms root `append.md`, `append-prompt.md`,
+  and `policy.md` content is absent from the provider system prompt while an
+  explicit append-policy resource remains present.
 - E3 first red: `test_workspace_metadata_path_mismatch_fails_closed`, **failed
   because no exception was raised**. The Python root binding now rejects a
   canonical mismatch between `project_path` and `metadata.workspace.path`.
@@ -96,31 +107,32 @@ providers, themes, and hooks remain empty/disabled.
 
 | Gate | Result |
 | --- | --- |
-| Python focused resource/session/recovery/host/websocket/provider/convergence/architecture suites | **171 passed, 1 skipped, 1 warning** |
+| Python focused resource/session/recovery suites | **97 passed, 1 skipped** |
+| Python provider/protocol/convergence/architecture adjacent suites | **218 passed, 1 warning** |
 | `py_compile` for resource manifest/provider/lifecycle | **0** |
-| Focused ruff on changed production/resource files and resource tests | **0** |
-| Black on changed resource source/tests | **0** |
+| Focused Ruff on corrected resource production/test pair | **0** |
+| Black on corrected resource production/test pair | **0** |
 | `python scripts/check_pi_sdk_architecture.py` | **0 blocking** |
 | `python scripts/check_pi_sdk_architecture.py --audit` | **0 blocking / 0 stale** |
 | `npm run build:pi-runtime` | **pass** |
-| `node --test electron/test/pi-coding-agent-resources.test.js` | **8 passed** |
+| `node --test electron/test/pi-coding-agent-resources.test.js` | **9 passed** |
 | focused `node --test electron/test/pi-runtime-worker.test.js` | **10 passed** |
-| `npm run test:desktop` final rerun | **154 passed, 1 skipped** |
+| `npm run test:desktop` final rerun | **155 passed, 1 skipped** |
 | `client npm run typecheck` | **pass** |
 | `client npm run build` | **pass**; existing Browserslist freshness warning only |
 | `npm run check` | **not available**; root package has no `check` script |
 | `git diff --check` | **0** |
 
-The first full desktop rerun had one timing flake in the worker no-tool turn
-(153 tests passed and one failed); the focused worker rerun passed 10/10 and
-the final full desktop rerun passed 154/154 with one historical dependency
-skip. The historical isolated Spike skip is due to its separately absent
-dependencies, not Phase E code. Full-tree Ruff/Black still report the same
-pre-existing E402/formatting findings in `test_pi_session_adapter_facts.py`,
-`test_pi_session_tree_recovery.py`, `pi_provider.py`, and
-`session_lifecycle.py`; each file fails the same check on the Phase E base.
-The changed resource source/tests pass their focused Ruff/Black checks. The
-focused suite's one warning is the existing Pydantic `schema` shadow warning.
+The correction desktop run passed 155/155 with one historical dependency skip;
+the skip is due to the separately absent Spike dependencies, not Phase E code.
+The earlier acceptance run had one timing flake in the worker no-tool turn;
+that focused worker rerun passed 10/10, and the correction run is green. The
+corrected resource production/test pair passes focused Ruff/Black. Full-tree
+Ruff/Black still report the same pre-existing E402/formatting findings in
+`test_pi_session_adapter_facts.py`, `test_pi_session_tree_recovery.py`,
+`pi_provider.py`, and `session_lifecycle.py`; the modified adapter-facts file
+retains 10 E402 diagnostics on its existing import seam. The adjacent suite's
+one warning is the existing Pydantic `schema` shadow warning.
 
 ## Boundaries and final state
 
