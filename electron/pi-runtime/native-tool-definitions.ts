@@ -37,7 +37,7 @@ export type { NativeToolFamily } from "./native-tool-names";
  * empty the host behavior is byte-identical to the pre-Phase-D projection
  * path. grep is never a member (blocked by the pinned SDK operations seam).
  */
-export const MIGRATED_NATIVE_FAMILIES: readonly NativeToolFamily[] = Object.freeze(["read", "ls"]);
+export const MIGRATED_NATIVE_FAMILIES: readonly NativeToolFamily[] = Object.freeze(["read", "ls", "find"]);
 
 /** Model-facing names of the legacy canonical tools for migrated families. */
 export function migratedLegacyToolNames(): ReadonlySet<string> {

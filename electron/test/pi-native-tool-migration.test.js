@@ -366,3 +366,56 @@ test('native ls fails closed on escapes and missing paths', async () => {
   await assert.rejects(definition.execute('call-1', { path: '../outside' }), /escapes the virtual Workspace/);
   await assert.rejects(definition.execute('call-2', { path: 'missing' }), /Path not found/);
 });
+
+// --- find family -------------------------------------------------------------
+
+test('native find family is migrated with the canonical Gateway name', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.glob', 'workspace.ls'],
+    handlers: {
+      'workspace.glob': (args) => {
+        assert.equal(args.path, '/workspace/');
+        return {
+          matches: [
+            'src/one.ts',
+            'node_modules/pkg/evil.ts',
+            '.git/config',
+            'src/deep/two.ts',
+          ],
+        };
+      },
+      'workspace.ls': () => ({ entries: ['src'] }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.glob');
+  assert.ok(definition, 'the find family must be migrated to a native definition');
+  assert.equal(definition.name, 'find');
+  const result = await definition.execute('call-1', { pattern: '**/*.ts' });
+  const text = result.content[0].text;
+  assert.match(text, /src\/one\.ts/);
+  assert.match(text, /src\/deep\/two\.ts/);
+  assert.doesNotMatch(text, /node_modules/);
+  assert.doesNotMatch(text, /\.git/);
+  const invoked = harness.gateway.invocations.map((invocation) => invocation.canonical_tool_name);
+  assert.deepEqual(invoked, ['workspace.ls', 'workspace.glob']);
+});
+
+test('native find honors limits and fails closed on escapes', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.glob', 'workspace.ls'],
+    handlers: {
+      'workspace.glob': () => ({ matches: ['a.ts', 'b.ts', 'c.ts', 'd.ts'] }),
+      'workspace.ls': () => ({ entries: [] }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.glob');
+  assert.ok(definition);
+  const limited = await definition.execute('call-1', { pattern: '*.ts', limit: 3 });
+  assert.match(limited.content[0].text, /a\.ts/);
+  assert.match(limited.content[0].text, /c\.ts/);
+  assert.doesNotMatch(limited.content[0].text, /d\.ts/);
+  assert.equal(limited.details.resultLimitReached, 3);
+  await assert.rejects(definition.execute('call-2', { pattern: '*', path: '../outside' }), /escapes the virtual Workspace/);
+});
