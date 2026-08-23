@@ -191,6 +191,46 @@ def test_unknown_model_uses_conservative_capability_baseline_without_name_guessi
     assert model_fact["maxTokens"] == 512
 
 
+def test_pi_session_population_includes_bounded_context_skills_templates_and_policy_fragments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E0 red: lifecycle currently emits only the root AGENTS.md fact."""
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "AGENTS.md").write_text("root context\n", encoding="utf-8")
+    (workspace / "src").mkdir()
+    (workspace / "src" / "AGENTS.md").write_text("nested context\n", encoding="utf-8")
+    (workspace / "skills" / "review").mkdir(parents=True)
+    (workspace / "skills" / "review" / "SKILL.md").write_text(
+        "---\nname: review\ndescription: review\n---\nUse review.\n",
+        encoding="utf-8",
+    )
+    (workspace / "prompts").mkdir()
+    (workspace / "prompts" / "review.md").write_text(
+        "---\ndescription: review\n---\nReview $ARGUMENTS\n",
+        encoding="utf-8",
+    )
+    (workspace / "policy.md").write_text("Use only approved tools.\n", encoding="utf-8")
+    monkeypatch.setattr(workspace_api.settings, "agent_default_project_path", str(workspace))
+    monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
+
+    service = _service(workspace, monkeypatch)
+    session = _create(service, project_path=str(workspace))
+    persisted = service.repository.get_session(session.id)
+    assert persisted is not None
+    resources = persisted["metadata"]["pi_adapter_facts"]["resources"]["resources"]
+
+    assert [(item["kind"], item["canonicalReference"]) for item in resources] == [
+        ("context", "AGENTS.md"),
+        ("context", "src/AGENTS.md"),
+        ("skill", "skills/review/SKILL.md"),
+        ("template", "prompts/review.md"),
+        ("append_prompt", "policy.md"),
+    ]
+
+
 def test_persisted_model_capability_override_controls_pi_model_fact(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
