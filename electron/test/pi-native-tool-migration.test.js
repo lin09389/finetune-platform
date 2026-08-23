@@ -502,3 +502,105 @@ test('native write preserves approval errors and fails closed on escapes', async
   // The escape never reached the Gateway.
   assert.equal(harness.gateway.invocations.length, 1);
 });
+
+// --- edit family ------------------------------------------------------------
+
+test('native edit family preserves the model tool call through Gateway whole-file mutation', async () => {
+  const writes = [];
+  const original = 'L1\nL2\nL3\nL4\n';
+  const harness = nativeHarness({
+    // The native edit definition is model-facing as workspace.edit_file, but
+    // its operations seam reads through the projected reader and commits the
+    // SDK-computed complete file through workspace.write_file.
+    canonicalTools: ['workspace.edit_file', 'workspace.read_file', 'workspace.write_file'],
+    handlers: {
+      'workspace.read_file': () => ({ content: original, line_count: 4 }),
+      'workspace.write_file': (args) => {
+        writes.push(args);
+        return { bytes_written: Buffer.byteLength(args.content, 'utf8'), path: args.file_path };
+      },
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.edit_file');
+  assert.ok(definition, 'the edit family must be migrated to a native definition');
+  assert.equal(definition.name, 'edit');
+
+  const result = await definition.execute('edit-call-1', {
+    path: 'src/file.txt',
+    edits: [
+      { oldText: 'L2', newText: 'L2-EDITED' },
+      { oldText: 'L4', newText: 'L4-EDITED' },
+    ],
+  });
+  assert.equal(writes.length, 1, 'edit must commit one complete file through workspace.write_file');
+  assert.deepEqual(writes[0], {
+    file_path: '/workspace/src/file.txt',
+    content: 'L1\nL2-EDITED\nL3\nL4-EDITED\n',
+  });
+  assert.equal(typeof result.details.diff, 'string');
+  assert.ok(result.details.diff.length > 0);
+  assert.match(result.details.patch, /-L2/);
+  assert.match(result.details.patch, /\+L2-EDITED/);
+  assert.equal(result.details.firstChangedLine, 2);
+  assert.ok(harness.gateway.invocations.length >= 3, 'edit must probe, read, and write via the Gateway');
+  assert.ok(harness.gateway.invocations.every((invocation) => invocation.tool_call_id === 'edit-call-1'));
+  assert.deepEqual(
+    harness.gateway.invocations.map((invocation) => invocation.canonical_tool_name),
+    ['workspace.read_file', 'workspace.read_file', 'workspace.write_file'],
+  );
+
+  const countBeforeEscape = harness.gateway.invocations.length;
+  await assert.rejects(
+    definition.execute('edit-call-escape', {
+      path: '../outside.txt',
+      edits: [{ oldText: 'L1', newText: 'nope' }],
+    }),
+    /escapes the virtual Workspace/,
+  );
+  assert.equal(harness.gateway.invocations.length, countBeforeEscape, 'path escape must fail before Gateway I/O');
+
+  const countBeforeNoMatch = harness.gateway.invocations.length;
+  await assert.rejects(
+    definition.execute('edit-call-no-match', {
+      path: 'src/file.txt',
+      edits: [{ oldText: 'NOT-PRESENT', newText: 'nope' }],
+    }),
+    Error,
+  );
+  assert.equal(writes.length, 1, 'no-match must not write a file');
+  assert.equal(harness.gateway.invocations.length, countBeforeNoMatch + 2);
+  assert.ok(harness.gateway.invocations.slice(countBeforeNoMatch).every((invocation) => invocation.tool_call_id === 'edit-call-no-match'));
+});
+
+test('native edit preserves Gateway approval and abort failures without local effects', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.edit_file', 'workspace.read_file', 'workspace.write_file'],
+    handlers: {
+      'workspace.read_file': () => ({ content: 'before\n', line_count: 1 }),
+      'workspace.write_file': () => ({ error: 'approval_required', message: 'approval is required by the Python Gateway' }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.edit_file');
+  assert.ok(definition);
+  await assert.rejects(
+    definition.execute('edit-call-approval', {
+      path: 'approval.txt',
+      edits: [{ oldText: 'before', newText: 'after' }],
+    }),
+    /approval_required/,
+  );
+  const beforeAbort = harness.gateway.invocations.length;
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    definition.execute('edit-call-abort', {
+      path: 'aborted.txt',
+      edits: [{ oldText: 'before', newText: 'after' }],
+    }, controller.signal),
+    /abort/i,
+  );
+  assert.equal(harness.gateway.invocations.length, beforeAbort, 'pre-aborted edit must not invoke the Gateway');
+  assert.ok(harness.gateway.invocations.every((invocation) => invocation.tool_call_id === 'edit-call-approval'));
+});
