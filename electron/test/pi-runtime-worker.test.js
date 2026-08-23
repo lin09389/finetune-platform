@@ -379,7 +379,9 @@ test('real Pi Agent routes a projected read tool through the Python RPC boundary
   const provider = await startFakeOpenAIProvider({
     replyFor: (call) => (
       call === 1
-        ? { toolCalls: [{ id: 'read-call-1', name: 'workspace.read_file', arguments: { file_path: '/workspace/README.md' } }] }
+        // Phase D: the model-facing read name with native arguments; the
+        // Gateway invocation keeps the canonical name and virtual path.
+        ? { toolCalls: [{ id: 'read-call-1', name: 'read', arguments: { path: 'README.md' } }] }
         : { text: 'README summary' }
     ),
   });
@@ -455,7 +457,7 @@ test('real Pi Agent routes a projected read tool through the Python RPC boundary
               session_id: invocation.session_id,
               status: 'success',
               inline_text: 'README contents',
-              output: null,
+              output: { content: 'README contents\n', line_count: 1 },
               result_ref: null,
               error_code: null,
               error_message: null,

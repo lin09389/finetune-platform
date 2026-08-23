@@ -52,7 +52,12 @@ from pydantic import ValidationError
 
 UTC_NOW = datetime(2026, 8, 2, 4, 0, 0, tzinfo=UTC)
 DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-FIXTURE_PATH = Path(__file__).resolve().parents[1] / "agent_runtime" / "fixtures" / "agent.pi.runtime.v1.golden.json"
+FIXTURE_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "agent_runtime"
+    / "fixtures"
+    / "agent.pi.runtime.v1.golden.json"
+)
 
 
 def _json_path_parts(path: str) -> list[str | int]:
@@ -222,7 +227,9 @@ def _all_frames() -> list[object]:
         session_id="sess-1",
         stop_reason="stop",
         assistant_message=freeze_json_object({"role": "assistant", "content": "hi"}),
-        usage=freeze_json_object({"completion_tokens": 2, "prompt_tokens": 1, "total_tokens": 3}),
+        usage=freeze_json_object(
+            {"completion_tokens": 2, "prompt_tokens": 1, "total_tokens": 3}
+        ),
         completed_at=UTC_NOW,
     )
     model_error = ModelError(
@@ -240,7 +247,9 @@ def _all_frames() -> list[object]:
         session_id="sess-1",
         turn_id="turn-1",
         canonical_tool_name="workspace.read_file",
-        arguments=freeze_json_object({"path": "a.py", "operation_id": "domain-operation"}),
+        arguments=freeze_json_object(
+            {"path": "a.py", "operation_id": "domain-operation"}
+        ),
         idempotency_key="idem-7",
         sequence=5,
         requested_at=UTC_NOW,
@@ -348,26 +357,41 @@ def _all_frames() -> list[object]:
     return [
         StartTurnFrame(**common, payload=StartTurnPayload(turn=turn)),
         CancelFrame(**common, payload=CancelPayload(cancel=cancel)),
-        EnqueueSteeringFrame(**common, payload=EnqueueSteeringPayload(steering=steering)),
-        EnqueueFollowupFrame(**common, payload=EnqueueFollowupPayload(followup=followup)),
+        EnqueueSteeringFrame(
+            **common, payload=EnqueueSteeringPayload(steering=steering)
+        ),
+        EnqueueFollowupFrame(
+            **common, payload=EnqueueFollowupPayload(followup=followup)
+        ),
         NavigateTreeFrame(**common, payload=NavigateTreePayload(navigate=navigate)),
         CompactFrame(**common, payload=CompactPayload(compact=compact)),
-        ResolveApprovalFrame(**common, payload=ResolveApprovalPayload(resolution=resolution)),
-        RestoreFrame(**common, payload=RestorePayload(restore_sequence=0, snapshot_ref=_result_ref())),
+        ResolveApprovalFrame(
+            **common, payload=ResolveApprovalPayload(resolution=resolution)
+        ),
+        RestoreFrame(
+            **common,
+            payload=RestorePayload(restore_sequence=0, snapshot_ref=_result_ref()),
+        ),
         CloseSessionFrame(**common, payload=CloseSessionPayload(reason="closed")),
         ModelDeltaFrame(**common, payload=ModelDeltaPayload(delta=delta)),
-        ModelCompletionFrame(**common, payload=ModelCompletionPayload(completion=completion)),
+        ModelCompletionFrame(
+            **common, payload=ModelCompletionPayload(completion=completion)
+        ),
         ModelErrorFrame(**common, payload=ModelErrorPayload(error=model_error)),
         ToolResultFrame(**common, payload=ToolResultPayload(result=tool_ok)),
         ToolErrorFrame(**common, payload=ToolErrorPayload(result=tool_err)),
         RuntimeAckFrame(**common, payload=RuntimeAckPayload(ack=ack)),
         ModelSampleFrame(**common, payload=ModelSamplePayload(request=model_request)),
         ToolInvokeFrame(**common, payload=ToolInvokePayload(invocation=invocation)),
-        SnapshotCandidateFrame(**common, payload=SnapshotCandidatePayload(snapshot=snapshot)),
+        SnapshotCandidateFrame(
+            **common, payload=SnapshotCandidatePayload(snapshot=snapshot)
+        ),
         HeartbeatFrame(**common, payload=HeartbeatPayload(heartbeat=heartbeat)),
         TurnStartedFrame(**common, payload=LifecyclePayload(turn_id="turn-1")),
         TurnCompletedFrame(**common, payload=LifecyclePayload(turn_id="turn-1")),
-        TurnFailedFrame(**common, payload=LifecyclePayload(turn_id="turn-1", detail="boom")),
+        TurnFailedFrame(
+            **common, payload=LifecyclePayload(turn_id="turn-1", detail="boom")
+        ),
         MessageStartedFrame(**common, payload=LifecyclePayload(message_id="msg-1")),
         MessageCompletedFrame(**common, payload=LifecyclePayload(message_id="msg-1")),
         ToolStartedFrame(**common, payload=LifecyclePayload(tool_call_id="call-1")),
@@ -403,7 +427,9 @@ def test_assistant_frames_are_pi_to_python_directed() -> None:
 
 def test_unknown_schema_version_and_type_fail_closed() -> None:
     with pytest.raises(ProtocolError, match="schema_version"):
-        decode_frame(json.dumps(_envelope(schema_version="agent.pi.runtime.v0")).encode("utf-8"))
+        decode_frame(
+            json.dumps(_envelope(schema_version="agent.pi.runtime.v0")).encode("utf-8")
+        )
     with pytest.raises(ProtocolError, match="frame type"):
         decode_frame(json.dumps(_envelope(type="runtime.unknown")).encode("utf-8"))
 
@@ -411,14 +437,19 @@ def test_unknown_schema_version_and_type_fail_closed() -> None:
 def test_unknown_envelope_and_payload_fields_fail_closed() -> None:
     with pytest.raises(ProtocolError):
         decode_frame(json.dumps(_envelope(runtime_token="leak")).encode("utf-8"))
-    bad_payload = _envelope(type=FrameType.RUNTIME_CLOSE_SESSION.value, payload={"reason": "closed", "extra": 1})
+    bad_payload = _envelope(
+        type=FrameType.RUNTIME_CLOSE_SESSION.value,
+        payload={"reason": "closed", "extra": 1},
+    )
     with pytest.raises(ProtocolError):
         decode_frame(json.dumps(bad_payload).encode("utf-8"))
 
 
 def test_wrong_payload_and_illegal_sequence_attempt() -> None:
     with pytest.raises(ProtocolError):
-        decode_frame(json.dumps(_envelope(payload={"not_reason": True})).encode("utf-8"))
+        decode_frame(
+            json.dumps(_envelope(payload={"not_reason": True})).encode("utf-8")
+        )
     with pytest.raises(ProtocolError):
         decode_frame(json.dumps(_envelope(sequence=-1)).encode("utf-8"))
     turn_payload = {
@@ -436,7 +467,9 @@ def test_wrong_payload_and_illegal_sequence_attempt() -> None:
     }
     with pytest.raises(ProtocolError):
         decode_frame(
-            json.dumps(_envelope(type=FrameType.RUNTIME_START_TURN.value, payload=turn_payload)).encode("utf-8")
+            json.dumps(
+                _envelope(type=FrameType.RUNTIME_START_TURN.value, payload=turn_payload)
+            ).encode("utf-8")
         )
 
 
@@ -468,11 +501,17 @@ def test_exact_one_mib_boundary_is_accepted_for_size_gate() -> None:
 
 def test_non_utc_and_naive_timestamps_rejected() -> None:
     with pytest.raises(ProtocolError):
-        decode_frame(json.dumps(_envelope(sent_at="2026-08-02T12:00:00")).encode("utf-8"))
+        decode_frame(
+            json.dumps(_envelope(sent_at="2026-08-02T12:00:00")).encode("utf-8")
+        )
     with pytest.raises(ProtocolError):
         decode_frame(
             json.dumps(
-                _envelope(sent_at=datetime(2026, 8, 2, 12, 0, 0, tzinfo=timezone(timedelta(hours=8))).isoformat())
+                _envelope(
+                    sent_at=datetime(
+                        2026, 8, 2, 12, 0, 0, tzinfo=timezone(timedelta(hours=8))
+                    ).isoformat()
+                )
             ).encode("utf-8")
         )
 
@@ -480,7 +519,11 @@ def test_non_utc_and_naive_timestamps_rejected() -> None:
 def test_value_domain_parity_cases_match_python_contract() -> None:
     for case, frame in _value_parity_frames():
         try:
-            decoded = decode_frame(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            decoded = decode_frame(
+                json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            )
             accepted = True
         except ProtocolError:
             decoded = None
@@ -489,14 +532,20 @@ def test_value_domain_parity_cases_match_python_contract() -> None:
         if accepted:
             normalized = json.loads(encode_frame(decoded).decode("utf-8"))
             if "expected_value" in case:
-                assert _get_json_path(normalized, case["path"]) == case["expected_value"], case["name"]
+                assert (
+                    _get_json_path(normalized, case["path"]) == case["expected_value"]
+                ), case["name"]
 
 
 def test_model_grant_requires_explicit_nullable_base_url_on_wire() -> None:
     """The Python decoder must match TypeScript's exact grant shape guard."""
 
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    grant = next(frame for frame in fixture["accepted_frames"] if frame["type"] == FrameType.MODEL_GRANT.value)
+    grant = next(
+        frame
+        for frame in fixture["accepted_frames"]
+        if frame["type"] == FrameType.MODEL_GRANT.value
+    )
     grant["payload"]["grant"].pop("base_url")
 
     with pytest.raises(ProtocolError):
@@ -541,7 +590,9 @@ def test_inline_large_result_rejected_result_ref_ok() -> None:
     }
     with pytest.raises((ProtocolError, ValidationError)):
         decode_frame(
-            json.dumps(_envelope(type=FrameType.TOOL_RESULT.value, payload={"result": bad})).encode("utf-8")
+            json.dumps(
+                _envelope(type=FrameType.TOOL_RESULT.value, payload={"result": bad})
+            ).encode("utf-8")
         )
     ok = {
         "contract_kind": "result",
@@ -564,7 +615,9 @@ def test_inline_large_result_rejected_result_ref_ok() -> None:
         "completed_at": UTC_NOW.isoformat().replace("+00:00", "Z"),
     }
     frame = decode_frame(
-        json.dumps(_envelope(type=FrameType.TOOL_RESULT.value, payload={"result": ok})).encode("utf-8")
+        json.dumps(
+            _envelope(type=FrameType.TOOL_RESULT.value, payload={"result": ok})
+        ).encode("utf-8")
     )
     assert frame.type is FrameType.TOOL_RESULT
     assert frame.payload.result.result_ref is not None
@@ -582,11 +635,17 @@ def test_token_issue_verify_reject_revoke_rotate_and_non_leakage() -> None:
     authority = RuntimeTokenAuthority()
     issued = authority.issue(runtime_instance_id="rt-1", process_binding_id="proc-1")
     secret = issued.reveal()
-    authority.verify(runtime_instance_id="rt-1", process_binding_id="proc-1", token=secret)
+    authority.verify(
+        runtime_instance_id="rt-1", process_binding_id="proc-1", token=secret
+    )
     with pytest.raises(ProtocolError, match="invalid runtime token"):
-        authority.verify(runtime_instance_id="rt-1", process_binding_id="proc-1", token="wrong-token")
+        authority.verify(
+            runtime_instance_id="rt-1", process_binding_id="proc-1", token="wrong-token"
+        )
     try:
-        authority.verify(runtime_instance_id="rt-1", process_binding_id="proc-1", token="wrong-token")
+        authority.verify(
+            runtime_instance_id="rt-1", process_binding_id="proc-1", token="wrong-token"
+        )
     except ProtocolError as exc:
         assert secret not in str(exc)
         assert secret not in repr(exc)
@@ -601,12 +660,18 @@ def test_token_issue_verify_reject_revoke_rotate_and_non_leakage() -> None:
 
     authority.revoke(runtime_instance_id="rt-1", process_binding_id="proc-1")
     with pytest.raises(ProtocolError):
-        authority.verify(runtime_instance_id="rt-1", process_binding_id="proc-1", token=secret)
+        authority.verify(
+            runtime_instance_id="rt-1", process_binding_id="proc-1", token=secret
+        )
 
     rotated = authority.rotate(runtime_instance_id="rt-1", process_binding_id="proc-1")
     with pytest.raises(ProtocolError):
-        authority.verify(runtime_instance_id="rt-1", process_binding_id="proc-1", token=secret)
-    authority.verify(runtime_instance_id="rt-1", process_binding_id="proc-1", token=rotated)
+        authority.verify(
+            runtime_instance_id="rt-1", process_binding_id="proc-1", token=secret
+        )
+    authority.verify(
+        runtime_instance_id="rt-1", process_binding_id="proc-1", token=rotated
+    )
 
 
 def test_public_envelope_has_no_token_fields() -> None:
@@ -617,11 +682,17 @@ def test_public_envelope_has_no_token_fields() -> None:
 def test_golden_fixture_accept_reject_parity() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     for frame in fixture["accepted_frames"]:
-        decoded = decode_frame(json.dumps(frame, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        decoded = decode_frame(
+            json.dumps(
+                frame, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        )
         assert decoded.schema_version == SCHEMA_VERSION
         assert decoded.type.value == frame["type"]
     for case in fixture["rejected_cases"]:
-        raw = json.dumps(case["frame"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(
+            case["frame"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
         with pytest.raises(ProtocolError) as excinfo:
             decode_frame(raw)
         if case["reason_contains"]:
@@ -661,7 +732,9 @@ def test_schema_driven_secrets_allow_usage_and_bearer_text() -> None:
         session_id="sess-1",
         sequence=1,
         kind=ModelDeltaKind.USAGE,
-        usage=freeze_json_object({"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}),
+        usage=freeze_json_object(
+            {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+        ),
         occurred_at=UTC_NOW,
     )
     from agent_runtime.protocol import ModelDeltaFrame, ModelDeltaPayload
@@ -675,7 +748,10 @@ def test_schema_driven_secrets_allow_usage_and_bearer_text() -> None:
         sent_at=UTC_NOW,
         payload=ModelDeltaPayload(delta=usage_delta),
     )
-    assert decode_frame(encode_frame(usage_frame)).payload.delta.usage["completion_tokens"] == 2
+    assert (
+        decode_frame(encode_frame(usage_frame)).payload.delta.usage["completion_tokens"]
+        == 2
+    )
 
 
 def test_envelope_correlation_and_nested_required_fields() -> None:
@@ -698,10 +774,16 @@ def test_envelope_correlation_and_nested_required_fields() -> None:
     with pytest.raises(ProtocolError, match="session_id"):
         decode_frame(json.dumps(bad_session).encode("utf-8"))
     with pytest.raises(ProtocolError):
-        decode_frame(json.dumps(_envelope(type=FrameType.RUNTIME_START_TURN.value, payload={})).encode("utf-8"))
+        decode_frame(
+            json.dumps(
+                _envelope(type=FrameType.RUNTIME_START_TURN.value, payload={})
+            ).encode("utf-8")
+        )
     with pytest.raises(ProtocolError):
         decode_frame(
-            json.dumps(_envelope(type=FrameType.RUNTIME_START_TURN.value, payload={"turn": {}})).encode("utf-8")
+            json.dumps(
+                _envelope(type=FrameType.RUNTIME_START_TURN.value, payload={"turn": {}})
+            ).encode("utf-8")
         )
 
 
@@ -752,7 +834,11 @@ def test_golden_fixture_covers_all_frame_types() -> None:
 
 def test_nan_text_in_prompt_is_accepted() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    start = next(frame for frame in fixture["accepted_frames"] if frame["type"] == "runtime.start_turn")
+    start = next(
+        frame
+        for frame in fixture["accepted_frames"]
+        if frame["type"] == "runtime.start_turn"
+    )
     assert "NaN" in start["payload"]["turn"]["prompt_text"]
     assert "Infinity" in start["payload"]["turn"]["prompt_text"]
     decode_frame(json.dumps(start, separators=(",", ":")).encode("utf-8"))
@@ -760,8 +846,16 @@ def test_nan_text_in_prompt_is_accepted() -> None:
 
 def test_missing_contract_kind_and_close_reason_rejected_on_wire() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    start = next(frame for frame in fixture["accepted_frames"] if frame["type"] == "runtime.start_turn")
-    close = next(frame for frame in fixture["accepted_frames"] if frame["type"] == "runtime.close_session")
+    start = next(
+        frame
+        for frame in fixture["accepted_frames"]
+        if frame["type"] == "runtime.start_turn"
+    )
+    close = next(
+        frame
+        for frame in fixture["accepted_frames"]
+        if frame["type"] == "runtime.close_session"
+    )
     missing_kind = json.loads(json.dumps(start))
     del missing_kind["payload"]["turn"]["contract_kind"]
     with pytest.raises(ProtocolError, match="contract_kind"):
@@ -782,8 +876,13 @@ def test_unsafe_wire_integer_rejected() -> None:
 
 def test_opaque_tool_arguments_operation_id_is_not_correlated() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    invoke = next(frame for frame in fixture["accepted_frames"] if frame["type"] == "tool.invoke")
-    assert invoke["payload"]["invocation"]["arguments"]["operation_id"] == "domain-operation"
+    invoke = next(
+        frame for frame in fixture["accepted_frames"] if frame["type"] == "tool.invoke"
+    )
+    assert (
+        invoke["payload"]["invocation"]["arguments"]["operation_id"]
+        == "domain-operation"
+    )
     decode_frame(json.dumps(invoke, separators=(",", ":")).encode("utf-8"))
 
 
@@ -796,12 +895,16 @@ def test_field_deletion_parity_with_typescript() -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     repo_root = Path(__file__).resolve().parents[2]
     node_modules_root = Path(
-        os.environ.get("PI_RUNTIME_NODE_MODULES", str(repo_root / "client" / "node_modules"))
+        os.environ.get(
+            "PI_RUNTIME_NODE_MODULES", str(repo_root / "client" / "node_modules")
+        )
     )
     tsc_js = node_modules_root / "typescript" / "lib" / "tsc.js"
     protocol_ts = repo_root / "electron" / "pi-runtime" / "protocol.ts"
     if not tsc_js.is_file():
-        message = f"TypeScript compiler missing at {tsc_js}; run the dedicated Pi parity job"
+        message = (
+            f"TypeScript compiler missing at {tsc_js}; run the dedicated Pi parity job"
+        )
         if os.environ.get("PI_RUNTIME_REQUIRE_TYPESCRIPT") == "1":
             pytest.fail(message)
         pytest.skip(message)
@@ -871,7 +974,11 @@ def test_field_deletion_parity_with_typescript() -> None:
     value_cases: list[dict[str, Any]] = []
     for case, frame in _value_parity_frames():
         try:
-            decoded = decode_frame(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            decoded = decode_frame(
+                json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            )
             python_accepted = True
             python_normalized = json.loads(encode_frame(decoded).decode("utf-8"))
         except ProtocolError:
@@ -894,7 +1001,15 @@ def test_field_deletion_parity_with_typescript() -> None:
         out = temp_path / "out"
         src.mkdir()
         out.mkdir()
-        (src / "protocol.ts").write_text(protocol_ts.read_text(encoding="utf-8"), encoding="utf-8")
+        (src / "protocol.ts").write_text(
+            protocol_ts.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        # protocol.ts imports the frozen native-name golden from a
+        # zero-import leaf module; the parity compile needs it alongside.
+        native_names_ts = protocol_ts.parent / "native-tool-names.ts"
+        (src / "native-tool-names.ts").write_text(
+            native_names_ts.read_text(encoding="utf-8"), encoding="utf-8"
+        )
         (temp_path / "tsconfig.json").write_text(
             json.dumps(
                 {
@@ -927,7 +1042,9 @@ def test_field_deletion_parity_with_typescript() -> None:
         mutants_path.write_text(
             json.dumps(
                 {
-                    "deletions": [{"path": m["path"], "frame": m["frame"]} for m in mutants],
+                    "deletions": [
+                        {"path": m["path"], "frame": m["frame"]} for m in mutants
+                    ],
                     "values": [
                         {
                             "name": item["name"],
@@ -1002,7 +1119,10 @@ def test_field_deletion_parity_with_typescript() -> None:
                 }
             )
             continue
-        if python_case["python_accepted"] and python_case["python_normalized"] != ts_case["ts_normalized"]:
+        if (
+            python_case["python_accepted"]
+            and python_case["python_normalized"] != ts_case["ts_normalized"]
+        ):
             value_mismatches.append(
                 {
                     "name": python_case["name"],
@@ -1011,7 +1131,9 @@ def test_field_deletion_parity_with_typescript() -> None:
                     "ts_normalized": ts_case["ts_normalized"],
                 }
             )
-    assert not value_mismatches, f"Python/TS value-domain drift: {value_mismatches[:20]}"
+    assert (
+        not value_mismatches
+    ), f"Python/TS value-domain drift: {value_mismatches[:20]}"
 
 
 def test_restore_state_requires_the_original_assistant_tool_call() -> None:
@@ -1038,7 +1160,10 @@ def test_restore_state_requires_the_original_assistant_tool_call() -> None:
                             "type": "toolCall",
                             "id": "call-restore",
                             "name": "workspace.write_file",
-                            "arguments": {"file_path": "/workspace/a.py", "content": "x"},
+                            "arguments": {
+                                "file_path": "/workspace/a.py",
+                                "content": "x",
+                            },
                         }
                     ],
                 }

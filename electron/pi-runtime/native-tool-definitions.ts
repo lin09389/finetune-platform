@@ -19,28 +19,17 @@
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GatewayToolOutcome } from "./platform-tool-operations";
+import {
+  NATIVE_TOOL_GATEWAY_NAMES,
+  type NativeToolFamily,
+} from "./native-tool-names";
 import { JsonObject } from "./protocol";
 
-/** Versioned identity of the frozen native-name contract (D4 golden). */
-export const NATIVE_TOOL_NAME_SCHEMA_VERSION = "platform.native-tool-names.v1" as const;
-
-export type NativeToolFamily = "read" | "ls" | "find" | "write" | "edit" | "bash";
-
-/**
- * Explicit, immutable, versioned native→Gateway mapping. This is a data
- * contract for NEW sessions — never a legacy-state alias. It is pinned
- * cross-language by server/tests/test_pi_native_tool_name_ownership.py and
- * scripts/check_pi_sdk_architecture.py; editing it requires a conscious
- * version bump on both sides.
- */
-export const NATIVE_TOOL_GATEWAY_NAMES: Readonly<Record<NativeToolFamily, string>> = Object.freeze({
-  read: "workspace.read_file",
-  ls: "workspace.ls",
-  find: "workspace.glob",
-  write: "workspace.write_file",
-  edit: "workspace.edit_file",
-  bash: "workspace.execute",
-});
+export {
+  NATIVE_TOOL_GATEWAY_NAMES,
+  NATIVE_TOOL_NAME_SCHEMA_VERSION,
+} from "./native-tool-names";
+export type { NativeToolFamily } from "./native-tool-names";
 
 /**
  * Families actually migrated to native definitions, in D3 migration order.
@@ -48,7 +37,7 @@ export const NATIVE_TOOL_GATEWAY_NAMES: Readonly<Record<NativeToolFamily, string
  * empty the host behavior is byte-identical to the pre-Phase-D projection
  * path. grep is never a member (blocked by the pinned SDK operations seam).
  */
-export const MIGRATED_NATIVE_FAMILIES: readonly NativeToolFamily[] = Object.freeze([]);
+export const MIGRATED_NATIVE_FAMILIES: readonly NativeToolFamily[] = Object.freeze(["read"]);
 
 /** Model-facing names of the legacy canonical tools for migrated families. */
 export function migratedLegacyToolNames(): ReadonlySet<string> {
@@ -100,7 +89,12 @@ export function toGatewayVirtualPath(absoluteVirtualPath: string): string {
 
 /** Gateway transport the native operations delegate through. */
 export interface NativeGatewayDispatch {
-  invoke(canonicalName: string, args: JsonObject, signal?: AbortSignal): Promise<GatewayToolOutcome>;
+  invoke(
+    canonicalName: string,
+    args: JsonObject,
+    signal?: AbortSignal,
+    options?: { readonly platformInternal?: boolean },
+  ): Promise<GatewayToolOutcome>;
 }
 
 export interface NativeToolDefinitionsOptions {
@@ -146,12 +140,16 @@ async function readWorkspaceFile(
   if (!refId) throw new Error("the Workspace read returned neither content nor a managed result");
   let stored = "";
   let offset = 0;
-  // Byte-page the managed artifact exactly like the platform reader.
+  // Byte-page the managed artifact exactly like the platform reader. The
+  // reader is adapter-internal platform machinery (platformInternal): it
+  // reassembles what the Gateway already returned by reference and must not
+  // depend on the turn's projection listing the reader.
   for (;;) {
     const page = await dispatch.invoke(
       "workspace.read_result",
       { ref_id: refId, offset, limit: 32_000 },
       signal,
+      { platformInternal: true },
     );
     if (page.status === "error") throw gatewayError(page.code, page.message);
     const pageOutput = asRecord(page.output);

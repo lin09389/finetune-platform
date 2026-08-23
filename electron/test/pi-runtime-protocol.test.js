@@ -69,6 +69,12 @@ function compileProtocolModule() {
   const outDir = path.join(tempRoot, 'out');
   fs.mkdirSync(srcDir, { recursive: true });
   fs.copyFileSync(protocolTs, path.join(srcDir, 'protocol.ts'));
+  // protocol.ts imports the frozen native-name golden from a zero-import
+  // leaf module; the parity compile needs it next to the protocol source.
+  fs.copyFileSync(
+    path.join(path.dirname(protocolTs), 'native-tool-names.ts'),
+    path.join(srcDir, 'native-tool-names.ts'),
+  );
   const tsconfigPath = path.join(tempRoot, 'tsconfig.json');
   const typeRoots = path.join(nodeModulesRoot, '@types');
   fs.writeFileSync(

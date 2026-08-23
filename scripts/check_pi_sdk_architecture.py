@@ -66,6 +66,7 @@ PI_HOST_EXCLUDED = frozenset(
 
 # --- Phase D native tool definitions (narrow PI007 exemption) ----------------
 NATIVE_TOOL_DEFINITIONS_MODULE = "electron/pi-runtime/native-tool-definitions.ts"
+NATIVE_TOOL_NAMES_MODULE = "electron/pi-runtime/native-tool-names.ts"
 # The only production module allowed to reference native tool factories —
 # and only the six delegable ones. createGrepToolDefinition can never
 # delegate its search through GrepOperations (BLOCKED BY PINNED SDK
@@ -145,9 +146,15 @@ def _scan_native_tool_factory_containment(
                 )
         if relative != NATIVE_TOOL_DEFINITIONS_MODULE:
             continue
+        # The frozen mapping lives in the zero-import leaf module shared
+        # with the private protocol validator.
+        names_path = root_path / NATIVE_TOOL_NAMES_MODULE
+        names_source = (
+            names_path.read_text(encoding="utf-8") if names_path.is_file() else ""
+        )
         mapping = re.search(
             r"NATIVE_TOOL_GATEWAY_NAMES[^=]*=\s*Object\.freeze\(\{(.*?)\}\)",
-            source,
+            names_source,
             re.DOTALL,
         )
         pairs = (
@@ -159,9 +166,9 @@ def _scan_native_tool_factory_containment(
             findings.append(
                 Finding(
                     "PI007",
-                    relative,
-                    _line(source, mapping.start()) if mapping else 1,
-                    "native-tool-definitions mapping diverges from the frozen "
+                    NATIVE_TOOL_NAMES_MODULE,
+                    _line(names_source, mapping.start()) if mapping else 1,
+                    "native-tool-names mapping diverges from the frozen "
                     "native→canonical golden",
                 )
             )

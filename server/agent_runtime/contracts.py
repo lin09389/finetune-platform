@@ -39,6 +39,22 @@ MAX_INLINE_TEXT_BYTES: Final[int] = 65_536
 # Match ECMAScript Number.MAX_SAFE_INTEGER so Python/TS wire integers cannot drift.
 MAX_SAFE_WIRE_INTEGER: Final[int] = 9_007_199_254_740_991
 TOOL_EXECUTION_MODE: Final[Literal["sequential"]] = "sequential"
+# Phase D cross-language golden: model-facing native tool names and the
+# Gateway canonical names they map to. Mirrors NATIVE_TOOL_GATEWAY_NAMES in
+# electron/pi-runtime/native-tool-definitions.ts (pinned by
+# server/tests/test_pi_native_tool_name_ownership.py and
+# scripts/check_pi_sdk_architecture.py). Read-only data for restore-state
+# validation; the production mapping owner stays the Node adapter.
+NATIVE_MODEL_FACING_TOOL_NAMES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "read": "workspace.read_file",
+        "ls": "workspace.ls",
+        "find": "workspace.glob",
+        "write": "workspace.write_file",
+        "edit": "workspace.edit_file",
+        "bash": "workspace.execute",
+    }
+)
 _RFC3339_UTC_TIMESTAMP_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})T"
     r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
@@ -86,7 +102,9 @@ def _parse_utc_timestamp(value: object) -> datetime:
         try:
             parsed = datetime.fromisoformat(text)
         except ValueError as exc:
-            raise ValueError("timestamp must be a valid RFC3339 calendar timestamp") from exc
+            raise ValueError(
+                "timestamp must be a valid RFC3339 calendar timestamp"
+            ) from exc
         return require_utc_timestamp(parsed)
     raise ValueError("timestamp must be timezone-aware UTC")
 
@@ -129,7 +147,9 @@ def _limit_utf8_bytes(max_bytes: int, *, field_name: str):
 
 def json_utf8_byte_length(value: object) -> int:
     return len(
-        json.dumps(thaw_json(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            thaw_json(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
     )
 
 
@@ -196,7 +216,9 @@ def jsonable(value: object) -> JsonValue:
     if isinstance(value, set | frozenset):
         return sorted(
             (jsonable(item) for item in value),
-            key=lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            key=lambda item: json.dumps(
+                item, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ),
         )
     return value  # type: ignore[return-value]
 
@@ -205,7 +227,9 @@ def _reject_secret_keys(value: Mapping[str, Any]) -> Mapping[str, Any]:
     for key in value:
         normalized = str(key).lower().replace("-", "_")
         if normalized in FORBIDDEN_SECRET_FIELD_NAMES:
-            raise ValueError(f"secret-bearing field {key!r} is forbidden on runtime contracts")
+            raise ValueError(
+                f"secret-bearing field {key!r} is forbidden on runtime contracts"
+            )
     return value
 
 
@@ -240,8 +264,13 @@ NonEmptyId = Annotated[str, Field(min_length=1, max_length=200)]
 NonNegativeSequence = Annotated[int, Field(ge=0, le=MAX_SAFE_WIRE_INTEGER)]
 PositiveAttempt = Annotated[int, Field(ge=1, le=MAX_SAFE_WIRE_INTEGER)]
 NonNegativeWireInt = Annotated[int, Field(ge=0, le=MAX_SAFE_WIRE_INTEGER)]
-JsonObjectTuple = Annotated[tuple[FrozenJsonObject, ...], BeforeValidator(_coerce_tuple)]
-InlineText = Annotated[str, AfterValidator(_limit_utf8_bytes(MAX_INLINE_TEXT_BYTES, field_name="inline text"))]
+JsonObjectTuple = Annotated[
+    tuple[FrozenJsonObject, ...], BeforeValidator(_coerce_tuple)
+]
+InlineText = Annotated[
+    str,
+    AfterValidator(_limit_utf8_bytes(MAX_INLINE_TEXT_BYTES, field_name="inline text")),
+]
 BoundedPromptText = Annotated[
     str,
     Field(min_length=1),
@@ -309,13 +338,25 @@ class ResultArtifactKind(StrEnum):
     SNAPSHOT = "snapshot"
 
 
-ResultArtifactKindValue = Annotated[ResultArtifactKind, BeforeValidator(_coerce_str_enum(ResultArtifactKind))]
-ModelDeltaKindValue = Annotated[ModelDeltaKind, BeforeValidator(_coerce_str_enum(ModelDeltaKind))]
-ApprovalDecisionValue = Annotated[ApprovalDecision, BeforeValidator(_coerce_str_enum(ApprovalDecision))]
-CancelReasonValue = Annotated[CancelReason, BeforeValidator(_coerce_str_enum(CancelReason))]
+ResultArtifactKindValue = Annotated[
+    ResultArtifactKind, BeforeValidator(_coerce_str_enum(ResultArtifactKind))
+]
+ModelDeltaKindValue = Annotated[
+    ModelDeltaKind, BeforeValidator(_coerce_str_enum(ModelDeltaKind))
+]
+ApprovalDecisionValue = Annotated[
+    ApprovalDecision, BeforeValidator(_coerce_str_enum(ApprovalDecision))
+]
+CancelReasonValue = Annotated[
+    CancelReason, BeforeValidator(_coerce_str_enum(CancelReason))
+]
 TaskModeValue = Annotated[TaskMode, BeforeValidator(_coerce_str_enum(TaskMode))]
-ToolExecutionModeValue = Annotated[ToolExecutionMode, BeforeValidator(_coerce_str_enum(ToolExecutionMode))]
-ContractKindValue = Annotated[ContractKind, BeforeValidator(_coerce_str_enum(ContractKind))]
+ToolExecutionModeValue = Annotated[
+    ToolExecutionMode, BeforeValidator(_coerce_str_enum(ToolExecutionMode))
+]
+ContractKindValue = Annotated[
+    ContractKind, BeforeValidator(_coerce_str_enum(ContractKind))
+]
 
 
 class ResultRef(RuntimeDomainModel):
@@ -428,7 +469,9 @@ class ModelRequest(RuntimeDomainModel):
     requested_at: UtcDateTime
 
     @field_serializer("messages", "tools")
-    def serialize_frozen_tuples(self, value: tuple[FrozenJsonObject, ...]) -> list[JsonValue]:
+    def serialize_frozen_tuples(
+        self, value: tuple[FrozenJsonObject, ...]
+    ) -> list[JsonValue]:
         return [thaw_json(item) for item in value]
 
     @model_validator(mode="after")
@@ -436,7 +479,9 @@ class ModelRequest(RuntimeDomainModel):
         for index, message in enumerate(self.messages):
             size = json_utf8_byte_length(message)
             if size > MAX_INLINE_TEXT_BYTES:
-                raise ValueError(f"messages[{index}] exceeds inline bound; use result_ref outside control frames")
+                raise ValueError(
+                    f"messages[{index}] exceeds inline bound; use result_ref outside control frames"
+                )
         for index, tool in enumerate(self.tools):
             size = json_utf8_byte_length(tool)
             if size > MAX_INLINE_TEXT_BYTES:
@@ -467,13 +512,21 @@ class ModelStreamDelta(RuntimeDomainModel):
         if self.kind is ModelDeltaKind.TEXT and self.text is None:
             raise ValueError("text deltas require text")
         if (
-            self.kind in {ModelDeltaKind.TOOL_CALL_START, ModelDeltaKind.TOOL_CALL_DELTA, ModelDeltaKind.TOOL_CALL_END}
+            self.kind
+            in {
+                ModelDeltaKind.TOOL_CALL_START,
+                ModelDeltaKind.TOOL_CALL_DELTA,
+                ModelDeltaKind.TOOL_CALL_END,
+            }
             and self.tool_call_id is None
         ):
             raise ValueError("tool-call deltas require tool_call_id")
         if self.kind is ModelDeltaKind.USAGE and self.usage is None:
             raise ValueError("usage deltas require usage")
-        if self.usage is not None and json_utf8_byte_length(self.usage) > MAX_INLINE_TEXT_BYTES:
+        if (
+            self.usage is not None
+            and json_utf8_byte_length(self.usage) > MAX_INLINE_TEXT_BYTES
+        ):
             raise ValueError("usage exceeds inline bound")
         return self
 
@@ -498,7 +551,10 @@ class ModelCompletion(RuntimeDomainModel):
         size = json_utf8_byte_length(self.assistant_message)
         if size > MAX_INLINE_TEXT_BYTES:
             raise ValueError("assistant_message exceeds inline bound; use result_ref")
-        if self.usage is not None and json_utf8_byte_length(self.usage) > MAX_INLINE_TEXT_BYTES:
+        if (
+            self.usage is not None
+            and json_utf8_byte_length(self.usage) > MAX_INLINE_TEXT_BYTES
+        ):
             raise ValueError("usage exceeds inline bound")
         return self
 
@@ -535,7 +591,9 @@ class CanonicalToolInvocation(RuntimeDomainModel):
     @model_validator(mode="after")
     def reject_oversized_arguments(self) -> CanonicalToolInvocation:
         if json_utf8_byte_length(self.arguments) > MAX_INLINE_TEXT_BYTES:
-            raise ValueError("arguments exceed inline bound; use result_ref outside control frames")
+            raise ValueError(
+                "arguments exceed inline bound; use result_ref outside control frames"
+            )
         return self
 
 
@@ -562,12 +620,23 @@ class CanonicalToolResult(RuntimeDomainModel):
         if self.status == "success":
             if self.error_code is not None or self.error_message is not None:
                 raise ValueError("successful tool results cannot include error fields")
-            if self.inline_text is None and self.output is None and self.result_ref is None:
-                raise ValueError("successful tool results require inline_text, output, or result_ref")
+            if (
+                self.inline_text is None
+                and self.output is None
+                and self.result_ref is None
+            ):
+                raise ValueError(
+                    "successful tool results require inline_text, output, or result_ref"
+                )
         else:
             if self.error_code is None or self.error_message is None:
-                raise ValueError("non-successful tool results require error_code and error_message")
-        if self.output is not None and json_utf8_byte_length(self.output) > MAX_INLINE_TEXT_BYTES:
+                raise ValueError(
+                    "non-successful tool results require error_code and error_message"
+                )
+        if (
+            self.output is not None
+            and json_utf8_byte_length(self.output) > MAX_INLINE_TEXT_BYTES
+        ):
             raise ValueError("structured output exceeds inline bound; use result_ref")
         return self
 
@@ -603,6 +672,14 @@ class RuntimeRestoreState(RuntimeDomainModel):
     assistant tool-call message for ``pending_invocation`` so a restarted Pi
     worker can append the durable result and call ``Agent.continue()`` without
     asking the model to regenerate the tool call.
+
+    Phase D: for a migrated native tool family the persisted assistant tool
+    call carries the model-facing native name while the invocation keeps the
+    Gateway canonical name.  The pending tool call may therefore name either
+    the canonical tool or the frozen native name that maps to it — this
+    mirrors the Node protocol validator and the cross-language golden
+    (``NATIVE_TOOL_GATEWAY_NAMES`` in ``electron/pi-runtime/native-tool-definitions.ts``,
+    pinned by ``server/tests/test_pi_native_tool_name_ownership.py``).
     """
 
     system_prompt: OptionalInlineText = None
@@ -612,7 +689,9 @@ class RuntimeRestoreState(RuntimeDomainModel):
     pending_invocation: CanonicalToolInvocation
 
     @field_serializer("messages", "tools")
-    def serialize_json_tuples(self, value: tuple[FrozenJsonObject, ...]) -> list[JsonValue]:
+    def serialize_json_tuples(
+        self, value: tuple[FrozenJsonObject, ...]
+    ) -> list[JsonValue]:
         return [thaw_json(item) for item in value]
 
     @model_validator(mode="after")
@@ -625,6 +704,12 @@ class RuntimeRestoreState(RuntimeDomainModel):
         content = final.get("content")
         if not isinstance(content, tuple | list):
             raise ValueError("restore assistant message must contain tool calls")
+        canonical = self.pending_invocation.canonical_tool_name
+        accepted_names = {canonical} | {
+            native
+            for native, canonical_name in NATIVE_MODEL_FACING_TOOL_NAMES.items()
+            if canonical_name == canonical
+        }
         match = next(
             (
                 item
@@ -632,7 +717,7 @@ class RuntimeRestoreState(RuntimeDomainModel):
                 if isinstance(item, Mapping)
                 and item.get("type") == "toolCall"
                 and item.get("id") == self.pending_invocation.tool_call_id
-                and item.get("name") == self.pending_invocation.canonical_tool_name
+                and item.get("name") in accepted_names
             ),
             None,
         )
@@ -762,7 +847,9 @@ class PlatformSessionState(RuntimeDomainModel):
         return value
 
     @field_serializer("entries", "branch", "tree", "tools")
-    def serialize_json_tuples(self, value: tuple[FrozenJsonObject, ...]) -> list[JsonValue]:
+    def serialize_json_tuples(
+        self, value: tuple[FrozenJsonObject, ...]
+    ) -> list[JsonValue]:
         return [thaw_json(item) for item in value]
 
     @field_serializer("model")
@@ -770,10 +857,16 @@ class PlatformSessionState(RuntimeDomainModel):
         return thaw_json(value) if value is not None else None
 
 
-def platform_session_state_canonical_json(value: PlatformSessionState | Mapping[str, Any]) -> str:
+def platform_session_state_canonical_json(
+    value: PlatformSessionState | Mapping[str, Any]
+) -> str:
     """Return the cross-language canonical JSON used for Pi state digests."""
 
-    state = value if isinstance(value, PlatformSessionState) else PlatformSessionState.model_validate(value)
+    state = (
+        value
+        if isinstance(value, PlatformSessionState)
+        else PlatformSessionState.model_validate(value)
+    )
     return json.dumps(
         state.model_dump(mode="json"),
         ensure_ascii=False,
@@ -783,10 +876,14 @@ def platform_session_state_canonical_json(value: PlatformSessionState | Mapping[
     )
 
 
-def platform_session_state_digest(value: PlatformSessionState | Mapping[str, Any]) -> str:
+def platform_session_state_digest(
+    value: PlatformSessionState | Mapping[str, Any]
+) -> str:
     """Hash the normalized PlatformSessionState wire payload as UTF-8."""
 
-    return hashlib.sha256(platform_session_state_canonical_json(value).encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        platform_session_state_canonical_json(value).encode("utf-8")
+    ).hexdigest()
 
 
 def verify_platform_session_state_digest(
@@ -842,7 +939,10 @@ class PiSessionStateEvent(RuntimeDomainModel):
 
     @model_validator(mode="after")
     def validate_state_correlation(self) -> PiSessionStateEvent:
-        if self.state.session_id != self.session_id or self.state.operation_id != self.operation_id:
+        if (
+            self.state.session_id != self.session_id
+            or self.state.operation_id != self.operation_id
+        ):
             raise ValueError("Pi session-state correlation mismatch")
         if not verify_platform_session_state_digest(self.state, self.state_digest):
             raise ValueError("Pi session-state digest mismatch")

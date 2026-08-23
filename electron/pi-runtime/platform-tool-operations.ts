@@ -341,11 +341,28 @@ export class PlatformToolOperations {
    * membership and credential hygiene fail closed exactly like the
    * projection-driven tool path.
    */
+  /**
+   * Invoke one projected canonical tool for a native-tool operations seam.
+   * The structured outcome keeps the raw Gateway output and result_ref so
+   * native adapters can rebuild Buffers or page managed results; projection
+   * membership and credential hygiene fail closed exactly like the
+   * projection-driven tool path.
+   *
+   * `platformInternal` marks the adapter-internal managed-result reader
+   * (`workspace.read_result` only): it reassembles an oversized payload the
+   * Gateway already returned by reference, so it is platform machinery
+   * rather than a model capability and may run even when the turn's
+   * projection does not list the reader. Every other check (credentials,
+   * transport, cancellation, correlation) still applies, and no other tool
+   * name is ever eligible.
+   */
   invokeGatewayTool(
     canonicalToolName: string,
     params: unknown,
     signal?: AbortSignal,
+    options?: { readonly platformInternal?: boolean },
   ): Promise<GatewayToolOutcome> {
+    const platformInternal = options?.platformInternal === true && canonicalToolName === "workspace.read_result";
     return new Promise<GatewayToolOutcome>((resolve, reject) => {
       this.queue.push(async () => {
         try {
@@ -354,6 +371,7 @@ export class PlatformToolOperations {
             `native-op-${(++this.invocationCounter).toString(36)}`,
             params,
             signal,
+            platformInternal,
           );
           resolve(raw.success
             ? { status: "success", inlineText: raw.inlineText, output: raw.output, resultRef: raw.resultRef }
@@ -371,6 +389,7 @@ export class PlatformToolOperations {
     toolCallId: string,
     params: unknown,
     signal?: AbortSignal,
+    platformInternalReader = false,
   ): Promise<RawGatewayResult> {
     if (this.failure || !this.projection || !this.workspace || !this.approval || !this.sendFrame) {
       const failure = this.failure || { failClosed: true, code: "gateway_unavailable", message: "the Python Gateway boundary is unavailable" };
@@ -380,7 +399,7 @@ export class PlatformToolOperations {
     if (hasForbiddenKey(argumentsRecord)) {
       return { success: false, inlineText: "", output: undefined, resultRef: undefined, code: "arguments_forbidden", message: "tool arguments contain a forbidden credential field" };
     }
-    if (!this.projection.tools.some((tool) => tool.name === canonicalToolName)) {
+    if (!platformInternalReader && !this.projection.tools.some((tool) => tool.name === canonicalToolName)) {
       return { success: false, inlineText: "", output: undefined, resultRef: undefined, code: "tool_not_projected", message: "tool is not enabled for this Pi turn" };
     }
     if (signal?.aborted) {

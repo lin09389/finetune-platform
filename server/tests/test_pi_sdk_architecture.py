@@ -867,7 +867,7 @@ def test_new_model_sample_producer_fails_the_standard_checker_run(
 
 # --- Phase D native tool factory containment (narrow PI007 exemption) --------
 
-_VALID_NATIVE_MODULE = """export const NATIVE_TOOL_GATEWAY_NAMES = Object.freeze({
+_VALID_NAMES_MODULE = """export const NATIVE_TOOL_GATEWAY_NAMES = Object.freeze({
   read: "workspace.read_file",
   ls: "workspace.ls",
   find: "workspace.glob",
@@ -875,9 +875,16 @@ _VALID_NATIVE_MODULE = """export const NATIVE_TOOL_GATEWAY_NAMES = Object.freeze
   edit: "workspace.edit_file",
   bash: "workspace.execute",
 });
-export const MIGRATED_NATIVE_FAMILIES = Object.freeze(["read"]);
+"""
+
+_VALID_NATIVE_MODULE = """export const MIGRATED_NATIVE_FAMILIES = Object.freeze(["read"]);
 const def = factories.createReadToolDefinition("/workspace", {});
 """
+
+
+def _write_valid_native_modules(root: Path) -> None:
+    _write(root, "electron/pi-runtime/native-tool-names.ts", _VALID_NAMES_MODULE)
+    _write(root, "electron/pi-runtime/native-tool-definitions.ts", _VALID_NATIVE_MODULE)
 
 
 def test_native_tool_factory_reference_outside_the_adapter_fails(
@@ -922,11 +929,12 @@ def test_native_tool_mapping_divergence_fails(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _write(
         root,
-        "electron/pi-runtime/native-tool-definitions.ts",
-        _VALID_NATIVE_MODULE.replace(
+        "electron/pi-runtime/native-tool-names.ts",
+        _VALID_NAMES_MODULE.replace(
             'read: "workspace.read_file"', 'read: "workspace.read"'
         ),
     )
+    _write(root, "electron/pi-runtime/native-tool-definitions.ts", _VALID_NATIVE_MODULE)
 
     findings = [item for item in scan_repository(root) if item.rule_id == "PI007"]
     assert any("golden" in item.reason for item in findings)
@@ -934,6 +942,7 @@ def test_native_tool_mapping_divergence_fails(tmp_path: Path) -> None:
 
 def test_unknown_migrated_native_family_fails(tmp_path: Path) -> None:
     root = _repo(tmp_path)
+    _write(root, "electron/pi-runtime/native-tool-names.ts", _VALID_NAMES_MODULE)
     _write(
         root,
         "electron/pi-runtime/native-tool-definitions.ts",
@@ -948,7 +957,7 @@ def test_valid_native_tool_module_produces_no_containment_findings(
     tmp_path: Path,
 ) -> None:
     root = _repo(tmp_path)
-    _write(root, "electron/pi-runtime/native-tool-definitions.ts", _VALID_NATIVE_MODULE)
+    _write_valid_native_modules(root)
 
     assert not [item for item in scan_repository(root) if item.rule_id == "PI007"]
 
@@ -957,7 +966,7 @@ def test_real_repo_native_tool_mapping_matches_the_frozen_golden() -> None:
     from scripts.check_pi_sdk_architecture import FROZEN_NATIVE_TOOL_GATEWAY_NAMES
 
     real_root = Path(__file__).resolve().parents[2]
-    source = (real_root / "electron/pi-runtime/native-tool-definitions.ts").read_text(
+    source = (real_root / "electron/pi-runtime/native-tool-names.ts").read_text(
         encoding="utf-8"
     )
     mapping = re.search(

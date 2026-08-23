@@ -620,7 +620,11 @@ function parseRestore(frame: RuntimeFrame): {
     ? {
         invocationId: text(pending.invocation_id, "restore invocation_id"),
         toolCallId: text(pending.tool_call_id, "restore tool_call_id"),
-        toolName: text(pending.canonical_tool_name, "restore tool name"),
+        // The persisted invocation carries the Gateway canonical name; the
+        // SDK history must stay consistent with the model-facing name the
+        // assistant toolCall was issued under.
+        toolName: nativeModelFacingName(text(pending.canonical_tool_name, "restore tool name"))
+          ?? text(pending.canonical_tool_name, "restore tool name"),
         operationId,
         sessionId,
         turnId,
@@ -1220,10 +1224,10 @@ export class CodingAgentHost {
     if (!this.nativeDefinitions) {
       this.nativeDefinitions = await createNativeToolDefinitions({
         dispatch: {
-          invoke: (canonicalName, args, signal) => {
+          invoke: (canonicalName, args, signal, options) => {
             const operations = this.toolOperations;
             if (!operations) return Promise.reject(new Error("coding-agent tool operation is unavailable"));
-            return operations.invokeGatewayTool(canonicalName, args, signal);
+            return operations.invokeGatewayTool(canonicalName, args, signal, options);
           },
         },
         projectionTools: turn.tools.map((tool) => text(asRecord(tool)?.name, "tool name")),

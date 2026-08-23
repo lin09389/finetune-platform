@@ -204,7 +204,7 @@ function restoreStateFor(pending = {}) {
         { role: 'user', content: 'read the file', timestamp: 1 },
         {
           role: 'assistant',
-          content: [{ type: 'toolCall', id: invocation.tool_call_id, name: invocation.canonical_tool_name, arguments: {} }],
+          content: [{ type: 'toolCall', id: invocation.tool_call_id, name: 'read', arguments: { path: 'a.txt' } }],
           api: 'openai-completions',
           provider: 'python-provider',
           model: 'persisted-model',
@@ -516,7 +516,7 @@ test('coding-agent session-scoped custom tools use the current turn operation af
   const invocations = [];
   const harness = nativeHostHarness(MODEL_FACT, (call) => (
     call === 1 || call === 3
-      ? { toolCalls: [{ id: 'call-read-1', name: 'workspace.read_file', arguments: {} }] }
+      ? { toolCalls: [{ id: 'call-read-1', name: 'read', arguments: { path: 'a.txt' } }] }
       : { text: `response-${call}` }
   ));
   const host = new CodingAgentHost((outbound) => {
@@ -528,7 +528,8 @@ test('coding-agent session-scoped custom tools use the current turn operation af
         result: {
           contract_kind: 'result', invocation_id: invocation.invocation_id, tool_call_id: invocation.tool_call_id,
           operation_id: invocation.operation_id, session_id: invocation.session_id, status: 'success',
-          inline_text: `read-${invocation.operation_id}`, output: null, result_ref: null, completed_at: NOW,
+          inline_text: `read-${invocation.operation_id}`,
+          output: { content: `read-${invocation.operation_id}\n`, line_count: 1 }, result_ref: null, completed_at: NOW,
         },
       }, invocation.operation_id));
     }
@@ -537,7 +538,14 @@ test('coding-agent session-scoped custom tools use the current turn operation af
   await host.start(startFrameValue({ tools: [tool] }));
   await host.start(startFrameValue({ operationId: 'operation-2', turnId: 'turn-2', tools: [tool], promptText: 'second read' }));
   assert.equal(harness.requests.length, 4);
-  assert.deepEqual(invocations.map((invocation) => invocation.operation_id), ['operation-1', 'operation-2']);
+  // The native read issues the access probe plus the content read per
+  // execute; every invocation must still carry the CURRENT turn identity.
+  assert.deepEqual(invocations.map((invocation) => invocation.operation_id), [
+    'operation-1',
+    'operation-1',
+    'operation-2',
+    'operation-2',
+  ]);
   const secondRequest = harness.requests[2].context;
   assert.ok(JSON.stringify(secondRequest.messages).includes('read-operation-1'));
   await host.close();
@@ -730,7 +738,9 @@ test('coding-agent exact restore preserves inline, structured, result_ref, and e
     const context = harness.requests[0].context;
     const message = context.messages.at(-1);
     assert.equal(message.toolCallId, restored.invocation.tool_call_id);
-    assert.equal(message.toolName, restored.invocation.canonical_tool_name);
+    // The persisted invocation keeps the Gateway canonical name; the SDK
+    // history toolResult uses the model-facing native name (Phase D read).
+    assert.equal(message.toolName, 'read');
     assert.deepEqual(message.details, testCase.expectedDetails);
     assert.equal(message.isError, testCase.expectedError);
     assert.equal(message.content[0].text, testCase.expectedText);
@@ -813,7 +823,7 @@ test('coding-agent host projects only the persisted Gateway tool and preserves r
   };
   const harness = nativeHostHarness(MODEL_FACT, (call) => (
     call === 1
-      ? { toolCalls: [{ id: 'call-read-1', name: 'workspace.read_file', arguments: {} }] }
+      ? { toolCalls: [{ id: 'call-read-1', name: 'read', arguments: { path: 'a.txt' } }] }
       : { text: 'broker response' }
   ));
   const host = new CodingAgentHost((outbound) => {
@@ -829,7 +839,7 @@ test('coding-agent host projects only the persisted Gateway tool and preserves r
           session_id: invocation.session_id,
           status: 'success',
           inline_text: 'read ok',
-          output: { value: 'approved read' },
+          output: { content: 'read ok\n', line_count: 1 },
           result_ref: null,
           completed_at: NOW,
         },
@@ -838,8 +848,9 @@ test('coding-agent host projects only the persisted Gateway tool and preserves r
   }, () => {}, harness.options);
 
   await host.start(startFrame([tool]));
-  assert.deepEqual(host.getActiveToolNames(), ['workspace.read_file']);
-  assert.equal(sent.filter((item) => item.type === 'tool.invoke').length, 1);
+  assert.deepEqual(host.getActiveToolNames(), ['read']);
+  // Access probe plus content read: exactly two Gateway invocations.
+  assert.equal(sent.filter((item) => item.type === 'tool.invoke').length, 2);
   assert.equal(harness.requests.length, 2);
   const nativeRequestsBeforeRestore = harness.requests.length;
   const toolInvokesBeforeRestore = sent.filter((item) => item.type === 'tool.invoke').length;
@@ -867,7 +878,7 @@ test('coding-agent host projects only the persisted Gateway tool and preserves r
       { role: 'user', content: 'read the file', timestamp: 1 },
       {
         role: 'assistant',
-        content: [{ type: 'toolCall', id: 'call-1', name: 'workspace.read_file', arguments: {} }],
+        content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'a.txt' } }],
         api: 'openai-completions',
         provider: 'python-provider',
         model: 'persisted-model',
@@ -1175,7 +1186,9 @@ test('coding-agent worker executes one live projected Gateway read through the P
   const provider = await startFakeOpenAIProvider({
     replyFor: (call) => (
       call === 1
-        ? { toolCalls: [{ id: 'call-read-1', name: 'workspace.read_file', arguments: {} }] }
+        // The read family is native (Phase D): the model-facing tool name is
+        // `read` while the Gateway invocation keeps the canonical name.
+        ? { toolCalls: [{ id: 'call-read-1', name: 'read', arguments: { path: 'a.txt' } }] }
         : { text: 'live read complete' }
     ),
   });
@@ -1201,7 +1214,7 @@ test('coding-agent worker executes one live projected Gateway read through the P
             session_id: invocation.session_id,
             status: 'success',
             inline_text: 'live Gateway read',
-            output: { value: 'approved by Python Gateway' },
+            output: { content: 'live Gateway read\n', line_count: 1 },
             result_ref: null,
             completed_at: NOW,
           },
@@ -1220,8 +1233,10 @@ test('coding-agent worker executes one live projected Gateway read through the P
   await child.waitStatus((value) => value.type === 'ready');
   await waitFor(() => completed, 4_000);
   assert.equal(provider.requests.length, 2);
-  assert.equal(invocations.length, 1);
+  // Access probe plus content read through the real worker boundary.
+  assert.equal(invocations.length, 2);
   assert.equal(invocations[0].canonical_tool_name, 'workspace.read_file');
+  assert.ok(invocations.every((invocation) => invocation.canonical_tool_name === 'workspace.read_file'));
   child.stdin.write('{"type":"close"}\n');
   await once(child, 'exit');
 });

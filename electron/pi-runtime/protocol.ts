@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { NATIVE_TOOL_GATEWAY_NAMES } from "./native-tool-names";
 
 /**
  * Strict wire DTO/decoder mirror for agent.pi.runtime.v1.
@@ -684,11 +685,21 @@ function requireRestoreState(value: unknown, path: string): JsonObject {
   if (finalMessage.role !== "assistant" || !Array.isArray(finalMessage.content)) {
     throw new ProtocolError(`${path}.messages must end with an assistant tool-call message`);
   }
+  // Phase D: a migrated family's persisted assistant tool call carries the
+  // model-facing native name while the invocation keeps the Gateway canonical
+  // name. Both ends of this private protocol accept exactly the canonical
+  // name or the frozen native name that maps to it — nothing else.
+  const canonicalToolName = invocation.canonical_tool_name as string;
+  const acceptedToolNames = new Set<string>([canonicalToolName]);
+  for (const [nativeName, canonicalName] of Object.entries(NATIVE_TOOL_GATEWAY_NAMES)) {
+    if (canonicalName === canonicalToolName) acceptedToolNames.add(nativeName);
+  }
   const hasToolCall = finalMessage.content.some((item) => {
     if (!isObject(item)) return false;
     return item.type === "toolCall"
       && item.id === invocation.tool_call_id
-      && item.name === invocation.canonical_tool_name;
+      && typeof item.name === "string"
+      && acceptedToolNames.has(item.name);
   });
   if (!hasToolCall) {
     throw new ProtocolError(`${path} is missing the pending canonical tool call`);

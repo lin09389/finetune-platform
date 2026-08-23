@@ -1,0 +1,308 @@
+'use strict';
+
+// Phase D / D3 per-family migration parity tests. Each family section drives
+// the REAL native factory definition (from dist/native-tool-definitions)
+// through a fake in-process Python Gateway that speaks the exact
+// agent.pi.runtime.v1 tool.invoke/tool.result frame protocol. The virtual
+// Workspace paths never exist on the local disk, so any regression to local
+// filesystem or process execution fails the assertions instead of passing.
+
+const assert = require('node:assert/strict');
+const { existsSync } = require('node:fs');
+const test = require('node:test');
+
+const { decodeFrame, encodeFrame } = require('../pi-runtime/dist/protocol');
+const { PlatformToolOperations } = require('../pi-runtime/dist/platform-tool-operations');
+const { createNativeToolDefinitions } = require('../pi-runtime/dist/native-tool-definitions');
+
+const NOW = '2026-08-22T00:00:00.000Z';
+const VIRTUAL_ROOT = '/workspace';
+
+function assertVirtualRootIsNotOnDisk() {
+  assert.equal(existsSync(VIRTUAL_ROOT), false, 'the virtual Workspace root must not exist locally');
+}
+
+/**
+ * Fake Python Gateway: one canonical handler per test. Handlers receive the
+ * decoded invocation arguments and return either an output object, an
+ * {error, message} rejection, or a {ref} managed-result fallback (answered
+ * through workspace.read_result paging).
+ */
+function fakeGateway(handlers) {
+  const invocations = [];
+  const readResultPages = new Map();
+  let sequence = 0;
+  let operations = null;
+  const respond = (invocation, result) => {
+    setImmediate(() => {
+      operations.handleFrame(decodeFrame(encodeFrame({
+        schema_version: 'agent.pi.runtime.v1',
+        frame_id: `gateway-frame-${++sequence}`,
+        correlation_id: invocation.invocation_id,
+        session_id: invocation.session_id,
+        operation_id: invocation.operation_id,
+        sequence,
+        type: result.error ? 'tool.error' : 'tool.result',
+        sent_at: NOW,
+        payload: { result: { ...result, invocation_id: invocation.invocation_id, tool_call_id: invocation.tool_call_id, operation_id: invocation.operation_id, session_id: invocation.session_id, contract_kind: 'result', completed_at: NOW } },
+      })));
+    });
+  };
+  const gateway = {
+    invocations,
+    storeManagedResult(envelope) {
+      const refId = `pi-result-${readResultPages.size + 1}`;
+      const text = JSON.stringify(envelope);
+      const chunks = [];
+      for (let offset = 0; offset < text.length; offset += 32_000) {
+        chunks.push(text.slice(offset, offset + 32_000));
+      }
+      readResultPages.set(refId, { chunks, text });
+      return {
+        ref_id: refId,
+        artifact_kind: 'tool_output',
+        byte_length: Buffer.byteLength(text, 'utf8'),
+        content_type: 'application/json',
+        digest_sha256: null,
+      };
+    },
+    attach(ops) { operations = ops; },
+    receive(frame) {
+      if (frame.type !== 'tool.invoke') return;
+      const invocation = frame.payload.invocation;
+      invocations.push(invocation);
+      if (invocation.canonical_tool_name === 'workspace.read_result') {
+        const stored = readResultPages.get(invocation.arguments.ref_id);
+        if (!stored) {
+          respond(invocation, { status: 'error', error_code: 'result_gone', error_message: 'managed result missing', inline_text: null, output: null, result_ref: null });
+          return;
+        }
+        const offset = invocation.arguments.offset || 0;
+        const chunk = stored.text.slice(offset, offset + invocation.arguments.limit);
+        respond(invocation, {
+          status: 'success',
+          inline_text: 'gateway output',
+          output: { content: chunk, offset, next_offset: offset + chunk.length, total_bytes: stored.text.length, eof: offset + chunk.length >= stored.text.length },
+          result_ref: null,
+        });
+        return;
+      }
+      const handler = handlers[invocation.canonical_tool_name];
+      if (!handler) {
+        respond(invocation, { status: 'error', error_code: 'handler_missing', error_message: 'no handler', inline_text: null, output: null, result_ref: null });
+        return;
+      }
+      const outcome = handler(invocation.arguments, invocation);
+      if (outcome && outcome.error) {
+        respond(invocation, { status: 'error', error_code: outcome.error, error_message: outcome.message || 'gateway error', inline_text: null, output: null, result_ref: null });
+        return;
+      }
+      if (outcome && outcome.managed) {
+        const ref = gateway.storeManagedResult(outcome.managed);
+        respond(invocation, { status: 'success', inline_text: `Large tool result stored as ${ref.ref_id}; use workspace.read_result.`, output: null, result_ref: ref });
+        return;
+      }
+      respond(invocation, { status: 'success', inline_text: 'gateway output', output: outcome, result_ref: null });
+    },
+  };
+  return gateway;
+}
+
+function nativeHarness({ canonicalTools, handlers }) {
+  assertVirtualRootIsNotOnDisk();
+  const gateway = fakeGateway(handlers);
+  const operations = new PlatformToolOperations({
+    sessionId: 'session-native',
+    operationId: 'operation-native',
+    turnId: 'turn-native',
+    projection: {
+      schemaVersion: 'platform.tool-projection.v1',
+      tools: canonicalTools.map((name) => ({
+        name,
+        label: name,
+        description: `${name} through the Canonical Tool Gateway`,
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+      })),
+    },
+    workspace: { workspaceId: 'workspace-native' },
+    approval: { policyVersion: 'approval.v1' },
+    sendFrame: (frame) => { setImmediate(() => gateway.receive(frame)); },
+  });
+  gateway.attach(operations);
+  return {
+    gateway,
+    operations,
+    async definitions() {
+      return createNativeToolDefinitions({
+        dispatch: {
+          invoke: (canonicalName, args, signal, options) => operations.invokeGatewayTool(canonicalName, args, signal, options),
+        },
+        projectionTools: canonicalTools,
+      });
+    },
+  };
+}
+
+function invokeOf(gateway, index = 0) {
+  return gateway.invocations[index];
+}
+
+// --- read family -------------------------------------------------------------
+
+test('native read family is migrated with the canonical Gateway name', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.read_file'],
+    handlers: {
+      'workspace.read_file': () => ({ content: 'one\n', line_count: 1 }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.read_file');
+  assert.ok(definition, 'the read family must be migrated to a native definition');
+  assert.equal(definition.name, 'read');
+  const result = await definition.execute('call-1', { path: 'a.txt' });
+  assert.match(result.content[0].text, /one/);
+  // Invocation 0 is the native access probe (one-line read); invocation 1
+  // is the content read the native truncation consumes.
+  assert.equal(invokeOf(harness.gateway, 0).canonical_tool_name, 'workspace.read_file');
+  assert.equal(invokeOf(harness.gateway, 0).arguments.limit, 1);
+  assert.equal(invokeOf(harness.gateway, 1).canonical_tool_name, 'workspace.read_file');
+  assert.equal(invokeOf(harness.gateway, 1).arguments.file_path, '/workspace/a.txt');
+  assert.equal(invokeOf(harness.gateway, 1).arguments.offset, 0);
+  assert.equal(invokeOf(harness.gateway, 1).arguments.limit, 100_000);
+});
+
+test('native read keeps native truncation and offset windowing over Gateway content', async () => {
+  const lines = Array.from({ length: 3000 }, (_unused, index) => `MARKER_${index + 1}_END`);
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.read_file'],
+    handlers: {
+      'workspace.read_file': (args) => {
+        assert.equal(args.file_path, '/workspace/big.txt');
+        const selected = lines.slice(args.offset, args.offset + args.limit);
+        return { content: selected.join('\n'), line_count: selected.length };
+      },
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.read_file');
+  assert.ok(definition);
+
+  const truncated = await definition.execute('call-1', { path: 'big.txt' });
+  const text = truncated.content[0].text;
+  assert.match(text, /MARKER_2000_END/);
+  assert.doesNotMatch(text, /MARKER_2001_END/);
+  assert.match(text, /Showing lines 1-2000 of 3000\. Use offset=2001 to continue\./);
+  assert.equal(truncated.details.truncation.truncated, true);
+
+  const windowed = await definition.execute('call-2', { path: 'big.txt', offset: 10, limit: 5 });
+  const windowText = windowed.content[0].text;
+  assert.match(windowText, /MARKER_10_END/);
+  assert.match(windowText, /MARKER_14_END/);
+  assert.doesNotMatch(windowText, /MARKER_15_END/);
+  assert.match(windowText, /\[\d+ more lines in file\. Use offset=15 to continue\.\]/);
+});
+
+test('native read fails closed on path escapes and Gateway errors', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.read_file'],
+    handlers: {
+      'workspace.read_file': () => ({ error: 'handler_error', message: 'the file is unavailable' }),
+    },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.read_file');
+  assert.ok(definition);
+
+  await assert.rejects(
+    definition.execute('call-1', { path: '../outside.txt' }),
+    /escapes the virtual Workspace/,
+  );
+  await assert.rejects(
+    definition.execute('call-2', { path: 'C:/Windows/win.ini' }),
+    /escapes the virtual Workspace/,
+  );
+  await assert.rejects(
+    definition.execute('call-3', { path: 'missing.txt' }),
+    (error) => {
+      assert.match(error.message, /handler_error/);
+      return true;
+    },
+  );
+  // Escapes failed before any Gateway call; only the readable probe reached it.
+  assert.equal(harness.gateway.invocations.length, 1);
+  assert.equal(invokeOf(harness.gateway).arguments.file_path, '/workspace/missing.txt');
+});
+
+test('native read reassembles managed result refs through workspace.read_result paging', async () => {  const payload = Array.from({ length: 20_000 }, (_unused, index) => `PAGE_${index + 1}_END`).join('\n');
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.read_file', 'workspace.read_result'],
+    handlers: {
+      'workspace.read_file': () => ({ managed: { content: payload, line_count: 20_000 } }),
+    },
+  });
+  const gateway = harness.gateway;
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.read_file');
+  assert.ok(definition);
+  const result = await definition.execute('call-1', { path: 'large.txt', limit: 3 });
+  assert.match(result.content[0].text, /PAGE_1_END/);
+  assert.match(result.content[0].text, /PAGE_3_END/);
+  assert.doesNotMatch(result.content[0].text, /PAGE_4_END/);
+  const names = gateway.invocations.map((invocation) => invocation.canonical_tool_name);
+  // access probe + content read, then every paging call through the managed
+  // result reader.
+  assert.equal(names[0], 'workspace.read_file');
+  assert.equal(names[1], 'workspace.read_file');
+  assert.ok(names.length > 2);
+  assert.ok(names.slice(2).every((name) => name === 'workspace.read_result'));
+});
+
+test('native read surfaces unprojected tools fail closed', async () => {
+  // The projection does not include workspace.read_file, so the dispatch
+  // itself must fail closed before the Gateway ever sees an invocation.
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.ls'],
+    handlers: { 'workspace.ls': () => ({ entries: [] }) },
+  });
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.read_file');
+  if (!definition) return; // family not migrated yet: nothing to assert
+  await assert.rejects(
+    definition.execute('call-1', { path: 'a.txt' }),
+    /tool_not_projected/,
+  );
+});
+
+test('platform-internal reader paging works without projection and other tools stay gated', async () => {
+  const payload = Array.from({ length: 500 }, (_unused, index) => `REF_${index + 1}_END`).join('\n');
+  // Controlled projection WITHOUT workspace.read_result: the adapter's
+  // reassembly is platform machinery and must not depend on the turn's
+  // model-facing projection.
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.read_file'],
+    handlers: {
+      'workspace.read_file': () => ({ managed: { content: payload, line_count: 500 } }),
+    },
+  });
+  const gateway = harness.gateway;
+  const definitions = await harness.definitions();
+  const definition = definitions.get('workspace.read_file');
+  assert.ok(definition);
+  const result = await definition.execute('call-1', { path: 'large.txt', limit: 2 });
+  assert.match(result.content[0].text, /REF_1_END/);
+  assert.match(result.content[0].text, /REF_2_END/);
+  assert.ok(gateway.invocations.some((invocation) => invocation.canonical_tool_name === 'workspace.read_result'));
+
+  // The platformInternal flag can never widen the model-facing gate: a
+  // non-reader tool stays unprojected and fails closed even when the flag is
+  // (erroneously) passed.
+  const denied = await harness.operations.invokeGatewayTool(
+    'workspace.write_file',
+    { file_path: '/workspace/x.txt', content: 'no' },
+    undefined,
+    { platformInternal: true },
+  );
+  assert.equal(denied.status, 'error');
+  assert.equal(denied.code, 'tool_not_projected');
+});

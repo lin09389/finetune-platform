@@ -351,7 +351,9 @@ test('product composition: one SDK session across turns with gateway tools, prov
       if (body.includes('Read the workspace README.') && !body.includes('call-read-1')) {
         // The first turn-2 request asks for the Gateway read; the
         // continuation that carries the toolResult message settles with text.
-        return { toolCalls: [{ id: 'call-read-1', name: 'workspace.read_file', arguments: { file_path: '/workspace/README.md' } }] };
+        // Phase D: the model-facing name is the native `read`; the Gateway
+        // invocation keeps the canonical name.
+        return { toolCalls: [{ id: 'call-read-1', name: 'read', arguments: { path: 'README.md' } }] };
       }
       if (body.includes('call-read-1')) {
         return { text: 'read acknowledged' };
@@ -387,6 +389,41 @@ test('product composition: one SDK session across turns with gateway tools, prov
     }
     if (value.type === 'tool.invoke') {
       const invocation = value.payload.invocation;
+      if (invocation.canonical_tool_name === 'workspace.read_result') {
+        // Phase D: the native read pages the managed by-reference artifact
+        // back through the platform reader before truncating for the model.
+        const stored = JSON.stringify({ content: 'stored artifact readme\n', line_count: 1 });
+        const offset = invocation.arguments.offset || 0;
+        const chunk = stored.slice(offset, offset + (invocation.arguments.limit || 32_000));
+        socket.send(JSON.stringify(frame('tool.result', {
+          sequence: 41,
+          correlationId: invocation.invocation_id,
+          operationId: invocation.operation_id,
+          payload: {
+            result: {
+              contract_kind: 'result',
+              invocation_id: invocation.invocation_id,
+              tool_call_id: invocation.tool_call_id,
+              operation_id: invocation.operation_id,
+              session_id: invocation.session_id,
+              status: 'success',
+              inline_text: 'managed result page',
+              output: {
+                content: chunk,
+                offset,
+                next_offset: offset + chunk.length,
+                total_bytes: stored.length,
+                eof: offset + chunk.length >= stored.length,
+              },
+              result_ref: null,
+              error_code: null,
+              error_message: null,
+              completed_at: NOW,
+            },
+          },
+        })));
+        return;
+      }
       assert.equal(invocation.canonical_tool_name, 'workspace.read_file');
       // Large Gateway output is returned by reference, never inlined.
       socket.send(JSON.stringify(frame('tool.result', {
@@ -628,10 +665,11 @@ test('product composition: one SDK session across turns with gateway tools, prov
   const providerBodies = provider.requests.map((item) => item.body);
   // One AgentSession: every request after turn 1 still carries turn 1 history.
   assert.ok(providerBodies[1].includes('first durable response'), 'turn 2 must reuse the turn 1 AgentSession history');
-  // Model stream stays on the native grant: no tool surface beyond the projection.
+  // Model stream stays on the native grant: no tool surface beyond the
+  // projection (Phase D: the read family renders under its native name).
   for (const body of providerBodies) {
     const names = (JSON.parse(body).tools || []).map((tool) => tool.function?.name || tool.name).filter(Boolean);
-    for (const name of names) assert.equal(name, 'workspace.read_file');
+    for (const name of names) assert.equal(name, 'read');
   }
   // Trusted provenance composes into the prompt; secrets and roots never do.
   const turn1Prompt = providerBodies[0];
@@ -641,17 +679,25 @@ test('product composition: one SDK session across turns with gateway tools, prov
   assert.equal(turn1Prompt.includes('node_modules'), false);
   assert.equal(turn1Prompt.includes(EVIL_SECRET), false);
   assert.equal(turn1Prompt.includes('evil-pkg'), false);
-  // The Gateway large result stays by reference: the provider wire carries the
-  // placeholder (never the 128 KiB payload), while the reference identity is
-  // journaled in the durable session state that feeds the model context.
+  // The Gateway large result stays by reference on the wire; the native read
+  // pages it back through the platform reader, so the model context carries
+  // only the bounded reassembled content — never the reference identity.
   const turn2ContinuationMessage = JSON.parse(providerBodies[2]).messages.at(-1);
   assert.equal(turn2ContinuationMessage.role, 'tool');
   assert.equal(turn2ContinuationMessage.tool_call_id, 'call-read-1');
-  assert.equal(turn2ContinuationMessage.content, '(no tool output)');
+  assert.match(turn2ContinuationMessage.content, /stored artifact readme/);
+  assert.ok(!turn2ContinuationMessage.content.includes('artifact-read-1'), 'the managed reference must not leak into the model context');
   assert.ok(frames.some((item) => item.type === 'runtime.session_state'
-    && JSON.stringify(item).includes('artifact-read-1')), 'the by-reference gateway result must be journaled into the session state');
-  // Exactly one gateway invocation, routed through tool.invoke.
-  assert.equal(frames.filter((item) => item.type === 'tool.invoke').length, 1);
+    && JSON.stringify(item).includes('stored artifact readme')), 'the reassembled gateway result must be journaled into the session state');
+  // Exactly one logical read: access probe + content read + the managed
+  // result page, all routed through tool.invoke.
+  const gatewayInvocations = frames.filter((item) => item.type === 'tool.invoke');
+  assert.equal(gatewayInvocations.length, 3);
+  assert.deepEqual(gatewayInvocations.map((item) => item.payload.invocation.canonical_tool_name), [
+    'workspace.read_file',
+    'workspace.read_file',
+    'workspace.read_result',
+  ]);
   // Durable queue ordering.
   const queueAcceptedAt = frames.findIndex((item) => item.type === 'queue.accepted' && item.correlation_id === 'queue-3');
   const queueConsumedAt = frames.findIndex((item) => item.type === 'queue.consumed' && item.correlation_id === 'queue-3');
