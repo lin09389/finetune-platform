@@ -178,6 +178,52 @@ def test_manifest_golden_payload_matches_ts_wire_contract(tmp_path: Path) -> Non
     assert "workspaceRoot" not in binding.to_wire(include_private=False)
 
 
+def test_workspace_metadata_path_mismatch_fails_closed(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    other_workspace = tmp_path / "other-workspace"
+    _write(workspace / "AGENTS.md", "workspace\n")
+    other_workspace.mkdir()
+    session = _session(workspace, [_declaration("context", "AGENTS.md")])
+    session["metadata"]["workspace"] = {"path": str(other_workspace)}  # type: ignore[index]
+
+    with pytest.raises(ResourceManifestError):
+        select_resource_declarations(session)
+
+
+def test_workspace_selection_and_manifest_digest_are_scope_isolated(
+    tmp_path: Path,
+) -> None:
+    workspace_a = tmp_path / "workspace-a"
+    workspace_b = tmp_path / "workspace-b"
+    _write(workspace_a / "AGENTS.md", "workspace A\n")
+    _write(workspace_b / "AGENTS.md", "workspace B\n")
+
+    declarations_a = select_resource_declarations({"project_path": str(workspace_a)})
+    declarations_b = select_resource_declarations({"project_path": str(workspace_b)})
+    manifest_a = build_trusted_resource_manifest(
+        _session(workspace_a, list(declarations_a))
+    )
+    manifest_b = build_trusted_resource_manifest(
+        _session(workspace_b, list(declarations_b))
+    )
+
+    assert manifest_a.manifest.manifest_digest != manifest_b.manifest.manifest_digest
+    assert (
+        manifest_a.manifest.resources[0].digest
+        != manifest_b.manifest.resources[0].digest
+    )
+    assert str(workspace_a.resolve()) not in repr(
+        manifest_a.to_wire(include_private=False)
+    )
+    assert str(workspace_b.resolve()) not in repr(
+        manifest_b.to_wire(include_private=False)
+    )
+
+    _write(workspace_a / "skills" / "review" / "SKILL.md", "---\nname: A\n---\n")
+    next_turn = select_resource_declarations({"project_path": str(workspace_a)})
+    assert any(item["kind"] == "skill" for item in next_turn)
+
+
 def test_resource_budgets_are_conservative_and_frozen_to_inline_wire() -> None:
     assert MAX_SINGLE_RESOURCE_BYTES == 8 * 1024
     assert MAX_TOTAL_RESOURCE_BYTES == 32 * 1024

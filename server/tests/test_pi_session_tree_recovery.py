@@ -43,6 +43,9 @@ from agent_session.repository import AgentSessionRepository
 
 
 def _repository(tmp_path: Path) -> AgentRuntimeRepository:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "AGENTS.md").write_text("# trusted tree context\n", encoding="utf-8")
     db_path = str(tmp_path / "pi-session-tree.db")
     AgentSessionRepository(db_path).create_session(
         {
@@ -50,7 +53,40 @@ def _repository(tmp_path: Path) -> AgentRuntimeRepository:
             "agent_id": "build",
             "status": "running",
             "title": "Pi session tree",
-            "metadata": {"runtime_provider": "pi", "task_mode": "build"},
+            "project_path": str(workspace),
+            "provider": "openai",
+            "model": "gpt-test",
+            "metadata": {
+                "runtime_provider": "pi",
+                "task_mode": "build",
+                "workspace": {"id": "workspace-1", "path": str(workspace)},
+                "pi_adapter_facts": {
+                    "model": {
+                        "schemaVersion": "platform.model.v1",
+                        "provider": "openai",
+                        "modelId": "gpt-test",
+                        "api": "openai-completions",
+                        "name": "gpt-test",
+                        "reasoning": False,
+                        "input": ["text"],
+                        "contextWindow": 4096,
+                        "maxTokens": 512,
+                    },
+                    "workspace": {"workspaceId": "workspace-1"},
+                    "approval": {"policyVersion": "approval.v1"},
+                    "resources": {
+                        "schemaVersion": "platform.resource-manifest.v1",
+                        "resources": [
+                            {
+                                "kind": "context",
+                                "canonicalReference": "AGENTS.md",
+                                "precedence": 0,
+                                "trustOrigin": "workspace",
+                            }
+                        ],
+                    },
+                },
+            },
         }
     )
     return AgentRuntimeRepository(db_path)
@@ -149,17 +185,7 @@ def _state() -> dict[str, object]:
 
 
 def _provider(tmp_path: Path) -> tuple[AgentRuntimeRepository, WorkerRegistry, PiRuntimeProvider]:
-    db_path = str(tmp_path / "pi-provider-session-tree.db")
-    AgentSessionRepository(db_path).create_session(
-        {
-            "id": "session-1",
-            "agent_id": "build",
-            "status": "idle",
-            "title": "Pi session tree provider",
-            "metadata": {"runtime_provider": "pi", "task_mode": "build"},
-        }
-    )
-    repository = AgentRuntimeRepository(db_path)
+    _workspace, sessions, repository = _resource_session(tmp_path)
     registry = WorkerRegistry(repository=repository)
     grant = registry.bootstrap(
         identity=RuntimeIdentity(
@@ -176,7 +202,11 @@ def _provider(tmp_path: Path) -> tuple[AgentRuntimeRepository, WorkerRegistry, P
         token=grant.token.reveal(),
         connection_id="connection-1",
     )
-    return repository, registry, PiRuntimeProvider(registry=registry, repository=repository)
+    return repository, registry, PiRuntimeProvider(
+        registry=registry,
+        repository=repository,
+        session_repository=sessions,
+    )
 
 
 def _resource_session(tmp_path: Path) -> tuple[Path, AgentSessionRepository, AgentRuntimeRepository]:

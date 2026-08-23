@@ -281,17 +281,21 @@ def _exact(record: Mapping[str, Any], keys: frozenset[str]) -> dict[str, Any]:
 
 
 def _workspace_root(session: Mapping[str, Any]) -> Path:
+    metadata = _mapping(session.get("metadata")) or {}
+    workspace = _mapping(metadata.get("workspace")) or {}
     raw = session.get("project_path")
     if not isinstance(raw, str) or not raw.strip():
-        metadata = _mapping(session.get("metadata")) or {}
-        workspace = _mapping(metadata.get("workspace")) or {}
         raw = workspace.get("path")
     if not isinstance(raw, str) or not raw.strip():
         raise _safe_error()
     try:
-        root = Path(raw).resolve(strict=True)
-        if not root.is_dir() or not root.is_absolute():
-            raise OSError
+        root = _root(raw)
+        declared_path = workspace.get("path")
+        if declared_path is not None:
+            if not isinstance(declared_path, str) or not declared_path.strip():
+                raise OSError
+            if _root(declared_path) != root:
+                raise OSError
         return root
     except (OSError, RuntimeError, ValueError) as exc:
         raise _safe_error() from exc
