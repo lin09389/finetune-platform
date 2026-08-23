@@ -195,7 +195,7 @@ def test_pi_session_population_includes_bounded_context_skills_templates_and_pol
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """E0 red: lifecycle currently emits only the root AGENTS.md fact."""
+    """Only root context and explicit resource directories are authoritative."""
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -212,6 +212,16 @@ def test_pi_session_population_includes_bounded_context_skills_templates_and_pol
         "---\ndescription: review\n---\nReview $ARGUMENTS\n",
         encoding="utf-8",
     )
+    (workspace / "append-prompts").mkdir()
+    (workspace / "append-prompts" / "approved.md").write_text(
+        "Use approved tools only.\n", encoding="utf-8"
+    )
+    (workspace / "append.md").write_text(
+        "ordinary root append must not load\n", encoding="utf-8"
+    )
+    (workspace / "append-prompt.md").write_text(
+        "ordinary root append-prompt must not load\n", encoding="utf-8"
+    )
     (workspace / "policy.md").write_text("Use only approved tools.\n", encoding="utf-8")
     monkeypatch.setattr(workspace_api.settings, "agent_default_project_path", str(workspace))
     monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
@@ -224,10 +234,9 @@ def test_pi_session_population_includes_bounded_context_skills_templates_and_pol
 
     assert [(item["kind"], item["canonicalReference"]) for item in resources] == [
         ("context", "AGENTS.md"),
-        ("context", "src/AGENTS.md"),
         ("skill", "skills/review/SKILL.md"),
         ("template", "prompts/review.md"),
-        ("append_prompt", "policy.md"),
+        ("append_prompt", "append-prompts/approved.md"),
     ]
 
 

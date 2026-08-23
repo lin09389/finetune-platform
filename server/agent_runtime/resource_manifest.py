@@ -26,12 +26,14 @@ RESOURCE_TRUST_ORIGINS = frozenset({"workspace", "platform"})
 MAX_RESOURCE_ENTRIES = 128
 MAX_SINGLE_RESOURCE_BYTES = 8 * 1024
 MAX_TOTAL_RESOURCE_BYTES = 32 * 1024
-MAX_SINGLE_RESOURCE_TOKENS = MAX_SINGLE_RESOURCE_BYTES // 4
-MAX_TOTAL_RESOURCE_TOKENS = MAX_TOTAL_RESOURCE_BYTES // 4
+# These are product budgets, not tokenizer estimates.  Admission charges the
+# exact UTF-8 byte count so the limit remains a provider-independent upper
+# bound even when a tokenizer packs ASCII much less efficiently than 4 bytes
+# per token.
+MAX_SINGLE_RESOURCE_TOKENS = 2_048
+MAX_TOTAL_RESOURCE_TOKENS = 8_192
 MAX_CANONICAL_REFERENCE_BYTES = 256
 MAX_PRECEDENCE = 1_000_000
-MAX_RESOURCE_DISCOVERY_DEPTH = 8
-MAX_RESOURCE_DISCOVERY_DIRECTORIES = 512
 
 _WORKSPACE_CONTEXT_PRECEDENCE = 0
 _WORKSPACE_SKILL_PRECEDENCE = 10_000
@@ -44,15 +46,11 @@ _PLATFORM_APPEND_PRECEDENCE = 30_100
 _SKILL_SOURCE_ALIASES = frozenset(
     {"skills", "workspace", "project", "/skills/workspace/", "/skills/project/"}
 )
-_RESOURCE_SCAN_SKIP_DIRECTORIES = frozenset(
-    {".git", ".pi", ".agents", ".deepagents", "node_modules", "dist", "build"}
-)
 _PLATFORM_CONTEXT_DIRECTORIES = ("context",)
 _PLATFORM_TEMPLATE_DIRECTORIES = ("prompts", "templates")
 _PLATFORM_APPEND_DIRECTORIES = ("append-prompts", "policies")
 _WORKSPACE_TEMPLATE_DIRECTORIES = ("prompts", "templates")
 _WORKSPACE_APPEND_DIRECTORIES = ("append-prompts", "policies")
-_ROOT_APPEND_REFERENCES = ("append.md", "append-prompt.md", "policy.md")
 
 _RESOURCE_DECLARATION_KEYS = frozenset(
     {"kind", "canonicalReference", "precedence", "trustOrigin"}
@@ -176,9 +174,18 @@ class ResourceManifest(_StrictModel):
             raise ValueError("resource manifest digest is invalid")
         seen: set[tuple[str, str]] = set()
         previous_order: tuple[int, str, str, bytes] | None = None
+        total_tokens = 0
         for item in self.resources:
             if item.byte_size > MAX_SINGLE_RESOURCE_BYTES:
                 raise ValueError("resource entry is too large")
+            total_tokens += estimate_resource_tokens_for_byte_size(item.byte_size)
+            if total_tokens > MAX_TOTAL_RESOURCE_TOKENS:
+                raise ValueError("resource manifest token budget is too large")
+            if (
+                estimate_resource_tokens_for_byte_size(item.byte_size)
+                > MAX_SINGLE_RESOURCE_TOKENS
+            ):
+                raise ValueError("resource entry token budget is too large")
             identity = (item.trust_origin, item.canonical_reference)
             if identity in seen:
                 raise ValueError("resource manifest contains a duplicate resource")
@@ -401,16 +408,16 @@ def _read_checked(path: Path, root: Path) -> tuple[bytes, Path]:
         raise _safe_error() from exc
 
 
+def estimate_resource_tokens_for_byte_size(byte_size: int) -> int:
+    """Return the provider-independent UTF-8 byte admission charge."""
+
+    return byte_size
+
+
 def estimate_resource_tokens(data: bytes) -> int:
-    """Return a deterministic conservative token-budget estimate.
+    """Return the conservative UTF-8 byte-count admission upper bound."""
 
-    The runtime intentionally does not add a tokenizer dependency to the
-    control plane. Four UTF-8 bytes per token is a stable lower-bound estimate
-    used only as an admission cap; the byte limits remain the authoritative
-    wire safety bound.
-    """
-
-    return max(1, (len(data) + 3) // 4)
+    return estimate_resource_tokens_for_byte_size(len(data))
 
 
 def _validate_skill_references(content: str, skill_path: Path, root: Path) -> None:
@@ -434,54 +441,6 @@ def _relative_reference(root: Path, path: Path) -> str:
     except ValueError as exc:
         raise _safe_error() from exc
     return _canonical_reference(reference)
-
-
-def _visible_directory(path: Path) -> bool:
-    return (
-        path.name not in _RESOURCE_SCAN_SKIP_DIRECTORIES
-        and not path.name.startswith(".")
-    )
-
-
-def _iter_workspace_agents(root: Path) -> tuple[tuple[str, int], ...]:
-    """Find only explicitly named AGENTS.md files in the Workspace tree.
-
-    This is a narrow hierarchy walk, not a default-directory/resource scan:
-    hidden and generated directories are skipped, symlink/reparse entries are
-    never followed, and both depth and directory count are bounded.
-    """
-
-    found: list[tuple[str, int]] = []
-    stack: list[tuple[Path, int]] = [(root, 0)]
-    visited = 0
-    while stack:
-        current, depth = stack.pop()
-        visited += 1
-        if visited > MAX_RESOURCE_DISCOVERY_DIRECTORIES:
-            raise _safe_error()
-        try:
-            children = sorted(
-                current.iterdir(),
-                key=lambda child: child.name.encode("utf-8", errors="surrogatepass"),
-                reverse=True,
-            )
-        except (OSError, UnicodeError) as exc:
-            raise _safe_error() from exc
-        for child in children:
-            try:
-                if child.is_symlink():
-                    continue
-                if child.is_file() and child.name == "AGENTS.md":
-                    found.append((_relative_reference(root, child), depth))
-                elif (
-                    depth < MAX_RESOURCE_DISCOVERY_DEPTH
-                    and child.is_dir()
-                    and _visible_directory(child)
-                ):
-                    stack.append((child, depth + 1))
-            except OSError as exc:
-                raise _safe_error() from exc
-    return tuple(sorted(found, key=lambda item: (item[1], item[0].encode("utf-8"))))
 
 
 def _iter_direct_files(
@@ -563,25 +522,18 @@ def _append_declarations(
     context_directories: Sequence[str],
     template_directories: Sequence[str],
     append_directories: Sequence[str],
-    include_workspace_hierarchy: bool,
+    include_root_context: bool,
 ) -> None:
-    if include_workspace_hierarchy:
-        for reference, depth in _iter_workspace_agents(root):
-            declarations.append(
-                _declaration(
-                    "context", reference, context_precedence + depth, trust_origin
-                )
-            )
-    else:
+    if include_root_context:
         root_agents = root / "AGENTS.md"
         if root_agents.exists():
             declarations.append(
                 _declaration("context", "AGENTS.md", context_precedence, trust_origin)
             )
-        for reference in _iter_direct_files(root, context_directories):
-            declarations.append(
-                _declaration("context", reference, context_precedence + 1, trust_origin)
-            )
+    for reference in _iter_direct_files(root, context_directories):
+        declarations.append(
+            _declaration("context", reference, context_precedence + 1, trust_origin)
+        )
     for reference in _iter_skill_files(root):
         declarations.append(
             _declaration("skill", reference, skill_precedence, trust_origin)
@@ -589,15 +541,6 @@ def _append_declarations(
     for reference in _iter_direct_files(root, template_directories):
         declarations.append(
             _declaration("template", reference, template_precedence, trust_origin)
-        )
-    root_append = {
-        reference
-        for reference in _ROOT_APPEND_REFERENCES
-        if (root / reference).is_file() and not (root / reference).is_symlink()
-    }
-    for reference in sorted(root_append, key=lambda value: value.encode("utf-8")):
-        declarations.append(
-            _declaration("append_prompt", reference, append_precedence, trust_origin)
         )
     for reference in _iter_direct_files(root, append_directories):
         declarations.append(
@@ -624,10 +567,12 @@ def select_resource_declarations(
 ) -> tuple[dict[str, Any], ...]:
     """Select bounded resource declarations from server-owned policy.
 
-    Workspace discovery is limited to the named AGENTS hierarchy and explicit
-    `skills`, `prompts`/`templates`, and append-policy directories. Platform
-    discovery occurs only under the process-owned `platform_root` and the
-    same fixed names. No caller path or arbitrary default directory is used.
+    Workspace discovery selects only the Workspace-root `AGENTS.md` and
+    explicit `skills`, `prompts`/`templates`, and append-policy directories.
+    There is no authoritative nested task cwd in this path, so descendants
+    are never scanned. Platform discovery occurs only under the process-owned
+    `platform_root` and the same fixed names. No caller path or arbitrary
+    default directory is used.
     """
 
     workspace_root = _workspace_root(session)
@@ -644,7 +589,7 @@ def select_resource_declarations(
         context_directories=(),
         template_directories=_WORKSPACE_TEMPLATE_DIRECTORIES,
         append_directories=_WORKSPACE_APPEND_DIRECTORIES,
-        include_workspace_hierarchy=True,
+        include_root_context=True,
     )
     if not _enabled_workspace_skill_source(metadata):
         declarations = [item for item in declarations if item["kind"] != "skill"]
@@ -662,7 +607,7 @@ def select_resource_declarations(
             context_directories=_PLATFORM_CONTEXT_DIRECTORIES,
             template_directories=_PLATFORM_TEMPLATE_DIRECTORIES,
             append_directories=_PLATFORM_APPEND_DIRECTORIES,
-            include_workspace_hierarchy=False,
+            include_root_context=False,
         )
     if len(declarations) > MAX_RESOURCE_ENTRIES:
         raise _safe_error()

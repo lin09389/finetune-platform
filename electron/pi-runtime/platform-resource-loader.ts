@@ -121,8 +121,12 @@ const CREDENTIAL_SUFFIXES = new Set([".key", ".p12", ".pem", ".pfx"]);
 export const MAX_RESOURCE_ENTRIES = 128;
 export const MAX_SINGLE_RESOURCE_BYTES = 8 * 1024;
 export const MAX_TOTAL_RESOURCE_BYTES = 32 * 1024;
-export const MAX_SINGLE_RESOURCE_TOKENS = MAX_SINGLE_RESOURCE_BYTES / 4;
-export const MAX_TOTAL_RESOURCE_TOKENS = MAX_TOTAL_RESOURCE_BYTES / 4;
+// Keep the product token budgets explicit.  Admission charges the exact
+// UTF-8 byte count, a provider-independent upper bound that cannot be
+// exceeded by a tokenizer which packs ASCII less efficiently than 4 bytes per
+// token.
+export const MAX_SINGLE_RESOURCE_TOKENS = 2_048;
+export const MAX_TOTAL_RESOURCE_TOKENS = 8_192;
 export const MAX_CANONICAL_REFERENCE_BYTES = 256;
 const MAX_PRECEDENCE = 1_000_000;
 const SAFE_ERROR = "platform resources could not be loaded safely";
@@ -189,7 +193,7 @@ function requireNonNegativeInteger(value: unknown): number {
 }
 
 export function estimatePlatformResourceTokens(byteSize: number): number {
-  return Math.max(1, Math.ceil(byteSize / 4));
+  return byteSize;
 }
 
 function samePath(left: string, right: string): boolean {
@@ -363,9 +367,14 @@ function validateManifest(input: unknown): PlatformResourceManifest {
     if (!RESOURCE_KINDS.has(kind) || !TRUST_ORIGINS.has(trustOrigin) || !/^[0-9a-f]{64}$/.test(digest)) {
       throw new Error(`platform resource entry ${index} is invalid`);
     }
+    if (byteSize > MAX_SINGLE_RESOURCE_BYTES) {
+      throw new Error("platform resource entry is invalid");
+    }
+    if (estimatePlatformResourceTokens(byteSize) > MAX_SINGLE_RESOURCE_TOKENS) {
+      throw new Error("platform resource entry token budget is too large");
+    }
     if (
-      byteSize > MAX_SINGLE_RESOURCE_BYTES
-      || precedence > MAX_PRECEDENCE
+      precedence > MAX_PRECEDENCE
       || (kind === "skill" && !canonicalReference.endsWith("/SKILL.md") && canonicalReference !== "SKILL.md")
     ) {
       throw new Error("platform resource entry is invalid");

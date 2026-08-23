@@ -79,9 +79,9 @@ test('resource budgets and canonical ordering are frozen across the Node wire bo
   assert.equal(MAX_TOTAL_RESOURCE_BYTES, 32 * 1024);
   assert.equal(MAX_SINGLE_RESOURCE_TOKENS, 2_048);
   assert.equal(MAX_TOTAL_RESOURCE_TOKENS, 8_192);
-  assert.equal(estimatePlatformResourceTokens(0), 1);
-  assert.equal(estimatePlatformResourceTokens(4), 1);
-  assert.equal(estimatePlatformResourceTokens(5), 2);
+  assert.equal(estimatePlatformResourceTokens(0), 0);
+  assert.equal(estimatePlatformResourceTokens(4), 4);
+  assert.equal(estimatePlatformResourceTokens(5), 5);
   assert.equal(MAX_CANONICAL_REFERENCE_BYTES, 256);
   assert.ok(MAX_SINGLE_RESOURCE_BYTES < 65_536);
   assert.ok(MAX_TOTAL_RESOURCE_BYTES < 65_536);
@@ -113,6 +113,24 @@ test('resource budgets and canonical ordering are frozen across the Node wire bo
     assert.equal(summary.totalByteSize, Buffer.byteLength('private-use\n') + Buffer.byteLength('supplementary\n'));
     assert.equal(summary.manifestDigest, expectedManifest.manifestDigest);
     assert.equal(JSON.stringify(summary).includes(root), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('resource token admission uses the UTF-8 byte count safety upper bound', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-resource-token-bound-'));
+  try {
+    const bytes = Buffer.from('0123456789abcdef'.repeat((MAX_SINGLE_RESOURCE_TOKENS / 16) + 1), 'ascii');
+    assert.ok(bytes.byteLength > MAX_SINGLE_RESOURCE_TOKENS);
+    assert.equal(estimatePlatformResourceTokens(bytes.byteLength), bytes.byteLength);
+    assert.throws(
+      () => new PlatformResourceLoader({
+        workspaceRoot: root,
+        manifest: manifest([entry('context', 'high-entropy-ascii.md', bytes, 0, 'workspace')]),
+      }),
+      /token budget|safely/i,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -191,6 +209,9 @@ test('manifest resource loader composes public Pi prompt APIs in a real AgentSes
     await mkdir(path.join(root, '.pi', 'packages'), { recursive: true });
     await mkdir(path.join(root, '.agents', 'skills', 'evil'), { recursive: true });
     await writeFile(path.join(root, 'AGENTS.md'), '# context from manifest\n', 'utf8');
+    await writeFile(path.join(root, 'append.md'), 'ordinary root append must not load\n', 'utf8');
+    await writeFile(path.join(root, 'append-prompt.md'), 'ordinary root append-prompt must not load\n', 'utf8');
+    await writeFile(path.join(root, 'policy.md'), 'ordinary root policy must not load\n', 'utf8');
     await writeFile(path.join(platformRoot, 'append.md'), 'platform append from manifest\n', 'utf8');
     await writeFile(
       path.join(platformRoot, 'prompts', 'review.md'),
@@ -275,6 +296,9 @@ test('manifest resource loader composes public Pi prompt APIs in a real AgentSes
     assert.match(serializedContext, /platform append from manifest/);
     assert.match(serializedContext, /declarative-skill/);
     assert.match(serializedContext, /Review reviewer/);
+    assert.equal(serializedContext.includes('ordinary root append must not load'), false);
+    assert.equal(serializedContext.includes('ordinary root append-prompt must not load'), false);
+    assert.equal(serializedContext.includes('ordinary root policy must not load'), false);
     assert.equal(serializedContext.includes(root), false);
     assert.deepEqual((capturedContext.tools || []).map((tool) => tool.name), ['workspace.read_file']);
     result.session.dispose();

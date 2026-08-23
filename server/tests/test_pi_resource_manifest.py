@@ -475,14 +475,18 @@ def test_rejects_noncanonical_backslash_and_dot_segments(tmp_path: Path) -> None
         _assert_rejected(tmp_path, [_declaration("context", reference)])
 
 
-def test_population_selects_workspace_hierarchy_and_explicit_resource_directories(
+def test_population_selects_workspace_root_and_explicit_resource_directories(
     tmp_path: Path,
 ) -> None:
     _write(tmp_path / "AGENTS.md", "root\n")
     _write(tmp_path / "src" / "AGENTS.md", "nested\n")
     _write(tmp_path / "skills" / "review" / "SKILL.md", "---\nname: review\n---\n")
     _write(tmp_path / "prompts" / "review.md", "---\ndescription: review\n---\n")
-    _write(tmp_path / "policy.md", "Use approved tools.\n")
+    _write(tmp_path / "append.md", "ordinary root append must not load\n")
+    _write(tmp_path / "append-prompt.md", "ordinary root append-prompt must not load\n")
+    _write(tmp_path / "policy.md", "ordinary root policy must not load\n")
+    _write(tmp_path / "append-prompts" / "approved.md", "Use approved tools.\n")
+    _write(tmp_path / "policies" / "rules.md", "Use only reviewed policies.\n")
     _write(tmp_path / "node_modules" / "AGENTS.md", "must not load\n")
     _write(tmp_path / ".git" / "AGENTS.md", "must not load\n")
 
@@ -495,10 +499,10 @@ def test_population_selects_workspace_hierarchy_and_explicit_resource_directorie
         for item in declarations
     ] == [
         ("context", "AGENTS.md", 0),
-        ("context", "src/AGENTS.md", 1),
         ("skill", "skills/review/SKILL.md", 10_000),
         ("template", "prompts/review.md", 20_000),
-        ("append_prompt", "policy.md", 30_000),
+        ("append_prompt", "append-prompts/approved.md", 30_000),
+        ("append_prompt", "policies/rules.md", 30_000),
     ]
 
 
@@ -510,8 +514,10 @@ def test_population_platform_resources_are_fixed_root_and_directory_names(
     workspace.mkdir()
     platform.mkdir()
     _write(workspace / "AGENTS.md", "workspace\n")
+    _write(workspace / "policy.md", "ordinary root policy must not load\n")
     _write(platform / "context" / "safety.md", "platform context\n")
     _write(platform / "prompts" / "review.md", "---\ndescription: review\n---\n")
+    _write(platform / "policy.md", "ordinary platform policy must not load\n")
     _write(platform / "append-prompts" / "policy.md", "platform policy\n")
     _write(
         platform / "skills" / "review" / "SKILL.md", "---\nname: platform-review\n---\n"
@@ -535,12 +541,16 @@ def test_population_platform_resources_are_fixed_root_and_directory_names(
     ]
 
 
-def test_token_budget_estimate_is_deterministic_and_bounded(tmp_path: Path) -> None:
+def test_token_budget_uses_utf8_byte_count_as_a_safe_upper_bound(
+    tmp_path: Path,
+) -> None:
+    assert estimate_resource_tokens(b"") == 0
     assert estimate_resource_tokens(b"x") == 1
-    assert estimate_resource_tokens(b"x" * 4) == 1
-    assert estimate_resource_tokens(b"x" * 5) == 2
+    assert estimate_resource_tokens(b"x" * 4) == 4
+    assert estimate_resource_tokens(b"x" * 5) == 5
     assert MAX_SINGLE_RESOURCE_TOKENS == 2_048
     assert MAX_TOTAL_RESOURCE_TOKENS == 8_192
-    target = tmp_path / "near-limit.md"
-    target.write_bytes(b"x" * (MAX_SINGLE_RESOURCE_TOKENS * 4 + 1))
-    _assert_rejected(tmp_path, [_declaration("context", "near-limit.md")])
+    target = tmp_path / "high-entropy-ascii.md"
+    target.write_bytes(b"0123456789abcdef" * ((MAX_SINGLE_RESOURCE_TOKENS // 16) + 1))
+    assert estimate_resource_tokens(target.read_bytes()) > MAX_SINGLE_RESOURCE_TOKENS
+    _assert_rejected(tmp_path, [_declaration("context", "high-entropy-ascii.md")])
