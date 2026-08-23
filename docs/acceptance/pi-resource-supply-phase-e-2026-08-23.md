@@ -16,7 +16,9 @@ acceptance covers E0 through E4 on branch `codex/pi-runtime-convergence-phase-e`
 | E3 | `65757829` | `6f30343` | Workspace-root binding, recovery fixture alignment, scope/digest isolation tests. |
 | E4 | `e7c225a7` | `65757829` | Bounded loader diagnostic summary and hygiene test. |
 | E4 correction | `8d804faf` | `e7c225a7` | Aggregate-only durable marker; per-resource provenance stays worker-private. |
-| Docs | this commit | `8d804faf` | Phase E inventory and acceptance record. |
+| Docs | `1c90dbb6` | `8d804faf` | Initial Phase E inventory and acceptance record. |
+| E3 correction | `d6aeb1c` | `1c90dbb6` | Bind restart/reconnect to the admitted durable resource digest. |
+| Docs correction | this commit | `d6aeb1c` | Record the restart drift gate and final evidence. |
 
 Only the files belonging to each phase were staged. No merge, rebase, push,
 dependency installation, lockfile change, or public protocol change occurred.
@@ -61,6 +63,9 @@ Selection is ordered by precedence, trust origin, kind, and UTF-8 reference.
   per-resource `resources` array; it now requires only resource count, kind
   counts, total bytes, and aggregate digest, and passes after the corrective
   commit.
+- E3 restart red: the provider-restart drift test initially did not raise
+  after `AGENTS.md` changed; `_ensure_handle` now compares the rebuilt digest
+  with the admitted turn's durable marker and fails closed.
 - E2 golden fixture was initially written with literal backslash-newline bytes;
   Python and Node exposed the digest mismatch, the fixture was corrected to
   actual UTF-8 newlines, and the exact golden digest now agrees on both sides.
@@ -91,7 +96,7 @@ providers, themes, and hooks remain empty/disabled.
 
 | Gate | Result |
 | --- | --- |
-| Python focused resource/session/recovery/host/websocket/provider/convergence/architecture suites | **170 passed, 1 skipped, 1 warning** |
+| Python focused resource/session/recovery/host/websocket/provider/convergence/architecture suites | **171 passed, 1 skipped, 1 warning** |
 | `py_compile` for resource manifest/provider/lifecycle | **0** |
 | Focused ruff on changed production/resource files and resource tests | **0** |
 | Black on changed resource source/tests | **0** |

@@ -73,8 +73,9 @@ does not scan a Workspace or grant extensions/providers.
 
 An admitted turn and its retry/reconnect/worker restart reuse persisted
 declarations and the same manifest digest; a changed byte or precedence image
-fails recovery with manual review. A new turn refreshes facts through the
-Python lifecycle. The root consistency check rejects a `project_path` versus
+fails recovery with manual review, including when a restarted provider tries
+to rebuild an admitted turn. A new turn refreshes facts through the Python
+lifecycle. The root consistency check rejects a `project_path` versus
 `metadata.workspace.path` mismatch, and two Workspace roots produce distinct
 digests without cross-scope private roots in safe projections. Snapshot/journal
 restore correlation remains digest-bound; Python remains the durable writer.
