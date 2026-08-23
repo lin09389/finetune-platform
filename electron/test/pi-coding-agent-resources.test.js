@@ -90,17 +90,29 @@ test('resource budgets and canonical ordering are frozen across the Node wire bo
   try {
     const privateUse = '\uE000.md';
     const supplementary = '😀.md';
+    const expectedManifest = manifest([
+      entry('context', privateUse, Buffer.from('private-use\n'), 0, 'workspace'),
+      entry('context', supplementary, Buffer.from('supplementary\n'), 0, 'workspace'),
+    ]);
     await writeFile(path.join(root, privateUse), 'private-use\n', 'utf8');
     await writeFile(path.join(root, supplementary), 'supplementary\n', 'utf8');
     const loader = await createPlatformResourceLoader({
       workspaceRoot: root,
       platformRoot: root,
-      manifest: manifest([
-        entry('context', privateUse, Buffer.from('private-use\n'), 0, 'workspace'),
-        entry('context', supplementary, Buffer.from('supplementary\n'), 0, 'workspace'),
-      ]),
+      manifest: expectedManifest,
     });
     assert.deepEqual(loader.getProvenance().map((item) => item.canonicalReference), [privateUse, supplementary]);
+    const summary = loader.getSummary();
+    assert.deepEqual(summary.kindCounts, {
+      context: 2,
+      append_prompt: 0,
+      template: 0,
+      skill: 0,
+    });
+    assert.equal(summary.resourceCount, 2);
+    assert.equal(summary.totalByteSize, Buffer.byteLength('private-use\n') + Buffer.byteLength('supplementary\n'));
+    assert.equal(summary.manifestDigest, expectedManifest.manifestDigest);
+    assert.equal(JSON.stringify(summary).includes(root), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

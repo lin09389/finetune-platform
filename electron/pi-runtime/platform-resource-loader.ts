@@ -56,6 +56,13 @@ export interface PlatformResourceProvenance {
   readonly trustOrigin: ResourceTrustOrigin;
 }
 
+export interface PlatformResourceSummary {
+  readonly resourceCount: number;
+  readonly totalByteSize: number;
+  readonly manifestDigest: string;
+  readonly kindCounts: Readonly<Record<ResourceKind, number>>;
+}
+
 type PiCodingAgentModule = typeof import("@earendil-works/pi-coding-agent");
 
 const MANIFEST_KEYS = new Set(["schemaVersion", "resources", "totalByteSize", "manifestDigest"]);
@@ -581,6 +588,22 @@ export class PlatformResourceLoader implements ResourceLoader {
 
   getProvenance(): readonly PlatformResourceProvenance[] {
     return this.provenance.map((entry) => ({ ...entry }));
+  }
+
+  getSummary(): PlatformResourceSummary {
+    const kindCounts: Record<ResourceKind, number> = {
+      context: 0,
+      append_prompt: 0,
+      template: 0,
+      skill: 0,
+    };
+    for (const entry of this.manifest.resources) kindCounts[entry.kind] += 1;
+    return {
+      resourceCount: this.manifest.resources.length,
+      totalByteSize: this.manifest.totalByteSize,
+      manifestDigest: this.manifest.manifestDigest,
+      kindCounts: Object.freeze(kindCounts),
+    };
   }
 
   /** Retained as an adapter diagnostic; AgentSession uses getSkills(). */
