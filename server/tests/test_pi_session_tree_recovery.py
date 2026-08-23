@@ -30,7 +30,7 @@ from agent_runtime.contracts import (
     RuntimeIdentity,
     platform_session_state_digest,
 )
-from agent_runtime.pi_provider import PiRuntimeProvider
+from agent_runtime.pi_provider import PiRuntimeProvider, RuntimeIdentityConflict
 from agent_runtime.protocol import SessionStateFrame, SessionStatePayload
 from agent_runtime.repository import (
     AgentRuntimeRepository,
@@ -594,6 +594,42 @@ async def test_recovery_rebuilds_nonempty_workspace_manifest_for_private_restore
         }
     )
     assert str(workspace.resolve()) not in durable_safe_projection
+
+
+@pytest.mark.asyncio
+async def test_admitted_turn_resource_drift_fails_closed_after_provider_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
+    workspace, sessions, repository = _resource_session(tmp_path)
+    registry_a = WorkerRegistry(repository=repository)
+    _resource_worker(registry_a, "runtime-a")
+    provider_a = PiRuntimeProvider(
+        registry=registry_a,
+        repository=repository,
+        session_repository=sessions,
+    )
+    handle = await provider_a.start_turn("session-1", "Read the trusted context.")
+    registry_a.require("runtime-a").connection.pop_outbound(0.1)
+    registry_a.require("runtime-a").connection.pop_outbound(0.1)
+
+    (workspace / "AGENTS.md").write_text("# changed after admission\n", encoding="utf-8")
+
+    registry_b = WorkerRegistry(repository=repository)
+    _resource_worker(registry_b, "runtime-b")
+    provider_b = PiRuntimeProvider(
+        registry=registry_b,
+        repository=repository,
+        session_repository=sessions,
+    )
+    with pytest.raises(RuntimeIdentityConflict, match="resource manifest"):
+        provider_b._ensure_handle(
+            session_id="session-1",
+            operation_id=handle.operation_id,
+            turn_id=handle.turn_id,
+            runtime_instance_id="runtime-b",
+        )
 
 
 @pytest.mark.asyncio

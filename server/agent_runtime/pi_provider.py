@@ -479,6 +479,14 @@ def _adapter_marker(
 
 
 def _host_from_tools(tools: object) -> str | None:
+    marker = _adapter_facts_from_tools(tools)
+    if not isinstance(marker, Mapping):
+        return None
+    host = marker.get("host")
+    return str(host).strip().lower() if isinstance(host, str) else None
+
+
+def _adapter_facts_from_tools(tools: object) -> Mapping[str, Any] | None:
     if not isinstance(tools, list | tuple):
         return None
     marker = next(
@@ -489,10 +497,23 @@ def _host_from_tools(tools: object) -> str | None:
         ),
         None,
     )
-    if not isinstance(marker, Mapping):
-        return None
-    host = marker.get("host")
-    return str(host).strip().lower() if isinstance(host, str) else None
+    return marker if isinstance(marker, Mapping) else None
+
+
+def _resource_manifest_digest_from_facts(facts: object) -> str:
+    if not isinstance(facts, Mapping):
+        raise RuntimeIdentityConflict("Pi resource manifest correlation is incomplete")
+    resources = facts.get("resources")
+    if not isinstance(resources, Mapping):
+        raise RuntimeIdentityConflict("Pi resource manifest correlation is incomplete")
+    digest = resources.get("manifestDigest")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        raise RuntimeIdentityConflict("Pi resource manifest correlation is invalid")
+    return digest
 
 
 def _tools_without_marker(tools: object) -> tuple[dict[str, Any], ...]:
@@ -1844,14 +1865,24 @@ class PiRuntimeProvider:
         if command_turn is None:
             raise RuntimeIdentityConflict("Pi turn command is not durably known")
         persisted_host = _host_from_tools(command_turn.get("tools"))
-        if persisted_host is not None and persisted_host != session_host:
+        if session_host == "coding-agent" and persisted_host != session_host:
             raise RuntimeIdentityConflict("Pi session host correlation conflict")
         if session_host == "coding-agent":
-            _adapter_marker(
+            current_marker = _adapter_marker(
                 session,
                 session_host,
                 trusted_platform_root=self._trusted_platform_root,
             )
+            current_digest = _resource_manifest_digest_from_facts(
+                current_marker.get(_PI_RUNTIME_ADAPTER_FACTS_KEY)
+            )
+            durable_digest = _resource_manifest_digest_from_facts(
+                _adapter_facts_from_tools(command_turn.get("tools"))
+            )
+            if current_digest != durable_digest:
+                raise RuntimeIdentityConflict(
+                    "Pi resource manifest correlation conflict"
+                )
         recovered_turn_id = str(command_turn.get("turn_id") or "").strip()
         recovered_session_id = str(command_turn.get("session_id") or "").strip()
         if (
