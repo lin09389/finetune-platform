@@ -26,8 +26,33 @@ RESOURCE_TRUST_ORIGINS = frozenset({"workspace", "platform"})
 MAX_RESOURCE_ENTRIES = 128
 MAX_SINGLE_RESOURCE_BYTES = 8 * 1024
 MAX_TOTAL_RESOURCE_BYTES = 32 * 1024
+MAX_SINGLE_RESOURCE_TOKENS = MAX_SINGLE_RESOURCE_BYTES // 4
+MAX_TOTAL_RESOURCE_TOKENS = MAX_TOTAL_RESOURCE_BYTES // 4
 MAX_CANONICAL_REFERENCE_BYTES = 256
 MAX_PRECEDENCE = 1_000_000
+MAX_RESOURCE_DISCOVERY_DEPTH = 8
+MAX_RESOURCE_DISCOVERY_DIRECTORIES = 512
+
+_WORKSPACE_CONTEXT_PRECEDENCE = 0
+_WORKSPACE_SKILL_PRECEDENCE = 10_000
+_WORKSPACE_TEMPLATE_PRECEDENCE = 20_000
+_WORKSPACE_APPEND_PRECEDENCE = 30_000
+_PLATFORM_CONTEXT_PRECEDENCE = 100
+_PLATFORM_SKILL_PRECEDENCE = 10_100
+_PLATFORM_TEMPLATE_PRECEDENCE = 20_100
+_PLATFORM_APPEND_PRECEDENCE = 30_100
+_SKILL_SOURCE_ALIASES = frozenset(
+    {"skills", "workspace", "project", "/skills/workspace/", "/skills/project/"}
+)
+_RESOURCE_SCAN_SKIP_DIRECTORIES = frozenset(
+    {".git", ".pi", ".agents", ".deepagents", "node_modules", "dist", "build"}
+)
+_PLATFORM_CONTEXT_DIRECTORIES = ("context",)
+_PLATFORM_TEMPLATE_DIRECTORIES = ("prompts", "templates")
+_PLATFORM_APPEND_DIRECTORIES = ("append-prompts", "policies")
+_WORKSPACE_TEMPLATE_DIRECTORIES = ("prompts", "templates")
+_WORKSPACE_APPEND_DIRECTORIES = ("append-prompts", "policies")
+_ROOT_APPEND_REFERENCES = ("append.md", "append-prompt.md", "policy.md")
 
 _RESOURCE_DECLARATION_KEYS = frozenset(
     {"kind", "canonicalReference", "precedence", "trustOrigin"}
@@ -81,7 +106,9 @@ _EXECUTABLE_SUFFIXES = frozenset(
 )
 _CREDENTIAL_SUFFIXES = frozenset({".key", ".p12", ".pem", ".pfx"})
 _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:")
-_SKILL_REFERENCE = re.compile(r"(?:\]\(|(?:href|src)\s*=\s*[\"'])([^)\"']+)", re.IGNORECASE)
+_SKILL_REFERENCE = re.compile(
+    r"(?:\]\(|(?:href|src)\s*=\s*[\"'])([^)\"']+)", re.IGNORECASE
+)
 _CREDENTIAL_CONTENT = re.compile(
     r"^\s*(?:api[_-]?key|authorization|bearer|password|provider[_-]?secret|runtime[_-]?token|secret|token)\s*[:=]",
     re.IGNORECASE | re.MULTILINE,
@@ -128,10 +155,12 @@ def _resource_tuple(value: object) -> object:
 
 
 class ResourceManifest(_StrictModel):
-    schema_version: Literal["platform.resource-manifest.v1"] = Field(alias="schemaVersion")
-    resources: Annotated[tuple[ResourceManifestEntry, ...], BeforeValidator(_resource_tuple)] = Field(
-        default_factory=tuple
+    schema_version: Literal["platform.resource-manifest.v1"] = Field(
+        alias="schemaVersion"
     )
+    resources: Annotated[
+        tuple[ResourceManifestEntry, ...], BeforeValidator(_resource_tuple)
+    ] = Field(default_factory=tuple)
     total_byte_size: int = Field(alias="totalByteSize", ge=0)
     manifest_digest: str = Field(alias="manifestDigest", min_length=64, max_length=64)
 
@@ -186,7 +215,9 @@ class TrustedResourceManifest:
             if (
                 self.manifest.resources
                 and self.platform_root is not None
-                and any(item.trust_origin == "platform" for item in self.manifest.resources)
+                and any(
+                    item.trust_origin == "platform" for item in self.manifest.resources
+                )
             ):
                 value["platformRoot"] = str(self.platform_root)
         return value
@@ -337,12 +368,26 @@ def _read_checked(path: Path, root: Path) -> tuple[bytes, Path]:
             raise OSError
         if len(data) > MAX_SINGLE_RESOURCE_BYTES:
             raise OSError
+        if estimate_resource_tokens(data) > MAX_SINGLE_RESOURCE_TOKENS:
+            raise OSError
         content = data.decode("utf-8", errors="strict")
         if _CREDENTIAL_CONTENT.search(content):
             raise _safe_error()
         return data, resolved
     except (OSError, UnicodeError, RuntimeError, ValueError) as exc:
         raise _safe_error() from exc
+
+
+def estimate_resource_tokens(data: bytes) -> int:
+    """Return a deterministic conservative token-budget estimate.
+
+    The runtime intentionally does not add a tokenizer dependency to the
+    control plane. Four UTF-8 bytes per token is a stable lower-bound estimate
+    used only as an admission cap; the byte limits remain the authoritative
+    wire safety bound.
+    """
+
+    return max(1, (len(data) + 3) // 4)
 
 
 def _validate_skill_references(content: str, skill_path: Path, root: Path) -> None:
@@ -358,6 +403,267 @@ def _validate_skill_references(content: str, skill_path: Path, root: Path) -> No
         candidate = (skill_path.parent / Path(reference)).resolve()
         if not _inside(candidate, root):
             raise _safe_error()
+
+
+def _relative_reference(root: Path, path: Path) -> str:
+    try:
+        reference = path.relative_to(root).as_posix()
+    except ValueError as exc:
+        raise _safe_error() from exc
+    return _canonical_reference(reference)
+
+
+def _visible_directory(path: Path) -> bool:
+    return (
+        path.name not in _RESOURCE_SCAN_SKIP_DIRECTORIES
+        and not path.name.startswith(".")
+    )
+
+
+def _iter_workspace_agents(root: Path) -> tuple[tuple[str, int], ...]:
+    """Find only explicitly named AGENTS.md files in the Workspace tree.
+
+    This is a narrow hierarchy walk, not a default-directory/resource scan:
+    hidden and generated directories are skipped, symlink/reparse entries are
+    never followed, and both depth and directory count are bounded.
+    """
+
+    found: list[tuple[str, int]] = []
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    visited = 0
+    while stack:
+        current, depth = stack.pop()
+        visited += 1
+        if visited > MAX_RESOURCE_DISCOVERY_DIRECTORIES:
+            raise _safe_error()
+        try:
+            children = sorted(
+                current.iterdir(),
+                key=lambda child: child.name.encode("utf-8", errors="surrogatepass"),
+                reverse=True,
+            )
+        except (OSError, UnicodeError) as exc:
+            raise _safe_error() from exc
+        for child in children:
+            try:
+                if child.is_symlink():
+                    continue
+                if child.is_file() and child.name == "AGENTS.md":
+                    found.append((_relative_reference(root, child), depth))
+                elif (
+                    depth < MAX_RESOURCE_DISCOVERY_DEPTH
+                    and child.is_dir()
+                    and _visible_directory(child)
+                ):
+                    stack.append((child, depth + 1))
+            except OSError as exc:
+                raise _safe_error() from exc
+    return tuple(sorted(found, key=lambda item: (item[1], item[0].encode("utf-8"))))
+
+
+def _iter_direct_files(
+    root: Path, directories: Sequence[str], *, suffix: str = ".md"
+) -> tuple[str, ...]:
+    references: list[str] = []
+    for directory in directories:
+        candidate_dir = root / directory
+        try:
+            if not candidate_dir.exists():
+                continue
+            if candidate_dir.is_symlink() or not candidate_dir.is_dir():
+                raise _safe_error()
+            children = sorted(
+                candidate_dir.iterdir(),
+                key=lambda child: child.name.encode("utf-8", errors="surrogatepass"),
+            )
+        except (OSError, UnicodeError) as exc:
+            raise _safe_error() from exc
+        for child in children:
+            try:
+                if child.is_symlink():
+                    raise _safe_error()
+                if child.is_file() and child.suffix.lower() == suffix:
+                    references.append(_relative_reference(root, child))
+            except OSError as exc:
+                raise _safe_error() from exc
+    return tuple(references)
+
+
+def _iter_skill_files(root: Path, directory: str = "skills") -> tuple[str, ...]:
+    source = root / directory
+    try:
+        if not source.exists():
+            return ()
+        if source.is_symlink() or not source.is_dir():
+            raise _safe_error()
+        children = sorted(
+            source.iterdir(),
+            key=lambda child: child.name.encode("utf-8", errors="surrogatepass"),
+        )
+    except (OSError, UnicodeError) as exc:
+        raise _safe_error() from exc
+    references: list[str] = []
+    for child in children:
+        try:
+            if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+                continue
+            skill_file = child / "SKILL.md"
+            if skill_file.is_symlink():
+                raise _safe_error()
+            if skill_file.is_file():
+                references.append(_relative_reference(root, skill_file))
+        except OSError as exc:
+            raise _safe_error() from exc
+    return tuple(references)
+
+
+def _declaration(
+    kind: str, reference: str, precedence: int, trust_origin: str
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "canonicalReference": reference,
+        "precedence": precedence,
+        "trustOrigin": trust_origin,
+    }
+
+
+def _append_declarations(
+    declarations: list[dict[str, Any]],
+    *,
+    root: Path,
+    trust_origin: str,
+    context_precedence: int,
+    skill_precedence: int,
+    template_precedence: int,
+    append_precedence: int,
+    context_directories: Sequence[str],
+    template_directories: Sequence[str],
+    append_directories: Sequence[str],
+    include_workspace_hierarchy: bool,
+) -> None:
+    if include_workspace_hierarchy:
+        for reference, depth in _iter_workspace_agents(root):
+            declarations.append(
+                _declaration(
+                    "context", reference, context_precedence + depth, trust_origin
+                )
+            )
+    else:
+        root_agents = root / "AGENTS.md"
+        if root_agents.exists():
+            declarations.append(
+                _declaration("context", "AGENTS.md", context_precedence, trust_origin)
+            )
+        for reference in _iter_direct_files(root, context_directories):
+            declarations.append(
+                _declaration("context", reference, context_precedence + 1, trust_origin)
+            )
+    for reference in _iter_skill_files(root):
+        declarations.append(
+            _declaration("skill", reference, skill_precedence, trust_origin)
+        )
+    for reference in _iter_direct_files(root, template_directories):
+        declarations.append(
+            _declaration("template", reference, template_precedence, trust_origin)
+        )
+    root_append = {
+        reference
+        for reference in _ROOT_APPEND_REFERENCES
+        if (root / reference).is_file() and not (root / reference).is_symlink()
+    }
+    for reference in sorted(root_append, key=lambda value: value.encode("utf-8")):
+        declarations.append(
+            _declaration("append_prompt", reference, append_precedence, trust_origin)
+        )
+    for reference in _iter_direct_files(root, append_directories):
+        declarations.append(
+            _declaration("append_prompt", reference, append_precedence, trust_origin)
+        )
+
+
+def _enabled_workspace_skill_source(metadata: Mapping[str, Any]) -> bool:
+    value = metadata.get("enabled_skill_sources")
+    if value is None:
+        return True
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
+        raise _safe_error()
+    normalized = [str(item).strip() for item in value if str(item).strip()]
+    if any(item not in _SKILL_SOURCE_ALIASES for item in normalized):
+        raise _safe_error()
+    return bool(normalized)
+
+
+def select_resource_declarations(
+    session: Mapping[str, Any],
+    *,
+    platform_root: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Select bounded resource declarations from server-owned policy.
+
+    Workspace discovery is limited to the named AGENTS hierarchy and explicit
+    `skills`, `prompts`/`templates`, and append-policy directories. Platform
+    discovery occurs only under the process-owned `platform_root` and the
+    same fixed names. No caller path or arbitrary default directory is used.
+    """
+
+    workspace_root = _workspace_root(session)
+    metadata = _mapping(session.get("metadata")) or {}
+    declarations: list[dict[str, Any]] = []
+    _append_declarations(
+        declarations,
+        root=workspace_root,
+        trust_origin="workspace",
+        context_precedence=_WORKSPACE_CONTEXT_PRECEDENCE,
+        skill_precedence=_WORKSPACE_SKILL_PRECEDENCE,
+        template_precedence=_WORKSPACE_TEMPLATE_PRECEDENCE,
+        append_precedence=_WORKSPACE_APPEND_PRECEDENCE,
+        context_directories=(),
+        template_directories=_WORKSPACE_TEMPLATE_DIRECTORIES,
+        append_directories=_WORKSPACE_APPEND_DIRECTORIES,
+        include_workspace_hierarchy=True,
+    )
+    if not _enabled_workspace_skill_source(metadata):
+        declarations = [item for item in declarations if item["kind"] != "skill"]
+
+    if platform_root is not None:
+        platform = _root(platform_root)
+        _append_declarations(
+            declarations,
+            root=platform,
+            trust_origin="platform",
+            context_precedence=_PLATFORM_CONTEXT_PRECEDENCE,
+            skill_precedence=_PLATFORM_SKILL_PRECEDENCE,
+            template_precedence=_PLATFORM_TEMPLATE_PRECEDENCE,
+            append_precedence=_PLATFORM_APPEND_PRECEDENCE,
+            context_directories=_PLATFORM_CONTEXT_DIRECTORIES,
+            template_directories=_PLATFORM_TEMPLATE_DIRECTORIES,
+            append_directories=_PLATFORM_APPEND_DIRECTORIES,
+            include_workspace_hierarchy=False,
+        )
+    if len(declarations) > MAX_RESOURCE_ENTRIES:
+        raise _safe_error()
+    return tuple(
+        sorted(
+            declarations,
+            key=lambda item: (
+                item["precedence"],
+                item["trustOrigin"],
+                item["kind"],
+                str(item["canonicalReference"]).encode("utf-8"),
+            ),
+        )
+    )
+
+
+def default_platform_resource_root() -> Path | None:
+    """Return the fixed, code-owned platform resource root when installed."""
+
+    candidate = Path(__file__).resolve().parent / "resources"
+    try:
+        return candidate if candidate.is_dir() and not candidate.is_symlink() else None
+    except OSError:
+        return None
 
 
 def _declared_resources(
@@ -406,6 +712,7 @@ def build_trusted_resource_manifest(
         seen: set[tuple[str, str]] = set()
         entries: list[ResourceManifestEntry] = []
         total_size = 0
+        total_tokens = 0
         for raw in raw_resources:
             kind = raw["kind"]
             origin = raw["trustOrigin"]
@@ -416,7 +723,11 @@ def build_trusted_resource_manifest(
             reference = _canonical_reference(raw["canonicalReference"])
             _check_reference_policy(reference)
             precedence = raw["precedence"]
-            if not isinstance(precedence, int) or isinstance(precedence, bool) or not 0 <= precedence <= MAX_PRECEDENCE:
+            if (
+                not isinstance(precedence, int)
+                or isinstance(precedence, bool)
+                or not 0 <= precedence <= MAX_PRECEDENCE
+            ):
                 raise _safe_error()
             if origin == "platform" and platform_root_path is None:
                 raise _safe_error()
@@ -437,6 +748,9 @@ def build_trusted_resource_manifest(
                 _validate_skill_references(data.decode("utf-8"), resolved, root)
             total_size += len(data)
             if total_size > MAX_TOTAL_RESOURCE_BYTES:
+                raise _safe_error()
+            total_tokens += estimate_resource_tokens(data)
+            if total_tokens > MAX_TOTAL_RESOURCE_TOKENS:
                 raise _safe_error()
             entries.append(
                 ResourceManifestEntry(
@@ -482,6 +796,8 @@ __all__ = [
     "MAX_RESOURCE_ENTRIES",
     "MAX_SINGLE_RESOURCE_BYTES",
     "MAX_TOTAL_RESOURCE_BYTES",
+    "MAX_SINGLE_RESOURCE_TOKENS",
+    "MAX_TOTAL_RESOURCE_TOKENS",
     "MAX_CANONICAL_REFERENCE_BYTES",
     "RESOURCE_KINDS",
     "RESOURCE_MANIFEST_SCHEMA_VERSION",
@@ -492,4 +808,7 @@ __all__ = [
     "TrustedResourceManifest",
     "build_trusted_resource_manifest",
     "compute_manifest_digest",
+    "default_platform_resource_root",
+    "estimate_resource_tokens",
+    "select_resource_declarations",
 ]

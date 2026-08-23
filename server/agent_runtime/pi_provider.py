@@ -76,6 +76,7 @@ from .resource_manifest import (
     ResourceManifestError,
     TrustedResourceManifest,
     build_trusted_resource_manifest,
+    default_platform_resource_root,
 )
 from .tool_bridge import PI_MUTATING_TOOL_NAMES, PiToolApprovalRequired, PiToolBridge
 from .worker_registry import WorkerNotReadyError, WorkerRegistry
@@ -607,7 +608,11 @@ class PiRuntimeProvider:
         self._event_broadcast = event_broadcast
         # This is process construction authority only.  It is intentionally
         # never read from persisted session metadata or caller payloads.
-        self._trusted_platform_root = trusted_platform_root
+        self._trusted_platform_root = (
+            trusted_platform_root
+            if trusted_platform_root is not None
+            else default_platform_resource_root()
+        )
         self._interventions = PiInterventionService(
             repository,
             max_pending=max_pending_queue_entries,
