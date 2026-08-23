@@ -925,6 +925,23 @@ def test_blocked_native_grep_factory_fails_inside_and_outside_the_adapter(
     }
 
 
+def test_standard_checker_blocks_grep_factory_in_sdk_probe(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "electron/pi-runtime/sdk-probe.ts",
+        "const grep = sdk.createGrepToolDefinition('/workspace', {});\n",
+    )
+
+    assert main(["--root", str(root)]) == 1
+    report = capsys.readouterr().out
+    assert "PI007" in report
+    assert "sdk-probe.ts" in report
+    assert "blocked native grep factory" in report
+
+
 def test_native_tool_mapping_divergence_fails(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _write(

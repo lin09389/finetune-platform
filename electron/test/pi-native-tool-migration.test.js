@@ -701,3 +701,19 @@ test('native bash preserves Gateway approval and nonzero failures, and aborts be
     ['bash-call-approval', 'bash-call-failure'],
   );
 });
+
+test('workspace.grep remains projection-driven and is never emitted by the native adapter', async () => {
+  const harness = nativeHarness({
+    canonicalTools: ['workspace.grep'],
+    handlers: {
+      'workspace.grep': () => ({ matches: [], count: 0 }),
+    },
+  });
+  const nativeDefinitions = await harness.definitions();
+  assert.equal(nativeDefinitions.get('workspace.grep'), undefined);
+  assert.deepEqual(
+    harness.operations.getToolDefinitions().map((definition) => definition.name),
+    ['workspace.grep'],
+    'the canonical grep definition must remain projection-driven',
+  );
+});
