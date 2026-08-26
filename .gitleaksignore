@@ -1,0 +1,21 @@
+# gitleaks ignore list
+#
+# Third-party code and local tool caches - gitignored, contain no project
+# credentials:
+# - .venv / node_modules: vendor-published packages. chromadb ships its public
+#   PostHog telemetry key (phc_...), google-auth defines PEM marker constants;
+#   both are upstream open-source code, not secrets.
+# - .mypy_cache / .ruff_cache / .pytest_cache: regenerable caches embedding
+#   fingerprints of committed test fixtures (e.g. `test_api_key_12345`).
+# - storybook-static: build artifact of the above sources.
+.venv/**
+**/.venv/**
+node_modules/**
+**/node_modules/**
+.mypy_cache/**
+**/.mypy_cache/**
+.ruff_cache/**
+**/.ruff_cache/**
+.pytest_cache/**
+**/.pytest_cache/**
+client/storybook-static/**

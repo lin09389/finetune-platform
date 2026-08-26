@@ -8,6 +8,7 @@ __pycache__/
 venv/
 env/
 .venv/
+.venv-ci/
 
 # Build outputs
 dist/
@@ -140,6 +141,10 @@ server/create
 # Local runtime / IDE temp dirs (not project files)
 terminals/
 .workbuddy/
+.workbuddy-ai/
 .zcode/
 client/*.timestamp-*.mjs
 .vibe-materials/
+
+# Local external reference clones (not project source)
+pi/
