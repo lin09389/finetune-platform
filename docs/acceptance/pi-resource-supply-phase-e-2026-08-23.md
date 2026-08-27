@@ -145,3 +145,55 @@ audited and left untouched. No dependency or lockfile facts changed.
 Phase D remains **PARTIAL** at the native `grep` seam blocker. Task 16D remains
 **WAIVED / DEFERRED — NOT PASS**. Phase F memory, Phase G headless, and later
 phases were not entered.
+
+## Environment repair and re-verification — 2026-08-27
+
+The first independent Phase E desktop run in this acceptance environment
+reported **154 passed, 1 failed, 1 skipped**. The only failure was
+`product Electron baseline loads root Pi 0.83.0 in a real utility process`:
+the locked Electron package metadata was present, but
+`node_modules/electron/dist/electron.exe` was absent. This was an environment
+artifact failure, not a Phase E source or protocol failure.
+
+The worktree was `C:\Users\JHJ\Desktop\finetune-platform\.worktrees\pi-convergence-e`
+on `codex/pi-runtime-convergence-phase-e` at `39273ee7b0440914b17640cdde6a9440cba34c19`.
+Pre-repair checks confirmed `package.json` and `package-lock.json` still pin
+`electron` to **39.1.0**; `node_modules/electron/package.json` and
+`dist/version` also reported **39.1.0**, while `dist/electron.exe` was missing.
+The matching official cache artifact already existed at
+`C:\Users\JHJ\AppData\Local\electron\Cache\electron-v39.1.0-win32-x64.zip`.
+
+The only repair command was:
+
+```text
+node .\node_modules\electron\install.js
+```
+
+This used the existing official Electron package installer and its matching
+local cache. No dependency installation, `npm ci`, dependency upgrade,
+lockfile edit, registry/mirror override, TLS/checksum bypass, junction removal,
+or user-data cleanup was performed. The worktree `node_modules` junction to
+the main checkout was preserved.
+
+Post-repair, `node_modules/electron/dist/electron.exe` existed and direct
+version probing returned **v39.1.0**. The focused command
+`node --test electron/test/pi-utility-process-baseline.test.js` passed **1,
+failed 0, skipped 0**. Its real utility-process probe reported Pi and Pi AI
+**0.83.0**, embedded Node **22.21.1**, embedded Electron **39.1.0**, a
+successful no-tool Agent turn, and utility exit code 0.
+
+The complete re-verification command was:
+
+```text
+npm run test:desktop
+```
+
+The pre-test `npm run build:pi-runtime` passed, and the desktop suite reported
+**156 tests: 155 passed, 0 failed, 1 skipped**. The one skip remains the
+historical isolated Spike test because its separate
+`experiments/pi-runtime-spike/node_modules` does not contain the pinned Pi
+packages; it is unrelated to this Electron binary repair. The final state has
+no production-code, package, or lockfile changes; this section is the sole
+tracked acceptance-record change. Task 16D remains **WAIVED / DEFERRED — NOT
+PASS**, the Phase D native `grep` SDK-seam blocker is unchanged, and Phase F/G
+were not entered.
