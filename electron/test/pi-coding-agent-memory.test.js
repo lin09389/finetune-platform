@@ -127,3 +127,23 @@ test('native compaction does not receive or persist raw retrieved memory', async
     assert.ok(!JSON.stringify(sent).includes('MEMORY_SENTINEL'));
   } finally { await host.close(); }
 });
+
+test('active-turn overflow compaction excludes memory then restores it for native retry', async () => {
+  const harness = nativeHostHarness(MODEL, n => n === 3
+    ? { error: 'maximum context length exceeded' }
+    : { text: 'ordinary response or summary' });
+  const sent = [];
+  const host = new CodingAgentHost(f => sent.push(f), () => {}, harness.options);
+  try {
+    await host.start(start('t1'));
+    await host.start(start('t2', memory('t2'), 'context '.repeat(2000)));
+    await host.start(start('t3'));
+    assert.ok(harness.requests.length >= 5, 'overflow must drive real compaction and a continuation request');
+    const afterOverflow = harness.requests.slice(3);
+    assert.ok(!JSON.stringify(afterOverflow[0].context).includes('MEMORY_SENTINEL'), 'summary must exclude current-turn memory');
+    assert.ok(JSON.stringify(afterOverflow.at(-1).context).includes('MEMORY_SENTINEL'), 'continuation must use the same frozen memory');
+    assert.ok(host.getSessionManager().getEntries().some(e => e.type === 'compaction'));
+    assert.ok(!JSON.stringify(host.getSessionManager().getEntries()).includes('MEMORY_SENTINEL'));
+    assert.ok(!JSON.stringify(sent).includes('MEMORY_SENTINEL'));
+  } finally { await host.close(); }
+});
