@@ -7,7 +7,7 @@
 .pipeline,
 .panel {
   background: var(--bg-secondary, #fff);
-  border: 1px solid var(--border-color, #e5e7eb);
+  border: 1px solid var(--border-color);
   border-radius: 12px;
 }
 
@@ -58,11 +58,11 @@
 
 .releaseRow:hover,
 .selectedRow {
-  background: color-mix(in srgb, var(--accent-primary, #4f46e5) 7%, transparent);
+  background: color-mix(in srgb, var(--accent-primary) 7%, transparent);
 }
 
 .selectedRow {
-  box-shadow: inset 3px 0 var(--accent-primary, #4f46e5);
+  box-shadow: inset 3px 0 var(--accent-primary);
 }
 
 .empty {
@@ -79,7 +79,7 @@
 
 .metricTable {
   margin-top: 12px;
-  border-top: 1px solid var(--border-color, #e5e7eb);
+  border-top: 1px solid var(--border-color);
 }
 
 .metricTable > div {
@@ -87,11 +87,11 @@
   grid-template-columns: 1fr 140px;
   gap: 16px;
   padding: 11px 0;
-  border-bottom: 1px solid var(--border-color, #e5e7eb);
+  border-bottom: 1px solid var(--border-color);
 }
 
 .metricTable span {
-  color: var(--text-secondary, #6b7280);
+  color: var(--text-secondary);
 }
 
 .metricTable strong {
@@ -112,10 +112,10 @@
 
 .codePane {
   position: relative;
-  border: 1px solid var(--border-color, #e5e7eb);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   overflow: hidden;
-  background: color-mix(in srgb, var(--bg-primary, #fafafa) 92%, #fff);
+  background: color-mix(in srgb, var(--bg-primary) 92%, #fff);
 }
 
 .codePane button {

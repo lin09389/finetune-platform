@@ -261,7 +261,7 @@
   align-items: center;
   justify-content: center;
   position: relative;
-  background: #eff6ff;
+  background: color-mix(in srgb, var(--accent-primary) 10%, var(--bg-secondary));
 }
 
 .pulseRing::after {
@@ -269,7 +269,7 @@
   position: absolute;
   inset: -4px;
   border-radius: 50%;
-  border: 1px solid rgba(59, 130, 246, 0.1);
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 10%, transparent);
   animation: pulseRingAnim 3s ease-in-out infinite;
 }
 
@@ -394,7 +394,7 @@
 
 /* ── Terminal ── */
 .terminalContainer {
-  background: #1e293b;
+  background: var(--terminal-bg);
   border-radius: 10px;
   display: flex;
   flex-direction: column;
@@ -406,11 +406,11 @@
 
 .terminalHeader {
   padding: 9px 14px;
-  background: #334155;
+  background: var(--terminal-toolbar-bg);
   border-bottom: 1px solid var(--border-subtle);
   font-size: 10px;
   font-family: var(--font-mono, monospace);
-  color: #94a3b8;
+  color: var(--terminal-muted);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -445,7 +445,7 @@
 }
 
 .logLine {
-  color: #cbd5e1;
+  color: var(--terminal-fg);
   padding: 1px 0;
   white-space: pre-wrap;
   word-break: break-all;
@@ -457,9 +457,9 @@
 
 /* Terminal syntax highlight tokens */
 .tokenMetric { color: var(--accent-primary); }
-.tokenError { color: var(--error); }
-.tokenWarn { color: #f59e0b; }
-.tokenState { color: #8b5cf6; }
+.tokenError { color: var(--terminal-error); }
+.tokenWarn { color: var(--terminal-warning); }
+.tokenState { color: color-mix(in srgb, var(--accent-primary) 45%, var(--terminal-fg)); }
 .tokenTime { color: var(--text-secondary); }
 
 /* ── Snapshot Library ── */
@@ -501,7 +501,7 @@
 
 .snapshotCard:hover {
   border-color: var(--accent-primary);
-  background: #eff6ff;
+  background: color-mix(in srgb, var(--accent-primary) 8%, var(--bg-primary));
 }
 
 .snapshotStep {

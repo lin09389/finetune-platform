@@ -359,24 +359,24 @@
 @media (prefers-contrast: more) {
   :root,
   .light-theme {
-    --text-secondary: #4b4a45;
-    --text-tertiary: #4b4a45;
-    --border-color: #7a776c;
-    --border-hover: #5f5c53;
-    --focus-ring-color: #7a3418;
-    --accent-primary: #7a3418;
-    --success: #3f4a2e;
-    --warning: #6b4d06;
+    --text-secondary: #45423b;
+    --text-tertiary: #45423b;
+    --border-color: #7a7466;
+    --border-hover: #5c584e;
+    --focus-ring-color: #8a3524;
+    --accent-primary: #8a3524;
+    --success: #2e5442;
+    --warning: #6b5a0e;
   }
   .dark-theme {
-    --text-secondary: #ded9c9;
-    --text-tertiary: #d5d1c1;
-    --border-color: #7c7970;
-    --border-hover: #a5a29a;
-    --focus-ring-color: #ffc4a3;
-    --accent-primary: #ffb192;
-    --success: #a9d380;
-    --warning: #ffcc55;
+    --text-secondary: #e3ded1;
+    --text-tertiary: #d8d3c4;
+    --border-color: #837e71;
+    --border-hover: #a8a295;
+    --focus-ring-color: #ffab96;
+    --accent-primary: #ffab96;
+    --success: #9ed3ba;
+    --warning: #ffd966;
   }
   *:focus-visible {
     outline: 3px solid var(--focus-ring-color) !important;

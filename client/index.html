@@ -4,8 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="Finetune Platform — 企业级大模型微调平台，支持 LoRA/QLoRA 微调、模型管理、数据集处理、实时监控、推理服务与 Agent 会话，专为消费级显卡优化。" />
-    <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f7f5f0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1e1e1c" media="(prefers-color-scheme: dark)" />
     <title>Finetune Platform - 大模型微调平台</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -36,31 +36,31 @@
         display: flex; flex-direction: column;
         align-items: center; justify-content: center;
         gap: 24px; height: 100vh;
-        background: #faf9f5; color: #3d3929;
+        background: #f7f5f0; color: #2c2c2c;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
       }
       .ft-skeleton__logo {
-        width: 64px; height: 64px; border-radius: 16px;
-        background: #b35433; color: #ffffff;
+        width: 64px; height: 64px; border-radius: 12px;
+        background: #c45c48; color: #ffffff;
         display: flex; align-items: center; justify-content: center;
         font-size: 24px; font-weight: 800; box-shadow: 0 1px 3px rgba(0,0,0,.1);
         animation: ft-sk-pulse 2s ease-in-out infinite;
       }
       .ft-skeleton__title { font-size: 20px; font-weight: 700; letter-spacing: .02em; margin: 0; }
-      .ft-skeleton__sub { font-size: 14px; color: #6e6d68; margin: 8px 0 0; text-align: center; }
+      .ft-skeleton__sub { font-size: 14px; color: #5c584e; margin: 8px 0 0; text-align: center; }
       @keyframes ft-sk-pulse { 0%,100%{opacity:.8} 50%{opacity:1} }
       @media (prefers-color-scheme: dark) {
-        .ft-skeleton { background: #262624; color: #f1f1ef; }
-        .ft-skeleton__logo { background: #d97757; }
-        .ft-skeleton__sub { color: #b7b5a9; }
+        .ft-skeleton { background: #1e1e1c; color: #ece8df; }
+        .ft-skeleton__logo { background: #e07a65; }
+        .ft-skeleton__sub { color: #b5b0a4; }
       }
       /* 防闪脚本预挂的主题类优先于系统偏好（存储偏好与系统不一致时以存储为准） */
-      .dark-theme .ft-skeleton { background: #262624; color: #f1f1ef; }
-      .dark-theme .ft-skeleton__logo { background: #d97757; }
-      .dark-theme .ft-skeleton__sub { color: #b7b5a9; }
-      .light-theme .ft-skeleton { background: #faf9f5; color: #3d3929; }
-      .light-theme .ft-skeleton__logo { background: #b35433; }
-      .light-theme .ft-skeleton__sub { color: #6e6d68; }
+      .dark-theme .ft-skeleton { background: #1e1e1c; color: #ece8df; }
+      .dark-theme .ft-skeleton__logo { background: #e07a65; }
+      .dark-theme .ft-skeleton__sub { color: #b5b0a4; }
+      .light-theme .ft-skeleton { background: #f7f5f0; color: #2c2c2c; }
+      .light-theme .ft-skeleton__logo { background: #c45c48; }
+      .light-theme .ft-skeleton__sub { color: #5c584e; }
     </style>
   </head>
   <body>

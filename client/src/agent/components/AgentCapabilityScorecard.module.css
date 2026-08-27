@@ -142,7 +142,7 @@
 }
 
 .enabledDot {
-  background: var(--color-success, #3f7652);
+  background: var(--success);
 }
 
 .disabledDot {
@@ -151,10 +151,10 @@
 
 .error {
   padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--color-error, #a33c32) 35%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
   border-radius: calc(var(--radius) - 2px);
-  color: var(--color-error, #a33c32);
-  background: color-mix(in srgb, var(--color-error, #a33c32) 8%, transparent);
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 8%, transparent);
   font-size: 11px;
   line-height: 1.45;
 }

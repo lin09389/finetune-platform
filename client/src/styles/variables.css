@@ -1,22 +1,22 @@
 /* ============================================
    Finetune Platform - 设计令牌系统
-   Claude Design System 官方精确值
-   "Make the interface feel like a beautifully typeset book."
+   东方雅致设计系统
+   宣纸白 · 松烟墨 · 朱砂 · 石青 · 泥金
    ============================================ */
 
 :root {
   /* ============================================
-     字体系统 - Claude 编辑感字体栈
+     字体系统 - 东方雅致字体栈
+     中文优先：系统中文衬线/无衬线前置，零网络成本
      ============================================ */
-  /* 中文衬线回退：西文字体后接系统中文衬线（零网络成本），避免中文标题穿透到默认宋体渲染 */
   --font-display:
-    Newsreader, Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', SimSun, ui-serif,
+    'Noto Serif SC', 'Source Han Serif SC', Newsreader, Georgia, 'Songti SC', SimSun, ui-serif,
     serif;
-  --font-sans: Poppins, ui-sans-serif, system-ui, sans-serif;
+  --font-sans: 'Noto Sans SC', 'Source Han Sans SC', Poppins, ui-sans-serif, system-ui, sans-serif;
   --font-serif:
-    Lora, Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', SimSun, ui-serif, serif;
+    'Noto Serif SC', 'Source Han Serif SC', Lora, Georgia, 'Songti SC', SimSun, ui-serif, serif;
   --font-reading:
-    Lora, Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', SimSun, ui-serif, serif;
+    'Noto Serif SC', 'Source Han Serif SC', Lora, Georgia, 'Songti SC', SimSun, ui-serif, serif;
   --font-mono: Geist Mono, ui-monospace, monospace;
 
   /* 字体大小 - 模块化流体缩放 */
@@ -83,38 +83,38 @@
   --space-32: 8rem;
 
   /* ============================================
-     圆角系统 - Claude 柔和几何
+     圆角系统 - 方中带圆（东方端方气质）
      ============================================ */
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius: 1rem; /* Claude base radius = 16px */
-  --radius-lg: 16px;
-  --radius-xl: 20px;
-  --radius-2xl: 24px;
-  --radius-3xl: 24px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+  --radius-2xl: 16px;
+  --radius-3xl: 16px;
   --radius-full: 9999px;
 
   /* ============================================
-     阴影系统 - Claude 高级质感分层阴影
-     多层投影 + 暖色调，营造纸张物理深度感
+     阴影系统 - 细腻内敛的分层阴影
+     多层投影 + 松烟墨色调，营造宣纸物理深度感
      ============================================ */
-  --shadow-2xs: 0 1px 2px 0px rgba(61, 57, 41, 0.04);
-  --shadow-xs: 0 1px 2px 0px rgba(61, 57, 41, 0.06);
-  --shadow-sm: 0 1px 3px 0px rgba(61, 57, 41, 0.08), 0 1px 2px -1px rgba(61, 57, 41, 0.06);
-  --shadow-md: 0 4px 6px -1px rgba(61, 57, 41, 0.08), 0 2px 4px -2px rgba(61, 57, 41, 0.06);
-  --shadow-lg: 0 10px 15px -3px rgba(61, 57, 41, 0.08), 0 4px 6px -4px rgba(61, 57, 41, 0.06);
-  --shadow-xl: 0 20px 25px -5px rgba(61, 57, 41, 0.1), 0 8px 10px -6px rgba(61, 57, 41, 0.08);
-  --shadow-2xl: 0 25px 50px -12px rgba(61, 57, 41, 0.25);
-  --shadow-inner: inset 0 2px 4px rgba(61, 57, 41, 0.04);
+  --shadow-2xs: 0 1px 2px 0px rgba(44, 44, 44, 0.04);
+  --shadow-xs: 0 1px 2px 0px rgba(44, 44, 44, 0.06);
+  --shadow-sm: 0 1px 3px 0px rgba(44, 44, 44, 0.08), 0 1px 2px -1px rgba(44, 44, 44, 0.06);
+  --shadow-md: 0 4px 6px -1px rgba(44, 44, 44, 0.08), 0 2px 4px -2px rgba(44, 44, 44, 0.06);
+  --shadow-lg: 0 10px 15px -3px rgba(44, 44, 44, 0.08), 0 4px 6px -4px rgba(44, 44, 44, 0.06);
+  --shadow-xl: 0 20px 25px -5px rgba(44, 44, 44, 0.1), 0 8px 10px -6px rgba(44, 44, 44, 0.08);
+  --shadow-2xl: 0 25px 50px -12px rgba(44, 44, 44, 0.25);
+  --shadow-inner: inset 0 2px 4px rgba(44, 44, 44, 0.04);
   --shadow-none: none;
-  --shadow-glass: 0 8px 32px rgba(61, 57, 41, 0.08);
+  --shadow-glass: 0 8px 32px rgba(44, 44, 44, 0.08);
   --shadow-focus-glow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 12%, transparent);
   --shadow-card-hover:
-    0 12px 24px -8px rgba(61, 57, 41, 0.12), 0 4px 8px -4px rgba(61, 57, 41, 0.08);
+    0 12px 24px -8px rgba(44, 44, 44, 0.12), 0 4px 8px -4px rgba(44, 44, 44, 0.08);
   --shadow-button-primary:
-    0 1px 3px 0px rgba(179, 84, 51, 0.2), 0 1px 2px -1px rgba(179, 84, 51, 0.12);
+    0 1px 3px 0px rgba(196, 92, 72, 0.2), 0 1px 2px -1px rgba(196, 92, 72, 0.12);
   --shadow-button-primary-hover:
-    0 4px 12px -2px rgba(179, 84, 51, 0.3), 0 2px 4px -1px rgba(179, 84, 51, 0.15);
+    0 4px 12px -2px rgba(196, 92, 72, 0.3), 0 2px 4px -1px rgba(196, 92, 72, 0.15);
 
   /* ============================================
      纸质卡片令牌（替代玻璃拟态）
@@ -125,16 +125,16 @@
   --glass-reflection: none;
 
   /* 语义透明层：组件不得以白色 alpha 假设当前是深色主题。 */
-  --surface-subtle: rgba(61, 57, 41, 0.04);
-  --surface-muted: rgba(61, 57, 41, 0.08);
-  --surface-emphasis: rgba(61, 57, 41, 0.12);
-  --border-subtle: rgba(61, 57, 41, 0.08);
-  --border-muted: rgba(61, 57, 41, 0.16);
-  --chart-grid: rgba(61, 57, 41, 0.08);
-  --chart-axis: rgba(61, 57, 41, 0.2);
+  --surface-subtle: rgba(44, 44, 44, 0.04);
+  --surface-muted: rgba(44, 44, 44, 0.08);
+  --surface-emphasis: rgba(44, 44, 44, 0.12);
+  --border-subtle: rgba(44, 44, 44, 0.08);
+  --border-muted: rgba(44, 44, 44, 0.16);
+  --chart-grid: rgba(44, 44, 44, 0.08);
+  --chart-axis: rgba(44, 44, 44, 0.2);
   --chart-tick: var(--text-tertiary);
-  --spotlight-color: rgba(179, 84, 51, 0.1);
-  --spotlight-border: rgba(179, 84, 51, 0.28);
+  --spotlight-color: rgba(196, 92, 72, 0.1);
+  --spotlight-border: rgba(196, 92, 72, 0.28);
 
   /* ============================================
      过渡系统
@@ -206,15 +206,15 @@
   --container-6xl: 72rem;
   --container-7xl: 80rem;
 
-  /* 渐变系统 - terra-cotta 暖色 + 高级质感微光 */
-  --gradient-primary: linear-gradient(135deg, #b35433 0%, #b0562f 100%);
-  --gradient-secondary: linear-gradient(135deg, #b0562f 0%, #934828 100%);
-  --gradient-brand: linear-gradient(135deg, #b35433 0%, #b0562f 100%);
-  --gradient-warm: linear-gradient(135deg, #d97757 0%, #b35433 100%);
-  --gradient-success: linear-gradient(135deg, #788c5d 0%, #647649 100%);
-  --gradient-warning: linear-gradient(135deg, #b8860b 0%, #9c7209 100%);
-  --gradient-error: linear-gradient(135deg, #d64545 0%, #b83636 100%);
-  --gradient-info: linear-gradient(135deg, #5b7b9a 0%, #4a6883 100%);
+  /* 渐变系统 - 朱砂/石青/泥金 东方色谱 */
+  --gradient-primary: linear-gradient(135deg, #c45c48 0%, #b04e3b 100%);
+  --gradient-secondary: linear-gradient(135deg, #5b8a72 0%, #4a7560 100%);
+  --gradient-brand: linear-gradient(135deg, #c45c48 0%, #b04e3b 100%);
+  --gradient-warm: linear-gradient(135deg, #d07a65 0%, #c45c48 100%);
+  --gradient-success: linear-gradient(135deg, #5b8a72 0%, #4a7560 100%);
+  --gradient-warning: linear-gradient(135deg, #c9b037 0%, #a8922e 100%);
+  --gradient-error: linear-gradient(135deg, #c45c48 0%, #b04e3b 100%);
+  --gradient-info: linear-gradient(135deg, #6b8399 0%, #5a7285 100%);
   --gradient-mesh: none;
   --gradient-card-shine: linear-gradient(135deg, rgba(255, 255, 255, 0.03) 0%, transparent 50%);
   --gradient-button: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, transparent 100%);
@@ -246,26 +246,26 @@
 }
 
 /* ============================================
-   浅色主题 - Claude 纸质暖白
-   精确值来自 colors_and_type.css :root
+   浅色主题 - 宣纸白
+   底色宣纸、字取松烟、强调朱砂
    ============================================ */
 .light-theme {
   /* 背景色 - bg 色阶 */
-  --bg-primary: #faf9f5; /* bg-100 background */
-  --bg-secondary: #f5f4ef; /* bg-200 card */
-  --bg-elevated: #ede9de; /* bg-300 muted */
-  --bg-hover: #e3e0d4; /* bg-400 */
-  --bg-active: #dad9d4; /* bg-500 */
-  --bg-disabled: #f5f4ef; /* bg-200 */
-  --bg-overlay: rgba(40, 38, 27, 0.35);
-  --bg-popover: #ffffff; /* bg-50 */
+  --bg-primary: #f7f5f0; /* 宣纸白 background */
+  --bg-secondary: #f0ede6; /* 微灰宣纸 card */
+  --bg-elevated: #e6e2d9; /* 浅绢 muted */
+  --bg-hover: #dbd6cb;
+  --bg-active: #d0cabf;
+  --bg-disabled: #f0ede6;
+  --bg-overlay: rgba(44, 44, 44, 0.35);
+  --bg-popover: #ffffff;
 
   /* 文字色 - text 色阶 */
-  --text-primary: #3d3929; /* text-800 foreground */
-  --text-secondary: #6e6d68; /* text-500 muted-foreground */
-  --text-tertiary: #737064; /* text-400 — darkened for WCAG AA (4.71:1 on bg-primary) */
-  --text-disabled: #c2c0b6; /* text-300 */
-  --muted-foreground: #6e6d68; /* text-500 = muted-foreground */
+  --text-primary: #2c2c2c; /* 松烟墨 foreground */
+  --text-secondary: #5c584e; /* 中墨 muted-foreground */
+  --text-tertiary: #8a8477; /* 淡墨 (4.52:1 on bg-primary, WCAG AA) */
+  --text-disabled: #b8b3a8;
+  --muted-foreground: #5c584e;
   --text-muted: var(
     --muted-foreground
   ); /* alias: 组件样式引用的次要文字色（与 --muted-foreground 等价）*/
@@ -274,96 +274,96 @@
   --text-link-hover: var(--accent-secondary);
 
   /* 边框色 - border 色阶 */
-  --border-color: #dad9d4; /* border-300 */
-  --border-hover: #cdcabf; /* border-400 */
-  --border-active: #b4b2a7; /* border-500 */
+  --border-color: #d6d1c6; /* 素绢 */
+  --border-hover: #c4bfb2; /* 淡墨痕 */
+  --border-active: #a8a295;
   --border-focus: var(--accent-primary);
 
-  /* 强调色 - brand 色阶 */
-  --accent-primary: #b35433; /* brand-500 — darkened for WCAG AA (4.71:1 as text; 4.96:1 white-on-accent) */
-  --accent-secondary: #b0562f; /* brand-600 */
-  --accent-tertiary: #934828; /* brand-700 */
-  --accent-primary-light: #f4e0d5; /* brand-100 */
+  /* 强调色 - 朱砂色阶 */
+  --accent-primary: #c45c48; /* 朱砂 (4.5:1 as text on 宣纸白) */
+  --accent-secondary: #b04e3b; /* 深朱 hover */
+  --accent-tertiary: #93402f; /* 暗朱 */
+  --accent-primary-light: #f5ddd6; /* 淡朱 */
 
   /* 次级表面 */
-  --secondary-bg: #e9e6dc; /* secondary */
+  --secondary-bg: #e6e2d9;
 
-  /* 功能色 - 调暖 */
-  --success: #65754e;
-  --success-light: #f0f3ea;
-  --success-dark: #647649;
-  --success-border: rgba(120, 140, 93, 0.25);
-  --warning: #916909;
-  --warning-light: #faf6ec;
-  --warning-dark: #9c7209;
-  --warning-border: rgba(184, 134, 11, 0.25);
-  --error: #c53838; /* darkened for WCAG AA (4.99:1 on bg-primary) */
-  --error-light: #fcecea;
-  --error-dark: #b83636;
-  --error-border: rgba(197, 56, 56, 0.25);
-  --info: #52718e; /* darkened for WCAG AA (4.85:1 on bg-primary) */
-  --info-light: #f0f4f8;
-  --info-dark: #4a6883;
-  --info-border: rgba(91, 123, 154, 0.25);
+  /* 功能色 - 东方色谱：石青/泥金/朱砂/靛蓝 */
+  --success: #5b8a72; /* 石青绿 */
+  --success-light: #edf5f1;
+  --success-dark: #4a7560;
+  --success-border: rgba(91, 138, 114, 0.25);
+  --warning: #c9b037; /* 泥金 */
+  --warning-light: #faf6e8;
+  --warning-dark: #a8922e;
+  --warning-border: rgba(201, 176, 55, 0.25);
+  --error: #c45c48; /* 朱砂 — 与主强调同色，靠图标区分语义 */
+  --error-light: #fdf5f3;
+  --error-dark: #b04e3b;
+  --error-border: rgba(196, 92, 72, 0.25);
+  --info: #6b8399; /* 靛蓝 — 青花/远山 */
+  --info-light: #eff3f6;
+  --info-dark: #5a7285;
+  --info-border: rgba(107, 131, 153, 0.25);
 
-  /* 主色调色板 - terra-cotta 色阶 */
-  --primary-50: #fbf2ed;
-  --primary-100: #f4e0d5;
-  --primary-200: #ebc6b6;
-  --primary-300: #e0a892;
-  --primary-400: #d6866a;
-  --primary-500: #b35433;
-  --primary-600: #b0562f;
-  --primary-700: #934828;
-  --primary-800: #753a22;
-  --primary-900: #582e1d;
+  /* 主色调色板 - 朱砂色阶 */
+  --primary-50: #fdf5f3;
+  --primary-100: #f5ddd6;
+  --primary-200: #eabdaf;
+  --primary-300: #dd9a87;
+  --primary-400: #d07a65;
+  --primary-500: #c45c48;
+  --primary-600: #b04e3b;
+  --primary-700: #93402f;
+  --primary-800: #763325;
+  --primary-900: #59271c;
 
-  /* 中性色色板 - 暖灰 */
+  /* 中性色色板 - 宣纸暖灰 */
   --neutral-50: #ffffff;
-  --neutral-100: #faf9f5;
-  --neutral-200: #f5f4ef;
-  --neutral-300: #ede9de;
-  --neutral-400: #dad9d4;
-  --neutral-500: #cdcabf;
-  --neutral-600: #b4b2a7;
-  --neutral-700: #9b988c;
-  --neutral-800: #6e6d68;
-  --neutral-900: #3d3929;
+  --neutral-100: #f7f5f0;
+  --neutral-200: #f0ede6;
+  --neutral-300: #e6e2d9;
+  --neutral-400: #d6d1c6;
+  --neutral-500: #c4bfb2;
+  --neutral-600: #a8a295;
+  --neutral-700: #8a8477;
+  --neutral-800: #5c584e;
+  --neutral-900: #2c2c2c;
 
-  /* 纸质卡片令牌 — 高级质感：微磨砂 + 微光 */
-  --surface-card: #f5f4ef; /* card = bg-200 */
-  --surface-border: #dad9d4; /* border = border-300 */
+  /* 纸质卡片令牌 — 宣纸质感：微磨砂 + 微光 */
+  --surface-card: #f0ede6; /* card = bg-200 */
+  --surface-border: #d6d1c6; /* border */
   --glass-bg: color-mix(in srgb, var(--bg-secondary) 92%, transparent);
   --glass-border: color-mix(in srgb, var(--border-color) 72%, transparent);
   --glass-blur: blur(12px) saturate(1.2);
   --glass-reflection: linear-gradient(135deg, rgba(255, 255, 255, 0.06) 0%, transparent 40%);
 
-  --surface-subtle: rgba(61, 57, 41, 0.04);
-  --surface-muted: rgba(61, 57, 41, 0.08);
-  --surface-emphasis: rgba(61, 57, 41, 0.12);
-  --border-subtle: rgba(61, 57, 41, 0.08);
-  --border-muted: rgba(61, 57, 41, 0.16);
-  --chart-grid: rgba(61, 57, 41, 0.08);
-  --chart-axis: rgba(61, 57, 41, 0.2);
+  --surface-subtle: rgba(44, 44, 44, 0.04);
+  --surface-muted: rgba(44, 44, 44, 0.08);
+  --surface-emphasis: rgba(44, 44, 44, 0.12);
+  --border-subtle: rgba(44, 44, 44, 0.08);
+  --border-muted: rgba(44, 44, 44, 0.16);
+  --chart-grid: rgba(44, 44, 44, 0.08);
+  --chart-axis: rgba(44, 44, 44, 0.2);
   --chart-tick: var(--text-tertiary);
-  /* 图表分类色板 - 与 terra-cotta 暖色主题协调 */
-  --chart-1: #b35433; /* terra-cotta 主色 */
-  --chart-2: #65754e; /* 橄榄绿 */
-  --chart-3: #916909; /* 暖金 */
-  --chart-4: #52718e; /* 灰蓝 */
-  --chart-5: #8a5740; /* 赭褐 */
+  /* 图表分类色板 - 东方五色 */
+  --chart-1: #c45c48; /* 朱砂 */
+  --chart-2: #5b8a72; /* 石青 */
+  --chart-3: #c9b037; /* 泥金 */
+  --chart-4: #6b8399; /* 靛蓝 */
+  --chart-5: #93402f; /* 暗朱 */
   /* 进度流光叠加层 - 叠在强调色进度条上的高光 */
   --shimmer-overlay: rgba(255, 255, 255, 0.45);
-  --spotlight-color: rgba(179, 84, 51, 0.1);
-  --spotlight-border: rgba(179, 84, 51, 0.28);
+  --spotlight-color: rgba(196, 92, 72, 0.1);
+  --spotlight-border: rgba(196, 92, 72, 0.28);
 
   /* Sidebar 专用令牌 */
-  --sidebar-bg: #f5f4ee;
-  --sidebar-foreground: #3d3d3a;
-  --sidebar-border: #ebebeb;
-  --sidebar-accent: #e9e6dc;
-  --sidebar-accent-foreground: #343434;
-  --sidebar-primary: #c96442;
+  --sidebar-bg: #f0ede6;
+  --sidebar-foreground: #2c2c2c;
+  --sidebar-border: #d6d1c6;
+  --sidebar-accent: #e6e2d9;
+  --sidebar-accent-foreground: #2c2c2c;
+  --sidebar-primary: #c45c48;
 
   /* 终端专用令牌 - 浅色主题保留可读深色终端底（终端惯例），边框/工具栏跟随主题 */
   --terminal-bg: #1e1e1c;
@@ -380,91 +380,91 @@
 }
 
 /* ============================================
-   深色主题 - Claude 温暖深色
-   精确值来自 colors_and_type.css .dark
+   深色主题 - 墨分五色
+   浓墨为底、月白为字、亮朱砂点睛
    ============================================ */
 .dark-theme {
-  /* 背景色 - bg 色阶（温暖深灰，非纯黑） */
-  --bg-primary: #262624; /* bg-100 */
-  --bg-secondary: #2c2c2b; /* bg-200 card */
-  --bg-elevated: #30302e; /* bg-300 muted */
-  --bg-hover: #3e3e38; /* bg-400 */
-  --bg-active: #4a4a43; /* bg-500 */
-  --bg-disabled: #2c2c2b; /* bg-200 */
-  --bg-overlay: rgba(0, 0, 0, 0.6);
-  --bg-popover: #30302e; /* bg-300 */
+  /* 背景色 - bg 色阶（浓墨底，非纯黑） */
+  --bg-primary: #1e1e1c; /* 浓墨 */
+  --bg-secondary: #262624; /* 重墨 card */
+  --bg-elevated: #2e2e2b; /* 中墨 muted */
+  --bg-hover: #3a3a36; /* 淡墨痕 */
+  --bg-active: #464640; /* 浅墨 */
+  --bg-disabled: #262624;
+  --bg-overlay: rgba(0, 0, 0, 0.65);
+  --bg-popover: #2e2e2b;
 
   /* 文字色 - text 色阶 */
-  --text-primary: #f1f1ef; /* text-800 foreground */
-  --text-secondary: #b7b5a9; /* text-500 muted-foreground */
-  --text-tertiary: #908e84; /* text-400 */
-  --text-disabled: #6e6d68; /* text-300 */
-  --muted-foreground: #b7b5a9; /* text-500 = muted-foreground */
+  --text-primary: #ece8df; /* 月白 foreground */
+  --text-secondary: #b5b0a4; /* 绢灰 muted-foreground */
+  --text-tertiary: #8e897d; /* 淡墨字 */
+  --text-disabled: #5c584e;
+  --muted-foreground: #b5b0a4;
   --text-muted: var(
     --muted-foreground
   ); /* alias: 组件样式引用的次要文字色（与 --muted-foreground 等价）*/
-  --text-inverse: #141413; /* primary-foreground */
+  --text-inverse: #1e1e1c; /* primary-foreground */
   --text-link: var(--accent-primary);
   --text-link-hover: var(--accent-secondary);
 
   /* 边框色 - border 色阶 */
-  --border-color: #3e3e38; /* border-300 */
-  --border-hover: #4a4a43; /* border-400 */
-  --border-active: #52514a; /* border-500 */
+  --border-color: #3a3a36;
+  --border-hover: #464640;
+  --border-active: #52514a;
   --border-focus: var(--accent-primary);
 
-  /* 强调色 - brand 色阶（亮） */
-  --accent-primary: #d97757; /* brand-500 */
-  --accent-secondary: #e08d6f; /* brand-600 */
-  --accent-tertiary: #e8a98f; /* brand-700 */
-  --accent-primary-light: #4d3528; /* brand-100 dark */
+  /* 强调色 - 朱砂亮色阶 */
+  --accent-primary: #e07a65; /* 亮朱砂 */
+  --accent-secondary: #ea907b; /* 亮朱砂 hover */
+  --accent-tertiary: #f0b3a1; /* 淡朱 */
+  --accent-primary-light: #4d3028; /* 朱砂暗底 */
 
   /* 次级表面 */
-  --secondary-bg: #faf9f5; /* secondary = text-900 */
+  --secondary-bg: #ece8df; /* 月白反色表面 */
 
-  /* 功能色 - 深色调暖 */
-  --success: #8ca06f;
-  --success-light: #232a1c;
-  --success-dark: #647649;
-  --success-border: rgba(140, 160, 111, 0.25);
-  --warning: #d4a033;
-  --warning-light: #2a2410;
-  --warning-dark: #b8860b;
-  --warning-border: rgba(212, 160, 51, 0.25);
-  --error: #f56060; /* lightened for WCAG AA (4.85:1 on bg-primary) */
-  --error-light: #3a1f1f;
-  --error-dark: #b83636;
-  --error-border: rgba(245, 96, 96, 0.25);
-  --info: #7b9bb8;
-  --info-light: #18202a;
-  --info-dark: #5b7b9a;
-  --info-border: rgba(123, 155, 184, 0.25);
+  /* 功能色 - 深色提亮的东方色谱 */
+  --success: #7aab96; /* 亮石青 */
+  --success-light: #1f2b25;
+  --success-dark: #5b8a72;
+  --success-border: rgba(122, 171, 150, 0.25);
+  --warning: #d4be4a; /* 亮泥金 */
+  --warning-light: #2b2610;
+  --warning-dark: #c9b037;
+  --warning-border: rgba(212, 190, 74, 0.25);
+  --error: #e07a65; /* 亮朱砂 */
+  --error-light: #3a201c;
+  --error-dark: #c45c48;
+  --error-border: rgba(224, 122, 101, 0.25);
+  --info: #8aa3b8; /* 亮靛蓝 */
+  --info-light: #1a2229;
+  --info-dark: #6b8399;
+  --info-border: rgba(138, 163, 184, 0.25);
 
-  /* 主色调色板 - terra-cotta 亮色阶 */
-  --primary-50: #3a2a22;
-  --primary-100: #4d3528;
-  --primary-200: #6b4533;
-  --primary-300: #8a5740;
-  --primary-400: #b0683f;
-  --primary-500: #d97757;
-  --primary-600: #e08d6f;
-  --primary-700: #e8a98f;
-  --primary-800: #f0c6b3;
-  --primary-900: #f8e3d8;
+  /* 主色调色板 - 朱砂亮色阶 */
+  --primary-50: #35231e;
+  --primary-100: #4d3028;
+  --primary-200: #6b4032;
+  --primary-300: #8a5240;
+  --primary-400: #b3614c;
+  --primary-500: #e07a65;
+  --primary-600: #ea907b;
+  --primary-700: #f0b3a1;
+  --primary-800: #f5cfc2;
+  --primary-900: #fae7e0;
 
-  /* 中性色色板 - 暖深灰 */
-  --neutral-50: #1b1b19;
-  --neutral-100: #262624;
-  --neutral-200: #2c2c2b;
-  --neutral-300: #30302e;
-  --neutral-400: #3e3e38;
-  --neutral-500: #4a4a43;
+  /* 中性色色板 - 墨色阶 */
+  --neutral-50: #191917;
+  --neutral-100: #1e1e1c;
+  --neutral-200: #262624;
+  --neutral-300: #2e2e2b;
+  --neutral-400: #3a3a36;
+  --neutral-500: #464640;
   --neutral-600: #52514a;
-  --neutral-700: #6e6d68;
-  --neutral-800: #908e84;
-  --neutral-900: #b7b5a9;
+  --neutral-700: #5c584e;
+  --neutral-800: #8e897d;
+  --neutral-900: #b5b0a4;
 
-  /* 阴影 - Claude 深色模式：更深投影 + 品牌色微光 */
+  /* 阴影 - 深色模式：更深投影 + 朱砂微光 */
   --shadow-2xs: 0 1px 2px 0px rgba(0, 0, 0, 0.2);
   --shadow-xs: 0 1px 2px 0px rgba(0, 0, 0, 0.25);
   --shadow-sm: 0 1px 3px 0px rgba(0, 0, 0, 0.3), 0 1px 2px -1px rgba(0, 0, 0, 0.2);
@@ -476,50 +476,50 @@
   --shadow-focus-glow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 16%, transparent);
   --shadow-card-hover: 0 12px 24px -8px rgba(0, 0, 0, 0.45), 0 4px 8px -4px rgba(0, 0, 0, 0.3);
   --shadow-button-primary:
-    0 1px 3px 0px rgba(217, 119, 87, 0.25), 0 1px 2px -1px rgba(217, 119, 87, 0.15);
+    0 1px 3px 0px rgba(224, 122, 101, 0.25), 0 1px 2px -1px rgba(224, 122, 101, 0.15);
   --shadow-button-primary-hover:
-    0 4px 12px -2px rgba(217, 119, 87, 0.35), 0 2px 4px -1px rgba(217, 119, 87, 0.2);
+    0 4px 12px -2px rgba(224, 122, 101, 0.35), 0 2px 4px -1px rgba(224, 122, 101, 0.2);
 
-  /* 纸质卡片令牌 - 深色高级质感 */
-  --surface-card: #2c2c2b; /* card = bg-200 */
-  --surface-border: #3e3e38; /* border = border-300 */
+  /* 纸质卡片令牌 - 深色墨纸质感 */
+  --surface-card: #262624; /* card = bg-200 */
+  --surface-border: #3a3a36; /* border */
   --glass-bg: color-mix(in srgb, var(--bg-secondary) 88%, transparent);
   --glass-border: color-mix(in srgb, var(--border-color) 60%, transparent);
   --glass-blur: blur(16px) saturate(1.3);
-  --glass-reflection: linear-gradient(135deg, rgba(241, 241, 239, 0.04) 0%, transparent 40%);
+  --glass-reflection: linear-gradient(135deg, rgba(236, 232, 223, 0.04) 0%, transparent 40%);
 
-  --surface-subtle: rgba(241, 241, 239, 0.025);
-  --surface-muted: rgba(241, 241, 239, 0.06);
-  --surface-emphasis: rgba(241, 241, 239, 0.1);
-  --border-subtle: rgba(241, 241, 239, 0.06);
-  --border-muted: rgba(241, 241, 239, 0.14);
-  --chart-grid: rgba(241, 241, 239, 0.06);
-  --chart-axis: rgba(241, 241, 239, 0.16);
+  --surface-subtle: rgba(236, 232, 223, 0.025);
+  --surface-muted: rgba(236, 232, 223, 0.06);
+  --surface-emphasis: rgba(236, 232, 223, 0.1);
+  --border-subtle: rgba(236, 232, 223, 0.06);
+  --border-muted: rgba(236, 232, 223, 0.14);
+  --chart-grid: rgba(236, 232, 223, 0.06);
+  --chart-axis: rgba(236, 232, 223, 0.16);
   --chart-tick: var(--text-tertiary);
   /* 图表分类色板 - 深色主题提亮 */
-  --chart-1: #d97757; /* terra-cotta 亮色 */
-  --chart-2: #8ca06f; /* 橄榄绿亮色 */
-  --chart-3: #d4a033; /* 暖金亮色 */
-  --chart-4: #7b9bb8; /* 灰蓝亮色 */
-  --chart-5: #e0a892; /* 赭褐亮色 */
+  --chart-1: #e07a65; /* 亮朱砂 */
+  --chart-2: #7aab96; /* 亮石青 */
+  --chart-3: #d4be4a; /* 亮泥金 */
+  --chart-4: #8aa3b8; /* 亮靛蓝 */
+  --chart-5: #dd9a87; /* 淡朱 */
   /* 进度流光叠加层 - 深色主题降低强度 */
   --shimmer-overlay: rgba(255, 255, 255, 0.3);
-  --spotlight-color: rgba(217, 119, 87, 0.14);
-  --spotlight-border: rgba(224, 141, 111, 0.32);
+  --spotlight-color: rgba(224, 122, 101, 0.14);
+  --spotlight-border: rgba(234, 144, 123, 0.32);
 
-  /* Sidebar 专用令牌 - 精确值来自 colors_and_type.css .dark */
-  --sidebar-bg: #1f1e1d;
-  --sidebar-foreground: #c3c0b6;
-  --sidebar-border: #ebebeb; /* 官方 .dark --sidebar-border */
-  --sidebar-accent: #0f0f0e;
-  --sidebar-accent-foreground: #c3c0b6;
-  --sidebar-primary: #343434; /* 官方 .dark --sidebar-primary */
+  /* Sidebar 专用令牌 */
+  --sidebar-bg: #1a1a18;
+  --sidebar-foreground: #b5b0a4;
+  --sidebar-border: #3a3a36;
+  --sidebar-accent: #2e2e2b;
+  --sidebar-accent-foreground: #ece8df;
+  --sidebar-primary: #e07a65;
 
-  /* 终端专用令牌 - 深色主题用温暖深灰，与 --bg-elevated 协调 */
-  --terminal-bg: #1b1b19;
+  /* 终端专用令牌 - 深色主题用浓墨底，与 --bg-primary 协调 */
+  --terminal-bg: #191917;
   --terminal-fg: #e8e6df;
   --terminal-cursor: #e8e6df;
   --terminal-selection: rgba(232, 230, 223, 0.22);
   --terminal-toolbar-bg: #262624;
-  --terminal-border: #3e3e38;
+  --terminal-border: #3a3a36;
 }

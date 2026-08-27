@@ -33,15 +33,15 @@
 }
 
 .chipOk {
-  color: var(--success-color, #137333);
-  background: color-mix(in srgb, var(--success-color, #137333) 12%, transparent);
-  border-color: color-mix(in srgb, var(--success-color, #137333) 28%, var(--border-color));
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  border-color: color-mix(in srgb, var(--success) 28%, var(--border-color));
 }
 
 .chipWarn {
-  color: var(--warning-color, #b06000);
-  background: color-mix(in srgb, var(--warning-color, #b06000) 12%, transparent);
-  border-color: color-mix(in srgb, var(--warning-color, #b06000) 28%, var(--border-color));
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 28%, var(--border-color));
 }
 
 .chipMuted {

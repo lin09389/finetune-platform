@@ -197,7 +197,7 @@
 
 .serviceCopy small {
   overflow: hidden;
-  color: var(--color-error, #a33c32);
+  color: var(--error);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -208,16 +208,16 @@
 
 .error {
   padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--color-error, #a33c32) 35%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
   border-radius: calc(var(--radius) - 2px);
-  color: var(--color-error, #a33c32);
-  background: color-mix(in srgb, var(--color-error, #a33c32) 8%, transparent);
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 8%, transparent);
   font-size: 11px;
   line-height: 1.45;
 }
 
 .ready {
-  color: var(--color-success, #3f7652);
+  color: var(--success);
 }
 
 .starting,
@@ -226,11 +226,11 @@
 }
 
 .degraded {
-  color: var(--color-warning, #9a6a22);
+  color: var(--warning);
 }
 
 .failed {
-  color: var(--color-error, #a33c32);
+  color: var(--error);
 }
 
 .stopped {
@@ -248,7 +248,7 @@
 }
 
 .repair_required {
-  color: var(--color-warning, #9a6a22);
+  color: var(--warning);
 }
 
 @media (prefers-reduced-motion: no-preference) {

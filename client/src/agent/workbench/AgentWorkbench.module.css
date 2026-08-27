@@ -2654,18 +2654,18 @@
 }
 
 .progressStatusOk {
-  color: var(--success, #3f9c6a);
-  background: color-mix(in srgb, var(--success, #3f9c6a) 12%, transparent);
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 12%, transparent);
 }
 
 .progressStatusWarn {
-  color: var(--warning, #c48a1a);
-  background: color-mix(in srgb, var(--warning, #c48a1a) 14%, transparent);
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
 }
 
 .progressStatusGap {
-  color: var(--warning, #c48a1a);
-  background: color-mix(in srgb, var(--warning, #c48a1a) 14%, transparent);
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
 }
 
 .progressMetricGrid {
@@ -2711,15 +2711,15 @@
 }
 
 .progressToneOk {
-  color: var(--success, #3f9c6a) !important;
+  color: var(--success) !important;
 }
 
 .progressToneWarn {
-  color: var(--warning, #c48a1a) !important;
+  color: var(--warning) !important;
 }
 
 .progressToneDanger {
-  color: var(--danger, #c44a4a) !important;
+  color: var(--error) !important;
 }
 
 .progressFooter {
@@ -2749,13 +2749,13 @@
 }
 
 .progressNoteWarn {
-  border: 1px solid color-mix(in srgb, var(--warning, #c48a1a) 28%, var(--border-color));
-  background: color-mix(in srgb, var(--warning, #c48a1a) 8%, var(--bg-primary));
-  color: color-mix(in srgb, var(--warning, #c48a1a) 70%, var(--text-secondary));
+  border: 1px solid color-mix(in srgb, var(--warning) 28%, var(--border-color));
+  background: color-mix(in srgb, var(--warning) 8%, var(--bg-primary));
+  color: color-mix(in srgb, var(--warning) 70%, var(--text-secondary));
 }
 
 .progressNoteWarn :global(.anticon) {
-  color: var(--warning, #c48a1a);
+  color: var(--warning);
 }
 
 .progressGateBlock {
@@ -2792,8 +2792,8 @@
   height: 17px;
   padding: 0 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--warning, #c48a1a) 12%, transparent);
-  color: color-mix(in srgb, var(--warning, #c48a1a) 78%, var(--text-secondary));
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: color-mix(in srgb, var(--warning) 78%, var(--text-secondary));
   font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.01em;
@@ -2833,18 +2833,18 @@
 }
 
 .activityProgressChipOk {
-  color: var(--success, #3f9c6a);
-  background: color-mix(in srgb, var(--success, #3f9c6a) 14%, transparent);
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
 }
 
 .activityProgressChipWarn {
-  color: var(--warning, #c48a1a);
-  background: color-mix(in srgb, var(--warning, #c48a1a) 15%, transparent);
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 15%, transparent);
 }
 
 .activityProgressChipDanger {
-  color: var(--danger, #c44a4a);
-  background: color-mix(in srgb, var(--danger, #c44a4a) 14%, transparent);
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
 }
 
 .workspacePathChip {

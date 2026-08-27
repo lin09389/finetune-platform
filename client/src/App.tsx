@@ -312,14 +312,14 @@ function AppContent() {
         colorTextQuaternary: seed.textQuaternary,
         colorBgLayout: 'transparent',
         colorBorderSecondary: seed.borderSecondary,
-        // Claude radius: base 12, LG 16, SM 8 — editorial soft geometry
-        borderRadius: 12,
-        borderRadiusLG: 16,
-        borderRadiusSM: 8,
-        borderRadiusXS: 4,
-        // Claude typography: Poppins for compact UI, full fallback stack
+        // 东方雅致圆角: base 10, LG 12, SM 6 — 方中带圆
+        borderRadius: 10,
+        borderRadiusLG: 12,
+        borderRadiusSM: 6,
+        borderRadiusXS: 3,
+        // 中文无衬线前置，西文回退 Poppins
         fontFamily:
-          "'Poppins', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif",
+          "'Noto Sans SC', 'Source Han Sans SC', 'Poppins', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif",
         fontFamilyCode: "'Geist Mono', ui-monospace, 'SFMono-Regular', 'Consolas', monospace",
         fontSize: 14,
         fontSizeLG: 16,
@@ -338,10 +338,10 @@ function AppContent() {
         controlHeightLG: 46,
         controlHeightSM: 32,
         controlHeightXS: 24,
-        // Claude shadows — premium layered warm-tinted depth
-        boxShadow: '0 1px 3px 0px rgba(61, 57, 41, 0.08), 0 1px 2px -1px rgba(61, 57, 41, 0.06)',
-        boxShadowSecondary: '0 4px 6px -1px rgba(61, 57, 41, 0.08), 0 2px 4px -2px rgba(61, 57, 41, 0.06)',
-        boxShadowTertiary: '0 1px 3px 0px rgba(61, 57, 41, 0.06)',
+        // 松烟墨色调分层阴影 — 细腻内敛的深度
+        boxShadow: '0 1px 3px 0px rgba(44, 44, 44, 0.08), 0 1px 2px -1px rgba(44, 44, 44, 0.06)',
+        boxShadowSecondary: '0 4px 6px -1px rgba(44, 44, 44, 0.08), 0 2px 4px -2px rgba(44, 44, 44, 0.06)',
+        boxShadowTertiary: '0 1px 3px 0px rgba(44, 44, 44, 0.06)',
         // Claude motion — 0.16s ease
         motionDurationFast: '0.1s',
         motionDurationMid: '0.16s',
@@ -353,9 +353,9 @@ function AppContent() {
       },
       components: {
         Button: {
-          borderRadius: 12,
-          borderRadiusLG: 16,
-          borderRadiusSM: 8,
+          borderRadius: 10,
+          borderRadiusLG: 12,
+          borderRadiusSM: 6,
           controlHeight: 40,
           controlHeightLG: 46,
           controlHeightSM: 32,
@@ -367,8 +367,8 @@ function AppContent() {
           paddingInlineLG: 22,
         },
         Card: {
-          borderRadius: 16,
-          borderRadiusLG: 20,
+          borderRadius: 12,
+          borderRadiusLG: 14,
           boxShadow: 'none',
           boxShadowTertiary: '0 1px 3px 0px rgba(0, 0, 0, 0.05)',
           colorBgContainer: 'transparent',
@@ -377,9 +377,9 @@ function AppContent() {
           paddingSM: 16,
         },
         Input: {
-          borderRadius: 12,
-          borderRadiusLG: 16,
-          borderRadiusSM: 8,
+          borderRadius: 10,
+          borderRadiusLG: 12,
+          borderRadiusSM: 6,
           controlHeight: 40,
           controlHeightLG: 46,
           controlHeightSM: 32,
@@ -387,51 +387,51 @@ function AppContent() {
           colorBgContainer: seed.inputBg,
         },
         InputNumber: {
-          borderRadius: 12,
+          borderRadius: 10,
           controlHeight: 40,
           controlHeightLG: 46,
           controlHeightSM: 32,
         },
         Select: {
-          borderRadius: 12,
-          borderRadiusLG: 16,
+          borderRadius: 10,
+          borderRadiusLG: 12,
           controlHeight: 40,
           controlHeightLG: 46,
           controlHeightSM: 32,
           colorBgContainer: seed.inputBg,
         },
         Modal: {
-          borderRadius: 20,
-          borderRadiusLG: 24,
-          boxShadow: '0 20px 25px -5px rgba(61, 57, 41, 0.10), 0 8px 10px -6px rgba(61, 57, 41, 0.08)',
+          borderRadius: 14,
+          borderRadiusLG: 16,
+          boxShadow: '0 20px 25px -5px rgba(44, 44, 44, 0.10), 0 8px 10px -6px rgba(44, 44, 44, 0.08)',
           contentBg: seed.bgContainer,
           headerBg: 'transparent',
           titleFontSize: 22,
           titleColor: seed.textPrimary,
         },
         Drawer: {
-          borderRadiusLG: 20,
+          borderRadiusLG: 14,
         },
         Tooltip: {
-          borderRadius: 8,
+          borderRadius: 6,
           fontSize: 12,
         },
         Menu: {
-          borderRadius: 10,
+          borderRadius: 8,
           itemHeight: 38,
           itemPaddingInline: 12,
           iconSize: 16,
           activeBarBorderWidth: 0,
         },
         Tag: {
-          borderRadius: 8, // 与 --radius-sm 及 styles/components/tag.css 对齐
+          borderRadius: 6, // 与 --radius-sm 及 styles/components/tag.css 对齐
           fontSize: 12,
         },
         Alert: {
-          borderRadiusLG: 8, // 提示条收敛为 --radius-sm，避免各页内联覆盖
+          borderRadiusLG: 6, // 提示条收敛为 --radius-sm，避免各页内联覆盖
         },
         Table: {
-          borderRadius: 16,
+          borderRadius: 12,
           headerBg: seed.bgElevated,
           headerColor: seed.textPrimary,
           rowHoverBg: seed.hoverBg,
@@ -448,7 +448,7 @@ function AppContent() {
           horizontalMargin: '0 0 16px 0',
         },
         Segmented: {
-          borderRadius: 10,
+          borderRadius: 8,
           itemSelectedBg: seed.inputBg,
           itemSelectedColor: seed.textPrimary,
         },
@@ -483,7 +483,7 @@ function AppContent() {
           itemSize: 36,
         },
         DatePicker: {
-          borderRadius: 12,
+          borderRadius: 10,
           controlHeight: 40,
         },
         Empty: {

@@ -73,8 +73,8 @@
   gap: 6px;
   padding: 6px 8px;
   border-radius: var(--radius-sm, 6px);
-  border: 1px solid var(--warning-color, #b06000);
-  background: color-mix(in srgb, var(--warning-color, #b06000) 6%, transparent);
+  border: 1px solid var(--warning);
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
   color: var(--text-primary);
   font-size: 12px;
 }
@@ -103,7 +103,7 @@
 }
 
 .queueSyncing {
-  color: var(--warning-color, #b06000);
+  color: var(--warning);
   font-size: 11px;
 }
 

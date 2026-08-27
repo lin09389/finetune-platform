@@ -104,7 +104,7 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children, defaultT
 
     const metaThemeColor = document.querySelector('meta[name="theme-color"]');
     if (metaThemeColor) {
-      metaThemeColor.setAttribute('content', theme === 'dark' ? '#262624' : '#faf9f5');
+      metaThemeColor.setAttribute('content', theme === 'dark' ? '#1e1e1c' : '#f7f5f0');
     }
   }, [theme]);
 
