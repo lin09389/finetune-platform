@@ -30,7 +30,7 @@ from agent_runtime.contracts import (
     RuntimeIdentity,
     platform_session_state_digest,
 )
-from agent_runtime.pi_provider import PiRuntimeProvider
+from agent_runtime.pi_provider import PiRuntimeProvider, RuntimeIdentityConflict
 from agent_runtime.protocol import SessionStateFrame, SessionStatePayload
 from agent_runtime.repository import (
     AgentRuntimeRepository,
@@ -43,6 +43,9 @@ from agent_session.repository import AgentSessionRepository
 
 
 def _repository(tmp_path: Path) -> AgentRuntimeRepository:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "AGENTS.md").write_text("# trusted tree context\n", encoding="utf-8")
     db_path = str(tmp_path / "pi-session-tree.db")
     AgentSessionRepository(db_path).create_session(
         {
@@ -50,7 +53,40 @@ def _repository(tmp_path: Path) -> AgentRuntimeRepository:
             "agent_id": "build",
             "status": "running",
             "title": "Pi session tree",
-            "metadata": {"runtime_provider": "pi", "task_mode": "build"},
+            "project_path": str(workspace),
+            "provider": "openai",
+            "model": "gpt-test",
+            "metadata": {
+                "runtime_provider": "pi",
+                "task_mode": "build",
+                "workspace": {"id": "workspace-1", "path": str(workspace)},
+                "pi_adapter_facts": {
+                    "model": {
+                        "schemaVersion": "platform.model.v1",
+                        "provider": "openai",
+                        "modelId": "gpt-test",
+                        "api": "openai-completions",
+                        "name": "gpt-test",
+                        "reasoning": False,
+                        "input": ["text"],
+                        "contextWindow": 4096,
+                        "maxTokens": 512,
+                    },
+                    "workspace": {"workspaceId": "workspace-1"},
+                    "approval": {"policyVersion": "approval.v1"},
+                    "resources": {
+                        "schemaVersion": "platform.resource-manifest.v1",
+                        "resources": [
+                            {
+                                "kind": "context",
+                                "canonicalReference": "AGENTS.md",
+                                "precedence": 0,
+                                "trustOrigin": "workspace",
+                            }
+                        ],
+                    },
+                },
+            },
         }
     )
     return AgentRuntimeRepository(db_path)
@@ -149,17 +185,7 @@ def _state() -> dict[str, object]:
 
 
 def _provider(tmp_path: Path) -> tuple[AgentRuntimeRepository, WorkerRegistry, PiRuntimeProvider]:
-    db_path = str(tmp_path / "pi-provider-session-tree.db")
-    AgentSessionRepository(db_path).create_session(
-        {
-            "id": "session-1",
-            "agent_id": "build",
-            "status": "idle",
-            "title": "Pi session tree provider",
-            "metadata": {"runtime_provider": "pi", "task_mode": "build"},
-        }
-    )
-    repository = AgentRuntimeRepository(db_path)
+    _workspace, sessions, repository = _resource_session(tmp_path)
     registry = WorkerRegistry(repository=repository)
     grant = registry.bootstrap(
         identity=RuntimeIdentity(
@@ -176,7 +202,11 @@ def _provider(tmp_path: Path) -> tuple[AgentRuntimeRepository, WorkerRegistry, P
         token=grant.token.reveal(),
         connection_id="connection-1",
     )
-    return repository, registry, PiRuntimeProvider(registry=registry, repository=repository)
+    return repository, registry, PiRuntimeProvider(
+        registry=registry,
+        repository=repository,
+        session_repository=sessions,
+    )
 
 
 def _resource_session(tmp_path: Path) -> tuple[Path, AgentSessionRepository, AgentRuntimeRepository]:
@@ -564,6 +594,42 @@ async def test_recovery_rebuilds_nonempty_workspace_manifest_for_private_restore
         }
     )
     assert str(workspace.resolve()) not in durable_safe_projection
+
+
+@pytest.mark.asyncio
+async def test_admitted_turn_resource_drift_fails_closed_after_provider_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PI_SESSION_HOST", "coding-agent")
+    workspace, sessions, repository = _resource_session(tmp_path)
+    registry_a = WorkerRegistry(repository=repository)
+    _resource_worker(registry_a, "runtime-a")
+    provider_a = PiRuntimeProvider(
+        registry=registry_a,
+        repository=repository,
+        session_repository=sessions,
+    )
+    handle = await provider_a.start_turn("session-1", "Read the trusted context.")
+    registry_a.require("runtime-a").connection.pop_outbound(0.1)
+    registry_a.require("runtime-a").connection.pop_outbound(0.1)
+
+    (workspace / "AGENTS.md").write_text("# changed after admission\n", encoding="utf-8")
+
+    registry_b = WorkerRegistry(repository=repository)
+    _resource_worker(registry_b, "runtime-b")
+    provider_b = PiRuntimeProvider(
+        registry=registry_b,
+        repository=repository,
+        session_repository=sessions,
+    )
+    with pytest.raises(RuntimeIdentityConflict, match="resource manifest"):
+        provider_b._ensure_handle(
+            session_id="session-1",
+            operation_id=handle.operation_id,
+            turn_id=handle.turn_id,
+            runtime_instance_id="runtime-b",
+        )
 
 
 @pytest.mark.asyncio

@@ -26,8 +26,31 @@ RESOURCE_TRUST_ORIGINS = frozenset({"workspace", "platform"})
 MAX_RESOURCE_ENTRIES = 128
 MAX_SINGLE_RESOURCE_BYTES = 8 * 1024
 MAX_TOTAL_RESOURCE_BYTES = 32 * 1024
+# These are product budgets, not tokenizer estimates.  Admission charges the
+# exact UTF-8 byte count so the limit remains a provider-independent upper
+# bound even when a tokenizer packs ASCII much less efficiently than 4 bytes
+# per token.
+MAX_SINGLE_RESOURCE_TOKENS = 2_048
+MAX_TOTAL_RESOURCE_TOKENS = 8_192
 MAX_CANONICAL_REFERENCE_BYTES = 256
 MAX_PRECEDENCE = 1_000_000
+
+_WORKSPACE_CONTEXT_PRECEDENCE = 0
+_WORKSPACE_SKILL_PRECEDENCE = 10_000
+_WORKSPACE_TEMPLATE_PRECEDENCE = 20_000
+_WORKSPACE_APPEND_PRECEDENCE = 30_000
+_PLATFORM_CONTEXT_PRECEDENCE = 100
+_PLATFORM_SKILL_PRECEDENCE = 10_100
+_PLATFORM_TEMPLATE_PRECEDENCE = 20_100
+_PLATFORM_APPEND_PRECEDENCE = 30_100
+_SKILL_SOURCE_ALIASES = frozenset(
+    {"skills", "workspace", "project", "/skills/workspace/", "/skills/project/"}
+)
+_PLATFORM_CONTEXT_DIRECTORIES = ("context",)
+_PLATFORM_TEMPLATE_DIRECTORIES = ("prompts", "templates")
+_PLATFORM_APPEND_DIRECTORIES = ("append-prompts", "policies")
+_WORKSPACE_TEMPLATE_DIRECTORIES = ("prompts", "templates")
+_WORKSPACE_APPEND_DIRECTORIES = ("append-prompts", "policies")
 
 _RESOURCE_DECLARATION_KEYS = frozenset(
     {"kind", "canonicalReference", "precedence", "trustOrigin"}
@@ -81,7 +104,9 @@ _EXECUTABLE_SUFFIXES = frozenset(
 )
 _CREDENTIAL_SUFFIXES = frozenset({".key", ".p12", ".pem", ".pfx"})
 _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:")
-_SKILL_REFERENCE = re.compile(r"(?:\]\(|(?:href|src)\s*=\s*[\"'])([^)\"']+)", re.IGNORECASE)
+_SKILL_REFERENCE = re.compile(
+    r"(?:\]\(|(?:href|src)\s*=\s*[\"'])([^)\"']+)", re.IGNORECASE
+)
 _CREDENTIAL_CONTENT = re.compile(
     r"^\s*(?:api[_-]?key|authorization|bearer|password|provider[_-]?secret|runtime[_-]?token|secret|token)\s*[:=]",
     re.IGNORECASE | re.MULTILINE,
@@ -128,10 +153,12 @@ def _resource_tuple(value: object) -> object:
 
 
 class ResourceManifest(_StrictModel):
-    schema_version: Literal["platform.resource-manifest.v1"] = Field(alias="schemaVersion")
-    resources: Annotated[tuple[ResourceManifestEntry, ...], BeforeValidator(_resource_tuple)] = Field(
-        default_factory=tuple
+    schema_version: Literal["platform.resource-manifest.v1"] = Field(
+        alias="schemaVersion"
     )
+    resources: Annotated[
+        tuple[ResourceManifestEntry, ...], BeforeValidator(_resource_tuple)
+    ] = Field(default_factory=tuple)
     total_byte_size: int = Field(alias="totalByteSize", ge=0)
     manifest_digest: str = Field(alias="manifestDigest", min_length=64, max_length=64)
 
@@ -147,9 +174,18 @@ class ResourceManifest(_StrictModel):
             raise ValueError("resource manifest digest is invalid")
         seen: set[tuple[str, str]] = set()
         previous_order: tuple[int, str, str, bytes] | None = None
+        total_tokens = 0
         for item in self.resources:
             if item.byte_size > MAX_SINGLE_RESOURCE_BYTES:
                 raise ValueError("resource entry is too large")
+            total_tokens += estimate_resource_tokens_for_byte_size(item.byte_size)
+            if total_tokens > MAX_TOTAL_RESOURCE_TOKENS:
+                raise ValueError("resource manifest token budget is too large")
+            if (
+                estimate_resource_tokens_for_byte_size(item.byte_size)
+                > MAX_SINGLE_RESOURCE_TOKENS
+            ):
+                raise ValueError("resource entry token budget is too large")
             identity = (item.trust_origin, item.canonical_reference)
             if identity in seen:
                 raise ValueError("resource manifest contains a duplicate resource")
@@ -176,19 +212,40 @@ class TrustedResourceManifest:
     workspace_root: Path
     platform_root: Path | None
 
+    def to_safe_summary(self) -> dict[str, Any]:
+        """Return the aggregate-only representation safe for durable output.
+
+        Resource references, per-resource digests, sizes, and trust origins
+        are private selection provenance.  The authenticated Worker receives
+        the full manifest through :meth:`to_wire`, while journals and other
+        durable/public projections receive only bounded aggregate facts.
+        """
+        kind_counts = {
+            kind: sum(item.kind == kind for item in self.manifest.resources)
+            for kind in ("context", "append_prompt", "template", "skill")
+        }
+        return {
+            "schemaVersion": self.manifest.schema_version,
+            "resourceCount": len(self.manifest.resources),
+            "kindCounts": kind_counts,
+            "totalByteSize": self.manifest.total_byte_size,
+            "manifestDigest": self.manifest.manifest_digest,
+        }
+
     def to_wire(self, *, include_private: bool) -> dict[str, Any]:
+        if not include_private:
+            return self.to_safe_summary()
         value = self.manifest.model_dump(mode="json", by_alias=True)
-        if include_private:
-            # These fields are transported only in the authenticated local
-            # Python -> Worker frame.  The provider persists a safe copy.
-            if self.manifest.resources:
-                value["workspaceRoot"] = str(self.workspace_root)
-            if (
-                self.manifest.resources
-                and self.platform_root is not None
-                and any(item.trust_origin == "platform" for item in self.manifest.resources)
-            ):
-                value["platformRoot"] = str(self.platform_root)
+        # These fields are transported only in the authenticated local
+        # Python -> Worker frame.  The provider persists a safe copy.
+        if self.manifest.resources:
+            value["workspaceRoot"] = str(self.workspace_root)
+        if (
+            self.manifest.resources
+            and self.platform_root is not None
+            and any(item.trust_origin == "platform" for item in self.manifest.resources)
+        ):
+            value["platformRoot"] = str(self.platform_root)
         return value
 
 
@@ -250,17 +307,21 @@ def _exact(record: Mapping[str, Any], keys: frozenset[str]) -> dict[str, Any]:
 
 
 def _workspace_root(session: Mapping[str, Any]) -> Path:
+    metadata = _mapping(session.get("metadata")) or {}
+    workspace = _mapping(metadata.get("workspace")) or {}
     raw = session.get("project_path")
     if not isinstance(raw, str) or not raw.strip():
-        metadata = _mapping(session.get("metadata")) or {}
-        workspace = _mapping(metadata.get("workspace")) or {}
         raw = workspace.get("path")
     if not isinstance(raw, str) or not raw.strip():
         raise _safe_error()
     try:
-        root = Path(raw).resolve(strict=True)
-        if not root.is_dir() or not root.is_absolute():
-            raise OSError
+        root = _root(raw)
+        declared_path = workspace.get("path")
+        if declared_path is not None:
+            if not isinstance(declared_path, str) or not declared_path.strip():
+                raise OSError
+            if _root(declared_path) != root:
+                raise OSError
         return root
     except (OSError, RuntimeError, ValueError) as exc:
         raise _safe_error() from exc
@@ -337,12 +398,26 @@ def _read_checked(path: Path, root: Path) -> tuple[bytes, Path]:
             raise OSError
         if len(data) > MAX_SINGLE_RESOURCE_BYTES:
             raise OSError
+        if estimate_resource_tokens(data) > MAX_SINGLE_RESOURCE_TOKENS:
+            raise OSError
         content = data.decode("utf-8", errors="strict")
         if _CREDENTIAL_CONTENT.search(content):
             raise _safe_error()
         return data, resolved
     except (OSError, UnicodeError, RuntimeError, ValueError) as exc:
         raise _safe_error() from exc
+
+
+def estimate_resource_tokens_for_byte_size(byte_size: int) -> int:
+    """Return the provider-independent UTF-8 byte admission charge."""
+
+    return byte_size
+
+
+def estimate_resource_tokens(data: bytes) -> int:
+    """Return the conservative UTF-8 byte-count admission upper bound."""
+
+    return estimate_resource_tokens_for_byte_size(len(data))
 
 
 def _validate_skill_references(content: str, skill_path: Path, root: Path) -> None:
@@ -358,6 +433,205 @@ def _validate_skill_references(content: str, skill_path: Path, root: Path) -> No
         candidate = (skill_path.parent / Path(reference)).resolve()
         if not _inside(candidate, root):
             raise _safe_error()
+
+
+def _relative_reference(root: Path, path: Path) -> str:
+    try:
+        reference = path.relative_to(root).as_posix()
+    except ValueError as exc:
+        raise _safe_error() from exc
+    return _canonical_reference(reference)
+
+
+def _iter_direct_files(
+    root: Path, directories: Sequence[str], *, suffix: str = ".md"
+) -> tuple[str, ...]:
+    references: list[str] = []
+    for directory in directories:
+        candidate_dir = root / directory
+        try:
+            if not candidate_dir.exists():
+                continue
+            if candidate_dir.is_symlink() or not candidate_dir.is_dir():
+                raise _safe_error()
+            children = sorted(
+                candidate_dir.iterdir(),
+                key=lambda child: child.name.encode("utf-8", errors="surrogatepass"),
+            )
+        except (OSError, UnicodeError) as exc:
+            raise _safe_error() from exc
+        for child in children:
+            try:
+                if child.is_symlink():
+                    raise _safe_error()
+                if child.is_file() and child.suffix.lower() == suffix:
+                    references.append(_relative_reference(root, child))
+            except OSError as exc:
+                raise _safe_error() from exc
+    return tuple(references)
+
+
+def _iter_skill_files(root: Path, directory: str = "skills") -> tuple[str, ...]:
+    source = root / directory
+    try:
+        if not source.exists():
+            return ()
+        if source.is_symlink() or not source.is_dir():
+            raise _safe_error()
+        children = sorted(
+            source.iterdir(),
+            key=lambda child: child.name.encode("utf-8", errors="surrogatepass"),
+        )
+    except (OSError, UnicodeError) as exc:
+        raise _safe_error() from exc
+    references: list[str] = []
+    for child in children:
+        try:
+            if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+                continue
+            skill_file = child / "SKILL.md"
+            if skill_file.is_symlink():
+                raise _safe_error()
+            if skill_file.is_file():
+                references.append(_relative_reference(root, skill_file))
+        except OSError as exc:
+            raise _safe_error() from exc
+    return tuple(references)
+
+
+def _declaration(
+    kind: str, reference: str, precedence: int, trust_origin: str
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "canonicalReference": reference,
+        "precedence": precedence,
+        "trustOrigin": trust_origin,
+    }
+
+
+def _append_declarations(
+    declarations: list[dict[str, Any]],
+    *,
+    root: Path,
+    trust_origin: str,
+    context_precedence: int,
+    skill_precedence: int,
+    template_precedence: int,
+    append_precedence: int,
+    context_directories: Sequence[str],
+    template_directories: Sequence[str],
+    append_directories: Sequence[str],
+    include_root_context: bool,
+) -> None:
+    if include_root_context:
+        root_agents = root / "AGENTS.md"
+        if root_agents.exists():
+            declarations.append(
+                _declaration("context", "AGENTS.md", context_precedence, trust_origin)
+            )
+    for reference in _iter_direct_files(root, context_directories):
+        declarations.append(
+            _declaration("context", reference, context_precedence + 1, trust_origin)
+        )
+    for reference in _iter_skill_files(root):
+        declarations.append(
+            _declaration("skill", reference, skill_precedence, trust_origin)
+        )
+    for reference in _iter_direct_files(root, template_directories):
+        declarations.append(
+            _declaration("template", reference, template_precedence, trust_origin)
+        )
+    for reference in _iter_direct_files(root, append_directories):
+        declarations.append(
+            _declaration("append_prompt", reference, append_precedence, trust_origin)
+        )
+
+
+def _enabled_workspace_skill_source(metadata: Mapping[str, Any]) -> bool:
+    value = metadata.get("enabled_skill_sources")
+    if value is None:
+        return True
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
+        raise _safe_error()
+    normalized = [str(item).strip() for item in value if str(item).strip()]
+    if any(item not in _SKILL_SOURCE_ALIASES for item in normalized):
+        raise _safe_error()
+    return bool(normalized)
+
+
+def select_resource_declarations(
+    session: Mapping[str, Any],
+    *,
+    platform_root: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Select bounded resource declarations from server-owned policy.
+
+    Workspace discovery selects only the Workspace-root `AGENTS.md` and
+    explicit `skills`, `prompts`/`templates`, and append-policy directories.
+    There is no authoritative nested task cwd in this path, so descendants
+    are never scanned. Platform discovery occurs only under the process-owned
+    `platform_root` and the same fixed names. No caller path or arbitrary
+    default directory is used.
+    """
+
+    workspace_root = _workspace_root(session)
+    metadata = _mapping(session.get("metadata")) or {}
+    declarations: list[dict[str, Any]] = []
+    _append_declarations(
+        declarations,
+        root=workspace_root,
+        trust_origin="workspace",
+        context_precedence=_WORKSPACE_CONTEXT_PRECEDENCE,
+        skill_precedence=_WORKSPACE_SKILL_PRECEDENCE,
+        template_precedence=_WORKSPACE_TEMPLATE_PRECEDENCE,
+        append_precedence=_WORKSPACE_APPEND_PRECEDENCE,
+        context_directories=(),
+        template_directories=_WORKSPACE_TEMPLATE_DIRECTORIES,
+        append_directories=_WORKSPACE_APPEND_DIRECTORIES,
+        include_root_context=True,
+    )
+    if not _enabled_workspace_skill_source(metadata):
+        declarations = [item for item in declarations if item["kind"] != "skill"]
+
+    if platform_root is not None:
+        platform = _root(platform_root)
+        _append_declarations(
+            declarations,
+            root=platform,
+            trust_origin="platform",
+            context_precedence=_PLATFORM_CONTEXT_PRECEDENCE,
+            skill_precedence=_PLATFORM_SKILL_PRECEDENCE,
+            template_precedence=_PLATFORM_TEMPLATE_PRECEDENCE,
+            append_precedence=_PLATFORM_APPEND_PRECEDENCE,
+            context_directories=_PLATFORM_CONTEXT_DIRECTORIES,
+            template_directories=_PLATFORM_TEMPLATE_DIRECTORIES,
+            append_directories=_PLATFORM_APPEND_DIRECTORIES,
+            include_root_context=False,
+        )
+    if len(declarations) > MAX_RESOURCE_ENTRIES:
+        raise _safe_error()
+    return tuple(
+        sorted(
+            declarations,
+            key=lambda item: (
+                item["precedence"],
+                item["trustOrigin"],
+                item["kind"],
+                str(item["canonicalReference"]).encode("utf-8"),
+            ),
+        )
+    )
+
+
+def default_platform_resource_root() -> Path | None:
+    """Return the fixed, code-owned platform resource root when installed."""
+
+    candidate = Path(__file__).resolve().parent / "resources"
+    try:
+        return candidate if candidate.is_dir() and not candidate.is_symlink() else None
+    except OSError:
+        return None
 
 
 def _declared_resources(
@@ -406,6 +680,7 @@ def build_trusted_resource_manifest(
         seen: set[tuple[str, str]] = set()
         entries: list[ResourceManifestEntry] = []
         total_size = 0
+        total_tokens = 0
         for raw in raw_resources:
             kind = raw["kind"]
             origin = raw["trustOrigin"]
@@ -416,7 +691,11 @@ def build_trusted_resource_manifest(
             reference = _canonical_reference(raw["canonicalReference"])
             _check_reference_policy(reference)
             precedence = raw["precedence"]
-            if not isinstance(precedence, int) or isinstance(precedence, bool) or not 0 <= precedence <= MAX_PRECEDENCE:
+            if (
+                not isinstance(precedence, int)
+                or isinstance(precedence, bool)
+                or not 0 <= precedence <= MAX_PRECEDENCE
+            ):
                 raise _safe_error()
             if origin == "platform" and platform_root_path is None:
                 raise _safe_error()
@@ -437,6 +716,9 @@ def build_trusted_resource_manifest(
                 _validate_skill_references(data.decode("utf-8"), resolved, root)
             total_size += len(data)
             if total_size > MAX_TOTAL_RESOURCE_BYTES:
+                raise _safe_error()
+            total_tokens += estimate_resource_tokens(data)
+            if total_tokens > MAX_TOTAL_RESOURCE_TOKENS:
                 raise _safe_error()
             entries.append(
                 ResourceManifestEntry(
@@ -482,6 +764,8 @@ __all__ = [
     "MAX_RESOURCE_ENTRIES",
     "MAX_SINGLE_RESOURCE_BYTES",
     "MAX_TOTAL_RESOURCE_BYTES",
+    "MAX_SINGLE_RESOURCE_TOKENS",
+    "MAX_TOTAL_RESOURCE_TOKENS",
     "MAX_CANONICAL_REFERENCE_BYTES",
     "RESOURCE_KINDS",
     "RESOURCE_MANIFEST_SCHEMA_VERSION",
@@ -492,4 +776,7 @@ __all__ = [
     "TrustedResourceManifest",
     "build_trusted_resource_manifest",
     "compute_manifest_digest",
+    "default_platform_resource_root",
+    "estimate_resource_tokens",
+    "select_resource_declarations",
 ]

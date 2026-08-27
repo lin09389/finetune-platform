@@ -794,19 +794,31 @@ async def test_resource_provenance_covers_context_template_and_skill(
         if "__pi_runtime_adapter_facts__" in tool
     )
     resources = marker["resources"]
-    kinds = {
-        item["kind"]: item["canonicalReference"] for item in resources["resources"]
+    assert set(resources) == {
+        "schemaVersion",
+        "resourceCount",
+        "kindCounts",
+        "totalByteSize",
+        "manifestDigest",
     }
-    assert kinds == {
-        "context": "AGENTS.md",
-        "template": "templates/review.md",
-        "skill": "skills/declarative-skill/SKILL.md",
+    assert resources["schemaVersion"] == "platform.resource-manifest.v1"
+    assert resources["resourceCount"] == 3
+    assert resources["kindCounts"] == {
+        "context": 1,
+        "append_prompt": 0,
+        "template": 1,
+        "skill": 1,
     }
+    assert resources["totalByteSize"] == sum(
+        (workspace / reference).stat().st_size
+        for reference in (
+            "AGENTS.md",
+            "templates/review.md",
+            "skills/declarative-skill/SKILL.md",
+        )
+    )
     assert len(resources["manifestDigest"]) == 64
-    for entry in resources["resources"]:
-        assert len(entry["digest"]) == 64
-        assert entry["byteSize"] > 0
-    # Private roots never persist into the durable journal.
+    assert "resources" not in resources
     assert "workspaceRoot" not in resources
     assert "platformRoot" not in resources
     assert str(workspace.resolve()) not in repr(journal)

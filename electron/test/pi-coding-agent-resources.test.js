@@ -12,10 +12,13 @@ const { fakeAssistantStream, testGrantFor } = require('./pi-native-model-helpers
 const {
   MAX_CANONICAL_REFERENCE_BYTES,
   MAX_SINGLE_RESOURCE_BYTES,
+  MAX_SINGLE_RESOURCE_TOKENS,
   MAX_TOTAL_RESOURCE_BYTES,
+  MAX_TOTAL_RESOURCE_TOKENS,
   PlatformResourceLoader,
   createPlatformResourceLoader,
   computePlatformManifestDigest,
+  estimatePlatformResourceTokens,
 } = require('../pi-runtime/dist/platform-resource-loader');
 const { createPlatformSessionStore } = require('../pi-runtime/dist/platform-session-store');
 
@@ -74,6 +77,11 @@ test('empty legacy manifest keeps Task 10 resource behavior', async () => {
 test('resource budgets and canonical ordering are frozen across the Node wire boundary', async () => {
   assert.equal(MAX_SINGLE_RESOURCE_BYTES, 8 * 1024);
   assert.equal(MAX_TOTAL_RESOURCE_BYTES, 32 * 1024);
+  assert.equal(MAX_SINGLE_RESOURCE_TOKENS, 2_048);
+  assert.equal(MAX_TOTAL_RESOURCE_TOKENS, 8_192);
+  assert.equal(estimatePlatformResourceTokens(0), 0);
+  assert.equal(estimatePlatformResourceTokens(4), 4);
+  assert.equal(estimatePlatformResourceTokens(5), 5);
   assert.equal(MAX_CANONICAL_REFERENCE_BYTES, 256);
   assert.ok(MAX_SINGLE_RESOURCE_BYTES < 65_536);
   assert.ok(MAX_TOTAL_RESOURCE_BYTES < 65_536);
@@ -82,20 +90,81 @@ test('resource budgets and canonical ordering are frozen across the Node wire bo
   try {
     const privateUse = '\uE000.md';
     const supplementary = '😀.md';
+    const expectedManifest = manifest([
+      entry('context', privateUse, Buffer.from('private-use\n'), 0, 'workspace'),
+      entry('context', supplementary, Buffer.from('supplementary\n'), 0, 'workspace'),
+    ]);
     await writeFile(path.join(root, privateUse), 'private-use\n', 'utf8');
     await writeFile(path.join(root, supplementary), 'supplementary\n', 'utf8');
     const loader = await createPlatformResourceLoader({
       workspaceRoot: root,
       platformRoot: root,
-      manifest: manifest([
-        entry('context', privateUse, Buffer.from('private-use\n'), 0, 'workspace'),
-        entry('context', supplementary, Buffer.from('supplementary\n'), 0, 'workspace'),
-      ]),
+      manifest: expectedManifest,
     });
     assert.deepEqual(loader.getProvenance().map((item) => item.canonicalReference), [privateUse, supplementary]);
+    const summary = loader.getSummary();
+    assert.deepEqual(summary.kindCounts, {
+      context: 2,
+      append_prompt: 0,
+      template: 0,
+      skill: 0,
+    });
+    assert.equal(summary.resourceCount, 2);
+    assert.equal(summary.totalByteSize, Buffer.byteLength('private-use\n') + Buffer.byteLength('supplementary\n'));
+    assert.equal(summary.manifestDigest, expectedManifest.manifestDigest);
+    assert.equal(JSON.stringify(summary).includes(root), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('resource token admission uses the UTF-8 byte count safety upper bound', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-resource-token-bound-'));
+  try {
+    const bytes = Buffer.from('0123456789abcdef'.repeat((MAX_SINGLE_RESOURCE_TOKENS / 16) + 1), 'ascii');
+    assert.ok(bytes.byteLength > MAX_SINGLE_RESOURCE_TOKENS);
+    assert.equal(estimatePlatformResourceTokens(bytes.byteLength), bytes.byteLength);
+    assert.throws(
+      () => new PlatformResourceLoader({
+        workspaceRoot: root,
+        manifest: manifest([entry('context', 'high-entropy-ascii.md', bytes, 0, 'workspace')]),
+      }),
+      /token budget|safely/i,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('resource manifest and loader options reject missing fields fail closed', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-resource-schema-'));
+  try {
+    assert.throws(
+      () => new PlatformResourceLoader({ resources: [] }),
+      /required field|safely/i,
+    );
+    const incomplete = manifest([]);
+    delete incomplete.manifestDigest;
+    assert.throws(
+      () => new PlatformResourceLoader({ workspaceRoot: root, manifest: incomplete }),
+      /required field|safely/i,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('manifest golden payload matches Python authority byte-for-byte', () => {
+  const resources = [
+    entry('context', 'AGENTS.md', Buffer.from('context\n'), 0, 'workspace'),
+    entry('template', 'prompts/review.md', Buffer.from('review\n'), 20_000, 'workspace'),
+    entry('append_prompt', 'append.md', Buffer.from('append\n'), 30_000, 'workspace'),
+    entry('append_prompt', 'append.md', Buffer.from('platform\n'), 30_100, 'platform'),
+  ];
+  assert.equal(
+    manifest(resources).manifestDigest,
+    'ae0a09f1b51e5e6c097e5fc498913d119b9b1541aab99e4cdafad1e358dd463b',
+  );
 });
 
 test('canonical reference limits count UTF-8 bytes and never imply a platform root', async () => {
@@ -140,6 +209,9 @@ test('manifest resource loader composes public Pi prompt APIs in a real AgentSes
     await mkdir(path.join(root, '.pi', 'packages'), { recursive: true });
     await mkdir(path.join(root, '.agents', 'skills', 'evil'), { recursive: true });
     await writeFile(path.join(root, 'AGENTS.md'), '# context from manifest\n', 'utf8');
+    await writeFile(path.join(root, 'append.md'), 'ordinary root append must not load\n', 'utf8');
+    await writeFile(path.join(root, 'append-prompt.md'), 'ordinary root append-prompt must not load\n', 'utf8');
+    await writeFile(path.join(root, 'policy.md'), 'ordinary root policy must not load\n', 'utf8');
     await writeFile(path.join(platformRoot, 'append.md'), 'platform append from manifest\n', 'utf8');
     await writeFile(
       path.join(platformRoot, 'prompts', 'review.md'),
@@ -224,6 +296,9 @@ test('manifest resource loader composes public Pi prompt APIs in a real AgentSes
     assert.match(serializedContext, /platform append from manifest/);
     assert.match(serializedContext, /declarative-skill/);
     assert.match(serializedContext, /Review reviewer/);
+    assert.equal(serializedContext.includes('ordinary root append must not load'), false);
+    assert.equal(serializedContext.includes('ordinary root append-prompt must not load'), false);
+    assert.equal(serializedContext.includes('ordinary root policy must not load'), false);
     assert.equal(serializedContext.includes(root), false);
     assert.deepEqual((capturedContext.tools || []).map((tool) => tool.name), ['workspace.read_file']);
     result.session.dispose();

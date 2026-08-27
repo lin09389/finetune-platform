@@ -56,6 +56,13 @@ export interface PlatformResourceProvenance {
   readonly trustOrigin: ResourceTrustOrigin;
 }
 
+export interface PlatformResourceSummary {
+  readonly resourceCount: number;
+  readonly totalByteSize: number;
+  readonly manifestDigest: string;
+  readonly kindCounts: Readonly<Record<ResourceKind, number>>;
+}
+
 type PiCodingAgentModule = typeof import("@earendil-works/pi-coding-agent");
 
 const MANIFEST_KEYS = new Set(["schemaVersion", "resources", "totalByteSize", "manifestDigest"]);
@@ -114,6 +121,12 @@ const CREDENTIAL_SUFFIXES = new Set([".key", ".p12", ".pem", ".pfx"]);
 export const MAX_RESOURCE_ENTRIES = 128;
 export const MAX_SINGLE_RESOURCE_BYTES = 8 * 1024;
 export const MAX_TOTAL_RESOURCE_BYTES = 32 * 1024;
+// Keep the product token budgets explicit.  Admission charges the exact
+// UTF-8 byte count, a provider-independent upper bound that cannot be
+// exceeded by a tokenizer which packs ASCII less efficiently than 4 bytes per
+// token.
+export const MAX_SINGLE_RESOURCE_TOKENS = 2_048;
+export const MAX_TOTAL_RESOURCE_TOKENS = 8_192;
 export const MAX_CANONICAL_REFERENCE_BYTES = 256;
 const MAX_PRECEDENCE = 1_000_000;
 const SAFE_ERROR = "platform resources could not be loaded safely";
@@ -153,9 +166,17 @@ function assertNoSecretFields(value: unknown): void {
   }
 }
 
-function assertExactKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+function assertExactKeys(
+  record: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  label: string,
+  required: ReadonlySet<string> = allowed,
+): void {
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw new Error(`${label} has unknown field`);
+  }
+  for (const key of required) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) throw new Error(`${label} is missing a required field`);
   }
 }
 
@@ -169,6 +190,10 @@ function requireNonNegativeInteger(value: unknown): number {
     throw new Error("platform resource manifest number is invalid");
   }
   return value;
+}
+
+export function estimatePlatformResourceTokens(byteSize: number): number {
+  return byteSize;
 }
 
 function samePath(left: string, right: string): boolean {
@@ -326,6 +351,7 @@ function validateManifest(input: unknown): PlatformResourceManifest {
   if (!/^[0-9a-f]{64}$/.test(manifestDigest)) throw new Error("platform resource manifest digest is invalid");
   const seen = new Set<string>();
   let total = 0;
+  let totalTokens = 0;
   let previousOrder: Pick<PlatformResourceManifestEntry, "precedence" | "trustOrigin" | "kind" | "canonicalReference"> | undefined;
   const resources = record.resources.map((raw, index) => {
     const entry = asRecord(raw);
@@ -341,9 +367,14 @@ function validateManifest(input: unknown): PlatformResourceManifest {
     if (!RESOURCE_KINDS.has(kind) || !TRUST_ORIGINS.has(trustOrigin) || !/^[0-9a-f]{64}$/.test(digest)) {
       throw new Error(`platform resource entry ${index} is invalid`);
     }
+    if (byteSize > MAX_SINGLE_RESOURCE_BYTES) {
+      throw new Error("platform resource entry is invalid");
+    }
+    if (estimatePlatformResourceTokens(byteSize) > MAX_SINGLE_RESOURCE_TOKENS) {
+      throw new Error("platform resource entry token budget is too large");
+    }
     if (
-      byteSize > MAX_SINGLE_RESOURCE_BYTES
-      || precedence > MAX_PRECEDENCE
+      precedence > MAX_PRECEDENCE
       || (kind === "skill" && !canonicalReference.endsWith("/SKILL.md") && canonicalReference !== "SKILL.md")
     ) {
       throw new Error("platform resource entry is invalid");
@@ -359,6 +390,8 @@ function validateManifest(input: unknown): PlatformResourceManifest {
     previousOrder = order;
     total += byteSize;
     if (total > MAX_TOTAL_RESOURCE_BYTES) throw new Error("platform resource manifest is too large");
+    totalTokens += estimatePlatformResourceTokens(byteSize);
+    if (totalTokens > MAX_TOTAL_RESOURCE_TOKENS) throw new Error("platform resource manifest token budget is too large");
     return Object.freeze({ kind, canonicalReference, digest, byteSize, precedence, trustOrigin });
   });
   if (total !== totalByteSize) throw new Error("platform resource manifest total size is invalid");
@@ -382,7 +415,7 @@ function validateOptions(input: PlatformResourceLoaderOptions): {
   const record = asRecord(input);
   if (!record) throw new Error("platform resource loader configuration is incomplete");
   assertNoSecretFields(record);
-  assertExactKeys(record, OPTIONS_KEYS, "platform resource loader");
+  assertExactKeys(record, OPTIONS_KEYS, "platform resource loader", new Set(["workspaceRoot"]));
   const workspaceText = requireText(record.workspaceRoot, "workspaceRoot");
   const platformText = record.platformRoot === undefined ? undefined : requireText(record.platformRoot, "platformRoot");
   if (!isAbsolute(workspaceText) || (platformText !== undefined && !isAbsolute(platformText))) {
@@ -483,6 +516,9 @@ async function readChecked(
     if (bytes.byteLength !== entry.byteSize || bytes.byteLength > MAX_SINGLE_RESOURCE_BYTES) {
       throw new Error("platform resource size changed");
     }
+    if (estimatePlatformResourceTokens(bytes.byteLength) > MAX_SINGLE_RESOURCE_TOKENS) {
+      throw new Error("platform resource token budget is invalid");
+    }
     const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     if (CREDENTIAL_CONTENT.test(content)) throw new Error("platform resource contains credential content");
     if (digestBytes(bytes) !== entry.digest) throw new Error("platform resource digest mismatch");
@@ -561,6 +597,22 @@ export class PlatformResourceLoader implements ResourceLoader {
 
   getProvenance(): readonly PlatformResourceProvenance[] {
     return this.provenance.map((entry) => ({ ...entry }));
+  }
+
+  getSummary(): PlatformResourceSummary {
+    const kindCounts: Record<ResourceKind, number> = {
+      context: 0,
+      append_prompt: 0,
+      template: 0,
+      skill: 0,
+    };
+    for (const entry of this.manifest.resources) kindCounts[entry.kind] += 1;
+    return {
+      resourceCount: this.manifest.resources.length,
+      totalByteSize: this.manifest.totalByteSize,
+      manifestDigest: this.manifest.manifestDigest,
+      kindCounts: Object.freeze(kindCounts),
+    };
   }
 
   /** Retained as an adapter diagnostic; AgentSession uses getSkills(). */

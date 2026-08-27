@@ -9,6 +9,8 @@ from agent_runtime.resource_manifest import (
     RESOURCE_MANIFEST_SCHEMA_VERSION,
     ResourceManifestError,
     build_trusted_resource_manifest,
+    default_platform_resource_root,
+    select_resource_declarations,
 )
 from cloud_models import CloudProviderRepository
 
@@ -237,7 +239,16 @@ class SessionLifecycleService:
         except Exception:
             return None
 
-        resource_declarations = self._pi_workspace_resource_declarations(resolved_project_path)
+        try:
+            resource_declarations = select_resource_declarations(
+                {
+                    "project_path": resolved_project_path,
+                    "metadata": metadata,
+                },
+                platform_root=default_platform_resource_root(),
+            )
+        except ResourceManifestError:
+            return None
         facts: dict[str, Any] = {
             "model": {
                 "schemaVersion": _PI_MODEL_FACT_SCHEMA,
@@ -269,7 +280,10 @@ class SessionLifecycleService:
             # This validates the server-selected declarations now.  The
             # provider intentionally repeats the read/hash at turn start so a
             # changed file cannot leave a stale manifest in the worker.
-            build_trusted_resource_manifest(candidate_session)
+            build_trusted_resource_manifest(
+                candidate_session,
+                platform_root=default_platform_resource_root(),
+            )
         except ResourceManifestError:
             return None
         return facts
@@ -348,26 +362,6 @@ class SessionLifecycleService:
             return cls._pi_model_capability_baseline()
         override = cls._validate_pi_model_capabilities(capability_records.get(model))
         return override or cls._pi_model_capability_baseline()
-
-    @staticmethod
-    def _pi_workspace_resource_declarations(project_path: str) -> list[dict[str, Any]]:
-        """Return only the canonical Workspace context selected by the server."""
-
-        try:
-            root = Path(project_path).resolve(strict=True)
-            agents_file = root / "AGENTS.md"
-            if not agents_file.is_file():
-                return []
-        except (OSError, RuntimeError, ValueError):
-            return []
-        return [
-            {
-                "kind": "context",
-                "canonicalReference": "AGENTS.md",
-                "precedence": 0,
-                "trustOrigin": "workspace",
-            }
-        ]
 
     @staticmethod
     def _pi_model_api(provider: str) -> str:
