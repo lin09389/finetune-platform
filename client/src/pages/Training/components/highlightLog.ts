@@ -10,6 +10,8 @@
  * `dangerouslySetInnerHTML`. Never bypass `escapeHtml` when adding new rules.
  */
 
+import { escapeHtml as sharedEscapeHtml } from '../../../utils/escapeHtml';
+
 export interface LogTokenClasses {
   tokenMetric: string;
   tokenError: string;
@@ -18,14 +20,8 @@ export interface LogTokenClasses {
   tokenTime: string;
 }
 
-/** Escape HTML special characters in untrusted text. */
-export const escapeHtml = (str: string): string =>
-  str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+/** Shared escape helper re-exported so existing tests keep importing from here. */
+export const escapeHtml = sharedEscapeHtml;
 
 /**
  * Highlight training log tokens (levels, timestamps, pipe-delimited levels) with

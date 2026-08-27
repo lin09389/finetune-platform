@@ -9,6 +9,8 @@ import {
 import { Button, message, Modal, Space, Spin, Tooltip } from 'antd';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { escapeHtml } from '../utils/escapeHtml';
+
 // 只引入核心类型
 import type { HLJSApi } from 'highlight.js';
 import 'highlight.js/styles/atom-one-dark.css';
@@ -238,7 +240,9 @@ const CodePreview: React.FC<CodePreviewProps> = ({
           await loadLanguageModule(hljsInstance, lang);
         }
       } catch {
-        if (isMounted && !cancelled) setHighlightedCode(code);
+        // Fallback bypasses highlight.js escaping and is rendered via
+        // dangerouslySetInnerHTML.
+        if (isMounted && !cancelled) setHighlightedCode(escapeHtml(code));
       } finally {
         if (isMounted && !cancelled) setIsLoadingHighlight(false);
       }
@@ -263,7 +267,9 @@ const CodePreview: React.FC<CodePreviewProps> = ({
       });
       setHighlightedCode(result.value);
     } catch {
-      setHighlightedCode(code);
+      // Fallback bypasses highlight.js escaping and is rendered via
+      // dangerouslySetInnerHTML.
+      setHighlightedCode(escapeHtml(code));
     }
   }, [code, selectedLanguage, detectedLanguage, isVisible, hljsInstance]);
 
