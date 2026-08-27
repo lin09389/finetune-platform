@@ -8,12 +8,14 @@ aiofiles==23.2.1
     # via finetune-platform
 aiohappyeyeballs==2.6.2
     # via aiohttp
-aiohttp==3.14.1
+aiohttp==3.14.3
     # via finetune-platform
 aiosignal==1.4.0
     # via aiohttp
 aiosqlite==0.20.0
     # via finetune-platform
+annotated-doc==0.0.4
+    # via fastapi
 annotated-types==0.7.0
     # via pydantic
 anyio==4.13.0
@@ -48,7 +50,7 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   tqdm
 croniter==1.4.1
     # via finetune-platform
-cryptography==45.0.7
+cryptography==48.0.1
     # via
     #   finetune-platform
     #   pdfminer-six
@@ -56,7 +58,7 @@ diskcache==5.6.3
     # via llama-cpp-python
 et-xmlfile==2.0.0
     # via openpyxl
-fastapi==0.109.0
+fastapi==0.141.1
     # via finetune-platform
 filelock==3.29.4
     # via
@@ -163,13 +165,13 @@ packaging==26.2
     #   huggingface-hub
     #   peft
     #   transformers
-pdfminer-six==20221105
+pdfminer-six==20260107
     # via pdfplumber
-pdfplumber==0.10.4
+pdfplumber==0.11.10
     # via finetune-platform
 peft==0.18.1
     # via finetune-platform
-pillow==10.2.0
+pillow==12.3.0
     # via pdfplumber
 propcache==0.5.2
     # via
@@ -195,7 +197,7 @@ pydantic-settings==2.1.0
     # via finetune-platform
 pyjwt==2.13.0
     # via finetune-platform
-pypdf==4.3.1
+pypdf==6.16.1
     # via finetune-platform
 pypdfium2==5.9.0
     # via pdfplumber
@@ -205,7 +207,7 @@ python-dateutil==2.9.0.post0
     # via croniter
 python-docx==1.1.2
     # via finetune-platform
-python-dotenv==1.0.1
+python-dotenv==1.2.3
     # via
     #   finetune-platform
     #   pydantic-settings
@@ -225,7 +227,7 @@ pyyaml==6.0.3
     #   transformers
 regex==2026.5.9
     # via transformers
-requests==2.32.5
+requests==2.33.0
     # via
     #   finetune-platform
     #   huggingface-hub
@@ -239,13 +241,13 @@ setuptools==82.0.1
     # via grpcio-tools
 six==1.17.0
     # via python-dateutil
-starlette==0.35.1
+starlette==0.49.3
     # via
     #   fastapi
     #   finetune-platform
 sympy==1.14.0
     # via torch
-tokenizers==0.20.3
+tokenizers==0.22.2
     # via transformers
 torch==2.2.2+cu121
     # via
@@ -257,7 +259,7 @@ tqdm==4.68.2
     #   huggingface-hub
     #   peft
     #   transformers
-transformers==4.46.3
+transformers==4.57.6
     # via
     #   finetune-platform
     #   peft
@@ -275,7 +277,11 @@ typing-extensions==4.15.0
     #   pydantic
     #   pydantic-core
     #   python-docx
+    #   starlette
     #   torch
+    #   typing-inspection
+typing-inspection==0.4.4
+    # via fastapi
 urllib3==2.7.0
     # via requests
 uvicorn==0.30.6
