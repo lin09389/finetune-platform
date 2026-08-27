@@ -743,6 +743,28 @@ class AgentRuntimeRepository:
             result = uow.accept_command(**kwargs)
         return result
 
+    def get_memory_snapshot(
+        self, session_id: str, turn_id: str
+    ) -> dict[str, Any] | None:
+        """Private admitted memory; never include this in generic projections."""
+        from .memory_context import MemoryContextError, validate_memory_snapshot
+
+        with get_db_pool(self.db_path).get_readonly_connection() as conn:
+            row = conn.execute(
+                "SELECT snapshot_json, digest FROM agent_runtime_memory_snapshots WHERE session_id = ? AND turn_id = ?",
+                (session_id, turn_id),
+            ).fetchone()
+        if row is None:
+            return None
+        value = validate_memory_snapshot(load_json(row["snapshot_json"]))
+        if (
+            value["sessionId"] != session_id
+            or value["turnId"] != turn_id
+            or value["digest"] != row["digest"]
+        ):
+            raise MemoryContextError("memory_snapshot_invalid")
+        return value
+
     def enqueue_intervention(self, **kwargs: Any) -> RuntimeWriteResult:
         """Atomically admit one bounded Pi steering/follow-up command."""
 

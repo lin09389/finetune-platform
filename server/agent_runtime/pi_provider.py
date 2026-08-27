@@ -43,6 +43,12 @@ from .contracts import (
     verify_platform_session_state_digest,
 )
 from .intervention import PiInterventionService
+from .memory_context import (
+    MemoryContextError,
+    memory_scope,
+    memory_summary,
+    select_memory_snapshot,
+)
 from .protocol import (
     AssistantMessageCompletedPayload,
     AssistantTextDeltaPayload,
@@ -755,6 +761,18 @@ class PiRuntimeProvider:
         turn_id = _new_id("pi-turn")
         frame_id = _new_id("pi-start")
         idempotency_key = _new_id("pi-start-key")
+        model_fact = adapter_marker[_PI_RUNTIME_ADAPTER_FACTS_KEY]["model"]
+        memory = select_memory_snapshot(
+            session,
+            prompt_text,
+            turn_id=turn_id,
+            context_window=int(model_fact["contextWindow"]),
+            max_output_tokens=int(model_fact["maxTokens"]),
+        )
+        adapter_marker[_PI_RUNTIME_ADAPTER_FACTS_KEY]["memory"] = memory
+        durable_adapter_marker[_PI_RUNTIME_ADAPTER_FACTS_KEY][
+            "memory"
+        ] = memory_summary(memory)
         turn = TurnRequest(
             operation_id=operation_id,
             turn_id=turn_id,
@@ -833,6 +851,7 @@ class PiRuntimeProvider:
                 payload={"turn": durable_turn},
                 session_status="running",
                 public_event=public_event,
+                memory_snapshot=memory,
             )
             self._publish_committed(session_id)
             # The grant must precede the first turn frame on the same ordered
@@ -865,6 +884,67 @@ class PiRuntimeProvider:
         if wait:
             return await self.wait_for_turn(handle)
         return handle
+
+    def _memory_for_turn(
+        self, session: Mapping[str, Any], turn_id: str | None
+    ) -> dict[str, Any] | None:
+        """Recover the admitted image, not a new search or caller metadata."""
+        if not turn_id:
+            return None
+        session_id, owner, workspace = memory_scope(session)
+        marker = None
+        for event in self.repository.list_journal(session_id):
+            payload = event.get("payload", {})
+            turn = payload.get("payload", {}).get("turn", {})
+            if (
+                event.get("event_type") == "runtime.command.accepted"
+                and turn.get("turn_id") == turn_id
+            ):
+                facts = _adapter_facts_from_tools(turn.get("tools"))
+                marker = facts.get("memory") if facts is not None else None
+                break
+        # Pre-F admitted commands have no memory; never manufacture it later.
+        if marker is None:
+            if self.repository.get_memory_snapshot(session_id, turn_id) is not None:
+                raise PiRestoreStateUnavailable(
+                    "Pi memory snapshot marker is unavailable",
+                    reason_code="memory_snapshot_mismatch",
+                )
+            return None
+        try:
+            snapshot = self.repository.get_memory_snapshot(session_id, turn_id)
+            if (
+                snapshot is None
+                or memory_summary(snapshot) != marker
+                or snapshot["ownerId"] != owner
+                or snapshot["workspaceId"] != workspace
+            ):
+                raise MemoryContextError("memory_snapshot_mismatch")
+        except (MemoryContextError, ValueError) as exc:
+            raise PiRestoreStateUnavailable(
+                "Pi memory snapshot is unavailable",
+                reason_code="memory_snapshot_mismatch",
+            ) from exc
+        return snapshot
+
+    def _restore_frame_memory(
+        self, frame: RuntimeFrame, session: Mapping[str, Any], turn_id: str
+    ) -> RuntimeFrame:
+        memory = self._memory_for_turn(session, turn_id)
+        if memory is None:
+            return frame
+        payload = thaw_json(frame.payload.model_dump(mode="python"))
+        facts = payload.get("adapter_facts")
+        if isinstance(facts, dict):
+            facts["memory"] = memory
+        pending = payload.get("restore_state")
+        if isinstance(pending, dict):
+            for item in pending.get("tools", []):
+                if _PI_RUNTIME_ADAPTER_FACTS_KEY in item:
+                    item[_PI_RUNTIME_ADAPTER_FACTS_KEY]["memory"] = memory
+        return type(frame).model_validate(
+            {**frame.model_dump(mode="python"), "payload": payload}
+        )
 
     async def wait_for_turn(
         self, handle: PiTurnHandle, *, timeout: float = 300.0
@@ -912,6 +992,7 @@ class PiRuntimeProvider:
 
         def restore_state_transform(session_id: str, restore_state: Any) -> Any:
             session = self._session(session_id)
+            self._memory_for_turn(session, restore_state.turn_id)
             return _restore_state_for_host(
                 session,
                 restore_state,
@@ -923,11 +1004,15 @@ class PiRuntimeProvider:
             session_id: str, state: PlatformSessionState
         ) -> Mapping[str, Any]:
             session = self._session(session_id)
-            return _restore_adapter_facts_for_state(
+            facts = _restore_adapter_facts_for_state(
                 session,
                 state,
                 trusted_platform_root=self._trusted_platform_root,
             )
+            memory = self._memory_for_turn(session, state.turn_id)
+            if memory is not None:
+                facts["memory"] = memory
+            return facts
 
         dispatches = self._recovery.prepare_for_worker(
             registration,
@@ -955,7 +1040,14 @@ class PiRuntimeProvider:
                     )
                 # WorkerRegistry verifies the exact committed runtime.restore
                 # operation immediately before putting the frame on the wire.
-                self.registry.send_command(runtime_instance_id, dispatch.frame)
+                self.registry.send_command(
+                    runtime_instance_id,
+                    self._restore_frame_memory(
+                        dispatch.frame,
+                        self._session(dispatch.session_id),
+                        dispatch.turn_id,
+                    ),
+                )
             except Exception:  # noqa: BLE001 - explicit Pi fails closed
                 self._recovery.mark_manual_review(
                     dispatch.session_id,
@@ -1864,6 +1956,7 @@ class PiRuntimeProvider:
                 break
         if command_turn is None:
             raise RuntimeIdentityConflict("Pi turn command is not durably known")
+        self._memory_for_turn(session, str(command_turn.get("turn_id") or ""))
         persisted_host = _host_from_tools(command_turn.get("tools"))
         if session_host == "coding-agent" and persisted_host != session_host:
             raise RuntimeIdentityConflict("Pi session host correlation conflict")
@@ -2295,6 +2388,7 @@ class PiRuntimeProvider:
         approved = resolved.resolution.decision == "approve"
         session = self._session(invocation.session_id)
         session_host = _session_host()
+        self._memory_for_turn(session, invocation.turn_id)
         restore_state = _restore_state_for_host(
             session,
             resolved.restore_state,
@@ -2370,7 +2464,14 @@ class PiRuntimeProvider:
                         self._session(invocation.session_id),
                         worker.identity.instance_id,
                     )
-                self.registry.send_command(worker.identity.instance_id, restore)
+                self.registry.send_command(
+                    worker.identity.instance_id,
+                    self._restore_frame_memory(
+                        restore,
+                        session,
+                        invocation.turn_id,
+                    ),
+                )
 
         resolution_frame = ResolveApprovalFrame(
             frame_id=resolved.command_frame_id,

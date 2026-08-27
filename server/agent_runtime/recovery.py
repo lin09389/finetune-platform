@@ -83,6 +83,7 @@ _USER_MESSAGES = {
     "unknown_invocation_result": "A Pi tool result is unknown. Review the session before retrying.",
     "missing_restore_image": "The exact Pi continuation image is missing. Review the session before continuing.",
     "resource_manifest_mismatch": "The Pi Workspace resources changed during recovery. Review the session before continuing.",
+    "memory_snapshot_mismatch": "The admitted Pi memory snapshot is unavailable. Review the session before continuing.",
     "recovery_timeout": "Pi recovery timed out. Review the session before continuing.",
     "restore_delivery_failed": "Pi recovery could not reach the Worker. Review the session before continuing.",
     "binding_correlation_mismatch": "The Pi runtime binding is inconsistent. Review the session before continuing.",

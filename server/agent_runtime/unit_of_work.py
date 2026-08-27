@@ -1811,6 +1811,7 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         approval: Mapping[str, Any] | None = None,
         workbench_projection: Mapping[str, Any] | None = None,
         public_event: Mapping[str, Any] | None = None,
+        memory_snapshot: Mapping[str, Any] | None = None,
     ) -> RuntimeWriteResult:
         conn = self._require_connection()
         self._session_exists(conn, session_id)
@@ -1827,6 +1828,42 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         if not isinstance(payload_value, dict):
             raise AgentRuntimeRepositoryError("command payload must be an object")
         _reject_secret_keys(payload_value)
+        memory_value = None
+        if memory_snapshot is not None:
+            from .memory_context import (
+                memory_scope,
+                memory_summary,
+                validate_memory_snapshot,
+            )
+
+            memory_value = validate_memory_snapshot(_as_json_value(memory_snapshot))
+            current_row = conn.execute(
+                "SELECT metadata FROM agent_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            current_scope = memory_scope(
+                {"id": session_id, "metadata": load_json(current_row["metadata"])}
+            )
+            if current_scope != (
+                memory_value["sessionId"],
+                memory_value["ownerId"],
+                memory_value["workspaceId"],
+            ):
+                raise RuntimeIdentityConflict("memory admission scope changed")
+            turn = payload_value.get("turn", {})
+            markers = [
+                item.get("__pi_runtime_adapter_facts__", {})
+                for item in turn.get("tools", [])
+            ]
+            summary = next(
+                (item.get("memory") for item in markers if "memory" in item), None
+            )
+            if (
+                operation_type != "runtime.start_turn"
+                or memory_value["sessionId"] != session_id
+                or memory_value["turnId"] != turn.get("turn_id")
+                or summary != memory_summary(memory_value)
+            ):
+                raise RuntimeIdentityConflict("memory admission correlation conflict")
         identity_payload = self._command_identity_payload(
             operation_type=operation_type,
             payload=payload_value,
@@ -1847,8 +1884,26 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             digest=identity_digest,
         )
         if existing is not None:
-            result = self._existing_result(session_id=session_id, operation_id=operation_id)
-            if sequence is not None and int(sequence) != int(result.journal["sequence"]):
+            if memory_value is not None:
+                stored = conn.execute(
+                    "SELECT digest, snapshot_json FROM agent_runtime_memory_snapshots WHERE session_id = ? AND turn_id = ?",
+                    (session_id, memory_value["turnId"]),
+                ).fetchone()
+                if stored is None or stored["digest"] != memory_value["digest"]:
+                    raise RuntimeIdentityConflict(
+                        "memory admission correlation conflict"
+                    )
+                if (
+                    validate_memory_snapshot(load_json(stored["snapshot_json"]))
+                    != memory_value
+                ):
+                    raise RuntimeIdentityConflict("memory admission content conflict")
+            result = self._existing_result(
+                session_id=session_id, operation_id=operation_id
+            )
+            if sequence is not None and int(sequence) != int(
+                result.journal["sequence"]
+            ):
                 raise RuntimeSequenceConflict(
                     f"operation {operation_id} is bound to sequence {result.journal['sequence']}"
                 )
@@ -1879,6 +1934,18 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
         if operation is None:
             raise RuntimeError("operation insert did not produce a row")
         self._fail_after("operation")
+
+        if memory_value is not None:
+            conn.execute(
+                "INSERT INTO agent_runtime_memory_snapshots (session_id, turn_id, snapshot_json, digest) VALUES (?, ?, ?, ?)",
+                (
+                    session_id,
+                    memory_value["turnId"],
+                    canonical_json(memory_value),
+                    memory_value["digest"],
+                ),
+            )
+            self._fail_after("memory_snapshot")
 
         journal_payload = {
             "operation_type": operation_type,
@@ -2672,6 +2739,12 @@ class AgentRuntimeUnitOfWork(AbstractContextManager["AgentRuntimeUnitOfWork"]):
             existing_value["capabilities"] = load_json(
                 existing_value.pop("capabilities_json", None), {}
             )
+            # Omitted time is not a new identity: same-worker subsequent
+            # turns retain the original binding timestamp. Explicit times
+            # and all worker/session fields still require an exact match.
+            if bound_at is None:
+                value["bound_at"] = existing_value["bound_at"]
+                digest = payload_digest(value)
             if payload_digest(existing_value) != digest:
                 raise RuntimeIdentityConflict(
                     "runtime binding is already bound to different identity"

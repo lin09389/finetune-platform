@@ -18,6 +18,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Context, Message, Model, ToolResultMessage } from "@earendil-works/pi-ai";
+import { assertMemoryScope, parseMemoryContext, withMemoryContext, type MemoryContext } from "./platform-memory-context";
 import {
   createNativeModelRuntime,
   type ModelGrant,
@@ -71,6 +72,7 @@ export interface CodingAgentHostOptions {
 }
 
 interface AdapterFacts {
+  readonly memory?: MemoryContext;
   readonly schemaVersion: typeof PI_RUNTIME_ADAPTER_FACTS_SCHEMA;
   readonly host: "coding-agent";
   readonly model: PlatformModelFact;
@@ -417,7 +419,7 @@ function parseFacts(value: unknown): AdapterFacts {
   const record = asRecord(value);
   if (!record) throw new Error("coding-agent adapter facts are unavailable");
   assertNoSecretKeys(record);
-  exactKeys(record, new Set(["schemaVersion", "host", "model", "workspace", "approval", "resources"]), "adapter facts");
+  exactKeys(record, new Set(["schemaVersion", "host", "model", "workspace", "approval", "resources", "memory"]), "adapter facts");
   if (record.schemaVersion !== PI_RUNTIME_ADAPTER_FACTS_SCHEMA || record.host !== "coding-agent") {
     throw new Error("coding-agent adapter facts are unsupported");
   }
@@ -480,6 +482,7 @@ function parseFacts(value: unknown): AdapterFacts {
     schemaVersion: PI_RUNTIME_ADAPTER_FACTS_SCHEMA,
     host: "coding-agent",
     model: parseModelFact(record.model),
+    ...(record.memory !== undefined ? { memory: parseMemoryContext(record.memory) } : {}),
     workspace: { workspaceId: text(workspace.workspaceId, "Workspace fact") },
     approval: { policyVersion: text(approval.policyVersion, "approval fact") },
     resources: {
@@ -529,6 +532,7 @@ function parseStartTurn(frame: RuntimeFrame): TurnRecord {
     ? raw.tools.map(asRecord).find((item) => item?.[PI_RUNTIME_ADAPTER_FACTS_KEY] !== undefined)?.[PI_RUNTIME_ADAPTER_FACTS_KEY]
     : undefined;
   const facts = parseFacts(marker);
+  assertMemoryScope(facts.memory, text(raw.session_id, "session_id"), text(raw.turn_id, "turn_id"), facts.workspace.workspaceId);
   return {
     operationId: text(raw.operation_id, "operation_id"),
     sessionId: text(raw.session_id, "session_id"),
@@ -630,6 +634,7 @@ function parseRestore(frame: RuntimeFrame): {
         turnId,
       }
     : null;
+  assertMemoryScope(facts.memory, sessionId, turnId, facts.workspace.workspaceId);
   return {
     turn: {
       operationId,
@@ -657,6 +662,7 @@ export class CodingAgentHost {
   private readonly messageIds = new WeakMap<object, string>();
   private readonly assistantChunkCounts = new Map<string, number>();
   private turn: TurnRecord | null = null;
+  private memorySuppressedForCompaction = false;
   private session: AgentSession | null = null;
   private store: PlatformSessionStore | null = null;
   private toolOperations: PlatformToolOperations | null = null;
@@ -1065,10 +1071,11 @@ export class CodingAgentHost {
   }
 
   private turnSignature(turn: TurnRecord): string {
+    const { memory: _memory, ...sessionFacts } = turn.facts;
     return stableJson({
       modelRef: turn.modelRef,
       tools: turn.tools,
-      facts: turn.facts,
+      facts: sessionFacts,
     });
   }
 
@@ -1160,23 +1167,28 @@ export class CodingAgentHost {
       || grant.api !== turn.facts.model.api
     ) throw new Error("coding-agent model grant correlation conflict");
     const handle = await (this.options.createModelRuntime ?? createNativeModelRuntime)(grant);
+    const memoryBudget = Math.min(4096, Math.max(0, Math.floor((turn.facts.model.contextWindow - turn.facts.model.maxTokens) / 8)));
     // Path hygiene applies to every model request leaving this process for a
     // hosted provider: strip host paths and enforce the frozen inline budget.
     // Both dispatch entries (stream / streamSimple) must be covered — the SDK
     // Agent uses streamSimple while session-level flows may call stream. The
     // SDK treats a thrown stream boundary as non-fatal, so the failure must
     // also land on modelBoundaryError to fail the turn closed.
-    const hygiene = <A extends unknown[]>(fn: (...args: A) => unknown): ((...args: A) => unknown) =>
+    const hygiene = <A extends unknown[]>(fn: (...args: A) => unknown, injectMemory = false): ((...args: A) => unknown) =>
       (...args: A) => {
         try {
-          args[1] = contextForBroker(args[1] as Context);
+          const memory = injectMemory && !this.memorySuppressedForCompaction ? this.turn?.facts.memory : undefined;
+          if (memory && memory.totalBytes > memoryBudget) {
+            throw new Error("coding-agent memory exceeds model budget");
+          }
+          args[1] = contextForBroker(withMemoryContext(args[1] as Context, memory));
         } catch (error) {
           this.modelBoundaryError = new Error("coding-agent model request was rejected");
           throw error;
         }
         return fn(...args);
       };
-    handle.runtime.streamSimple = hygiene(handle.runtime.streamSimple.bind(handle.runtime)) as typeof handle.runtime.streamSimple;
+    handle.runtime.streamSimple = hygiene(handle.runtime.streamSimple.bind(handle.runtime), true) as typeof handle.runtime.streamSimple;
     handle.runtime.stream = hygiene(handle.runtime.stream.bind(handle.runtime)) as typeof handle.runtime.stream;
     this.modelRuntime = handle.runtime;
     this.model = handle.model;
@@ -1332,10 +1344,12 @@ export class CodingAgentHost {
   private handleNativeEvent(event: AgentSessionEvent): void {
     if (this.disposed) return;
     if (event.type === "compaction_start") {
+      this.memorySuppressedForCompaction = true;
       this.store?.notifyNativeState("before_compaction", "compaction_start");
       return;
     }
     if (event.type === "compaction_end") {
+      this.memorySuppressedForCompaction = false;
       this.store?.notifyNativeState(event.aborted ? "compaction_aborted" : "compacted", "compaction_end");
       return;
     }
@@ -1612,7 +1626,11 @@ export class CodingAgentHost {
     this.pendingRestore = null;
     this.pendingInterventions.clear();
     this.toolOperations = null;
-    this.settledTurn = this.turn;
+    // Retain the stable adapter identity for maintenance, not raw memory.
+    // A later restore receives the admitted image again from Python.
+    this.settledTurn = this.turn
+      ? { ...this.turn, facts: { ...this.turn.facts, memory: undefined } }
+      : null;
     this.turn = null;
     this.onFinished();
   }
