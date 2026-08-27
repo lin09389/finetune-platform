@@ -10,13 +10,30 @@ from agent_runtime.repository import AgentRuntimeRepository
 from agent_runtime.worker_registry import WorkerRegistry
 from agent_session.repository import AgentSessionRepository
 
-from tests.test_pi_steering_queue import _queue_frame, _runtime, _start
+from tests.test_pi_steering_queue import (
+    _FakeCloudProviderRepository,
+    _queue_frame,
+    _runtime,
+    _start,
+)
 
 NOW = datetime(2026, 8, 8, 4, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use a stable, non-secret provider record for native Pi grants."""
+
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
+
+
 @pytest.mark.asyncio
-async def test_followup_is_persisted_with_distinct_kind_and_worker_ack_path(tmp_path: Path) -> None:
+async def test_followup_is_persisted_with_distinct_kind_and_worker_ack_path(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider = _runtime(tmp_path)
     handle = await _start(provider, registry)
 
@@ -31,17 +48,21 @@ async def test_followup_is_persisted_with_distinct_kind_and_worker_ack_path(tmp_
     assert outbound.type.value == "runtime.enqueue_followup"
     assert outbound.payload.followup.command_id == accepted["command_id"]
 
-    accepted_frame = _queue_frame(QueueAcceptedFrame, accepted, turn_id=handle.turn_id, sequence=0)
-    consumed_frame = _queue_frame(QueueConsumedFrame, accepted, turn_id=handle.turn_id, sequence=1)
+    accepted_frame = _queue_frame(
+        QueueAcceptedFrame, accepted, turn_id=handle.turn_id, sequence=0
+    )
+    consumed_frame = _queue_frame(
+        QueueConsumedFrame, accepted, turn_id=handle.turn_id, sequence=1
+    )
     await provider.handle_frame(accepted_frame, runtime_instance_id="runtime-1")
     await provider.handle_frame(consumed_frame, runtime_instance_id="runtime-1")
 
     row = repository.get_queue("session-1", accepted["queue_entry_id"])
     assert row["kind"] == "followup"
     assert row["state"] == "consumed"
-    assert [event["event_type"] for event in repository.list_journal("session-1")].count(
-        "queue.consumed"
-    ) == 1
+    assert [
+        event["event_type"] for event in repository.list_journal("session-1")
+    ].count("queue.consumed") == 1
 
 
 @pytest.mark.asyncio

@@ -9,12 +9,24 @@ from agent_runtime.pi_provider import PiRuntimeProvider
 from agent_runtime.protocol import decode_frame
 from agent_runtime.reducer import ReducerConflict, replay_events
 
-from tests.test_pi_steering_queue import _runtime, _start
+from tests.test_pi_steering_queue import _FakeCloudProviderRepository, _runtime, _start
 
 NOW = datetime(2026, 8, 8, 4, 0, tzinfo=UTC)
 
 
-def _invocation(handle: object, invocation_id: str, *, status: str) -> dict[str, object]:
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use a stable, non-secret provider record for native Pi grants."""
+
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
+
+
+def _invocation(
+    handle: object, invocation_id: str, *, status: str
+) -> dict[str, object]:
     return {
         "invocation_id": invocation_id,
         "tool_call_id": f"call-{invocation_id}",
@@ -32,10 +44,14 @@ def _invocation(handle: object, invocation_id: str, *, status: str) -> dict[str,
 
 
 @pytest.mark.asyncio
-async def test_cancel_atomically_invalidates_queue_approval_part_and_invocations(tmp_path: Path) -> None:
+async def test_cancel_atomically_invalidates_queue_approval_part_and_invocations(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider = _runtime(tmp_path)
     handle = await _start(provider, registry)
-    queued = await provider.enqueue_steering("session-1", "Stop and report.", idempotency_key="cancel-steer")
+    queued = await provider.enqueue_steering(
+        "session-1", "Stop and report.", idempotency_key="cancel-steer"
+    )
     registry.require("runtime-1").connection.pop_outbound(0.1)
 
     pending = _invocation(handle, "inv-pending", status="requested")
@@ -64,7 +80,10 @@ async def test_cancel_atomically_invalidates_queue_approval_part_and_invocations
         public_event={
             "event_type": "approval.pending",
             "message": "Permission required",
-            "payload": {"approval_id": "approval-pending", "invocation_id": "inv-pending"},
+            "payload": {
+                "approval_id": "approval-pending",
+                "invocation_id": "inv-pending",
+            },
         },
     )
     running = _invocation(handle, "inv-running", status="running")
@@ -81,10 +100,16 @@ async def test_cancel_atomically_invalidates_queue_approval_part_and_invocations
     assert result["status"] == "interrupted"
     cancel_frame = registry.require("runtime-1").connection.pop_outbound(0.1)
     assert decode_frame(cancel_frame).type.value == "runtime.cancel"
-    assert repository.get_queue("session-1", queued["queue_entry_id"])["state"] == "cancelled"
+    assert (
+        repository.get_queue("session-1", queued["queue_entry_id"])["state"]
+        == "cancelled"
+    )
     assert repository.get_invocation("inv-pending")["status"] == "cancelled"
     assert repository.get_invocation("inv-running")["status"] == "unknown"
-    assert repository.get_invocation("inv-running")["recovery_class"] == "needs_manual_review"
+    assert (
+        repository.get_invocation("inv-running")["recovery_class"]
+        == "needs_manual_review"
+    )
     assert repository.get_approval("approval-pending")["decision"] == "reject"
     assert repository.get_part(part["id"])["status"] == "blocked"
     assert repository.get_session("session-1")["status"] == "interrupted"
@@ -96,7 +121,9 @@ async def test_cancel_atomically_invalidates_queue_approval_part_and_invocations
 
 
 @pytest.mark.asyncio
-async def test_cancel_is_idempotent_and_does_not_resurrect_terminal_state(tmp_path: Path) -> None:
+async def test_cancel_is_idempotent_and_does_not_resurrect_terminal_state(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider = _runtime(tmp_path)
     await _start(provider, registry)
     await provider.cancel_turn("session-1")
@@ -111,10 +138,14 @@ async def test_cancel_is_idempotent_and_does_not_resurrect_terminal_state(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_cancel_failure_rolls_back_approval_and_terminal_projection_together(tmp_path: Path) -> None:
+async def test_cancel_failure_rolls_back_approval_and_terminal_projection_together(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider = _runtime(tmp_path)
     handle = await _start(provider, registry)
-    queued = await provider.enqueue_steering("session-1", "Stop safely.", idempotency_key="rollback-steer")
+    queued = await provider.enqueue_steering(
+        "session-1", "Stop safely.", idempotency_key="rollback-steer"
+    )
     registry.require("runtime-1").connection.pop_outbound(0.1)
     pending = _invocation(handle, "inv-rollback", status="requested")
     repository.append_runtime_event(
@@ -139,16 +170,20 @@ async def test_cancel_failure_rolls_back_approval_and_terminal_projection_togeth
         },
         title="Permission",
         content="Allow the write?",
-        public_event={"event_type": "approval.pending", "message": "Permission required", "payload": {}},
+        public_event={
+            "event_type": "approval.pending",
+            "message": "Permission required",
+            "payload": {},
+        },
     )
 
     def fail_after_cancellation_applied(step: str) -> None:
         if step == "cancellation_applied":
             raise RuntimeError("injected cancellation failure")
 
-    with pytest.raises(RuntimeError, match="injected cancellation failure"), repository.unit_of_work(
-        failure_injector=fail_after_cancellation_applied
-    ) as uow:
+    with pytest.raises(
+        RuntimeError, match="injected cancellation failure"
+    ), repository.unit_of_work(failure_injector=fail_after_cancellation_applied) as uow:
         uow.cancel_turn(
             session_id="session-1",
             frame_id="rollback-cancel-frame",
@@ -157,19 +192,31 @@ async def test_cancel_failure_rolls_back_approval_and_terminal_projection_togeth
             target_operation_id=handle.operation_id,
             target_turn_id=handle.turn_id,
             payload={"cancel": {"reason": "user"}},
-            public_event={"event_type": "turn.failed", "message": "Pi turn cancelled", "payload": {}},
+            public_event={
+                "event_type": "turn.failed",
+                "message": "Pi turn cancelled",
+                "payload": {},
+            },
         )
 
-    assert repository.get_queue("session-1", queued["queue_entry_id"])["state"] == "accepted"
+    assert (
+        repository.get_queue("session-1", queued["queue_entry_id"])["state"]
+        == "accepted"
+    )
     assert repository.get_invocation("inv-rollback")["status"] == "pending_approval"
     assert repository.get_approval("approval-rollback")["decision"] == "pending"
     assert repository.get_part(part["id"])["status"] == "pending"
     assert repository.get_session("session-1")["status"] == "waiting_approval"
-    assert all(event["frame_id"] != "rollback-cancel-frame" for event in repository.list_journal("session-1"))
+    assert all(
+        event["frame_id"] != "rollback-cancel-frame"
+        for event in repository.list_journal("session-1")
+    )
 
 
 def test_reducer_replays_queue_and_terminal_cancellation_deterministically() -> None:
-    def event(sequence: int, event_type: str, payload: dict[str, object], frame_id: str) -> dict[str, object]:
+    def event(
+        sequence: int, event_type: str, payload: dict[str, object], frame_id: str
+    ) -> dict[str, object]:
         return {
             "session_id": "session-1",
             "operation_id": "operation-1",
@@ -219,7 +266,9 @@ def test_reducer_replays_queue_and_terminal_cancellation_deterministically() -> 
     assert state["status"] == "interrupted"
     assert state["queue"]["queue-1"]["state"] == "cancelled"
     assert state["recovery"]["cancellation"]["target_operation_id"] == "operation-1"
-    assert replay_events([accepted, cancelled, terminal], session_id="session-1") == state
+    assert (
+        replay_events([accepted, cancelled, terminal], session_id="session-1") == state
+    )
 
     with pytest.raises(ReducerConflict):
         replay_events(

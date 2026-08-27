@@ -22,7 +22,19 @@ from agent_session.repository import AgentSessionRepository
 from agent_session.services.approval_service import ApprovalService
 from fastapi import BackgroundTasks
 
+from tests.test_pi_steering_queue import _FakeCloudProviderRepository
+
 NOW = datetime(2026, 8, 5, 3, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _native_model_grant_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use a stable, non-secret provider record for native Pi grants."""
+
+    monkeypatch.setattr(
+        "agent_runtime.pi_provider._cloud_provider_repository",
+        lambda: _FakeCloudProviderRepository(),
+    )
 
 
 def _runtime(
@@ -50,16 +62,41 @@ def _runtime(
                     "application": "controlled",
                     "allowed_tools": list(allowed_tools),
                 },
+                "pi_adapter_facts": {
+                    "model": {
+                        "schemaVersion": "platform.model.v1",
+                        "provider": "openai",
+                        "modelId": "server-authoritative-model",
+                        "api": "openai-completions",
+                        "name": "Server authoritative model",
+                        "reasoning": False,
+                        "input": ["text"],
+                        "contextWindow": 4096,
+                        "maxTokens": 512,
+                    },
+                    "workspace": {"workspaceId": "workspace-1"},
+                    "approval": {"policyVersion": "approval.v1"},
+                    "resources": {
+                        "schemaVersion": "platform.resource-manifest.v1",
+                        "resources": [],
+                    },
+                },
             },
         }
     )
     repository = AgentRuntimeRepository(db_path)
     registry = WorkerRegistry(repository=repository)
     _register(registry, "runtime-1", "process-1", "connection-1")
-    return repository, registry, PiRuntimeProvider(registry=registry, repository=repository)
+    return (
+        repository,
+        registry,
+        PiRuntimeProvider(registry=registry, repository=repository),
+    )
 
 
-def _register(registry: WorkerRegistry, instance: str, process: str, connection: str) -> None:
+def _register(
+    registry: WorkerRegistry, instance: str, process: str, connection: str
+) -> None:
     grant = registry.bootstrap(
         identity=RuntimeIdentity(
             runtime_name="pi",
@@ -75,6 +112,12 @@ def _register(registry: WorkerRegistry, instance: str, process: str, connection:
         token=grant.token.reveal(),
         connection_id=connection,
     )
+
+
+def _drain_start_frames(registry: WorkerRegistry, instance: str = "runtime-1") -> None:
+    connection = registry.require(instance).connection
+    assert decode_frame(connection.pop_outbound(0.1)).type.value == "model.grant"
+    assert decode_frame(connection.pop_outbound(0.1)).type.value == "runtime.start_turn"
 
 
 def _persist_tool_call(
@@ -133,10 +176,16 @@ def _persist_tool_call(
 
 async def _suspend_write(
     tmp_path: Path,
-) -> tuple[AgentRuntimeRepository, WorkerRegistry, PiRuntimeProvider, CanonicalToolInvocation, str]:
+) -> tuple[
+    AgentRuntimeRepository,
+    WorkerRegistry,
+    PiRuntimeProvider,
+    CanonicalToolInvocation,
+    str,
+]:
     repository, registry, provider = _runtime(tmp_path)
     handle = await provider.start_turn("session-1", "write the file")
-    registry.require("runtime-1").connection.pop_outbound(0.1)
+    _drain_start_frames(registry)
     invocation = CanonicalToolInvocation(
         invocation_id="invocation-write-1",
         tool_call_id="call-write-1",
@@ -177,13 +226,19 @@ async def _suspend_write(
 async def _suspend_execute(
     tmp_path: Path,
     command: str,
-) -> tuple[AgentRuntimeRepository, WorkerRegistry, PiRuntimeProvider, CanonicalToolInvocation, str]:
+) -> tuple[
+    AgentRuntimeRepository,
+    WorkerRegistry,
+    PiRuntimeProvider,
+    CanonicalToolInvocation,
+    str,
+]:
     repository, registry, provider = _runtime(
         tmp_path,
         allowed_tools=("workspace.execute", "workspace.run_tests"),
     )
     handle = await provider.start_turn("session-1", "run the approved command")
-    registry.require("runtime-1").connection.pop_outbound(0.1)
+    _drain_start_frames(registry)
     invocation = CanonicalToolInvocation(
         invocation_id="invocation-execute-1",
         tool_call_id="call-execute-1",
@@ -221,7 +276,15 @@ async def _suspend_execute(
 
 @pytest.mark.parametrize(
     "failure_step",
-    ["journal", "invocation", "approval", "permission_part", "session_status", "projection", "outbox"],
+    [
+        "journal",
+        "invocation",
+        "approval",
+        "permission_part",
+        "session_status",
+        "projection",
+        "outbox",
+    ],
 )
 @pytest.mark.asyncio
 async def test_approval_suspension_rolls_back_every_authority_write(
@@ -300,7 +363,9 @@ async def test_approval_resolution_rolls_back_decision_and_dispatchability(
     tmp_path: Path,
     failure_step: str,
 ) -> None:
-    repository, _registry, _provider, invocation, part_id = await _suspend_write(tmp_path)
+    repository, _registry, _provider, invocation, part_id = await _suspend_write(
+        tmp_path
+    )
     approval = repository.list_approvals("session-1")[0]
     baseline_journal = len(repository.list_journal("session-1"))
     operation_id = f"failure-resolution-{failure_step}"
@@ -339,14 +404,21 @@ async def test_approval_resolution_rolls_back_decision_and_dispatchability(
     sessions = AgentSessionRepository(repository.db_path)
     assert len(repository.list_journal("session-1")) == baseline_journal
     assert repository.get_operation("session-1", operation_id) is None
-    assert repository.get_approval(str(approval["approval_id"]))["decision"] == "pending"
-    assert repository.get_invocation(invocation.invocation_id)["status"] == "pending_approval"
+    assert (
+        repository.get_approval(str(approval["approval_id"]))["decision"] == "pending"
+    )
+    assert (
+        repository.get_invocation(invocation.invocation_id)["status"]
+        == "pending_approval"
+    )
     assert sessions.get_part(part_id)["status"] == "pending"
     assert sessions.get_session("session-1")["status"] == "waiting_approval"
 
 
 @pytest.mark.asyncio
-async def test_write_suspends_before_dispatch_and_approved_invocation_runs_once(tmp_path: Path) -> None:
+async def test_write_suspends_before_dispatch_and_approved_invocation_runs_once(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider, invocation, part_id = await _suspend_write(tmp_path)
     assert not (tmp_path / "output.txt").exists()
 
@@ -361,7 +433,10 @@ async def test_write_suspends_before_dispatch_and_approved_invocation_runs_once(
         decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1)),
         decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1)),
     ]
-    assert [frame.type.value for frame in frames] == ["runtime.resolve_approval", "tool.result"]
+    assert [frame.type.value for frame in frames] == [
+        "runtime.resolve_approval",
+        "tool.result",
+    ]
 
     duplicate = provider.prepare_approval(part_id, approved=True)
     assert duplicate.duplicate is True
@@ -376,13 +451,27 @@ async def test_rejected_write_never_dispatches(tmp_path: Path) -> None:
     await provider.resume_approval(part_id, prepared)
     assert not (tmp_path / "output.txt").exists()
     assert repository.get_invocation(invocation.invocation_id)["status"] == "cancelled"
-    assert decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1)).type.value == "runtime.resolve_approval"
-    assert decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1)).type.value == "tool.error"
+    assert (
+        decode_frame(
+            registry.require("runtime-1").connection.pop_outbound(0.1)
+        ).type.value
+        == "runtime.resolve_approval"
+    )
+    assert (
+        decode_frame(
+            registry.require("runtime-1").connection.pop_outbound(0.1)
+        ).type.value
+        == "tool.error"
+    )
 
 
 @pytest.mark.asyncio
-async def test_agent_permission_endpoint_prepares_then_resumes_the_exact_pi_invocation(tmp_path: Path) -> None:
-    repository, _registry, provider, invocation, part_id = await _suspend_write(tmp_path)
+async def test_agent_permission_endpoint_prepares_then_resumes_the_exact_pi_invocation(
+    tmp_path: Path,
+) -> None:
+    repository, _registry, provider, invocation, part_id = await _suspend_write(
+        tmp_path
+    )
     sessions = AgentSessionRepository(repository.db_path)
 
     class EventService:
@@ -396,7 +485,9 @@ async def test_agent_permission_endpoint_prepares_then_resumes_the_exact_pi_invo
         event_service=EventService(),
         pi_runtime_provider=provider,
         background_manager=SimpleNamespace(
-            record_prompt_failure=lambda session_id, exc: failures.append((session_id, exc)),
+            record_prompt_failure=lambda session_id, exc: failures.append(
+                (session_id, exc)
+            ),
         ),
     )
     background = BackgroundTasks()
@@ -419,8 +510,12 @@ async def test_agent_permission_endpoint_prepares_then_resumes_the_exact_pi_invo
 
 
 @pytest.mark.asyncio
-async def test_stale_conflicting_approval_is_rejected_without_dispatch(tmp_path: Path) -> None:
-    repository, _registry, provider, invocation, part_id = await _suspend_write(tmp_path)
+async def test_stale_conflicting_approval_is_rejected_without_dispatch(
+    tmp_path: Path,
+) -> None:
+    repository, _registry, provider, invocation, part_id = await _suspend_write(
+        tmp_path
+    )
     prepared = provider.prepare_approval(part_id, approved=True)
 
     with pytest.raises(PiApprovalStale, match="stale or already resolved differently"):
@@ -433,7 +528,9 @@ async def test_stale_conflicting_approval_is_rejected_without_dispatch(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_approved_execute_dispatches_once_through_the_managed_boundary(tmp_path: Path) -> None:
+async def test_approved_execute_dispatches_once_through_the_managed_boundary(
+    tmp_path: Path,
+) -> None:
     script = tmp_path / "approved_command.py"
     script.write_text(
         "from pathlib import Path\nPath('command-result.txt').write_text('once', encoding='utf-8')\n",
@@ -454,19 +551,27 @@ async def test_approved_execute_dispatches_once_through_the_managed_boundary(tmp
 
     assert (tmp_path / "command-result.txt").read_text(encoding="utf-8") == "once"
     assert repository.get_invocation(invocation.invocation_id)["status"] == "success"
-    assert sum(
-        item["event_type"] == "invocation.dispatched"
-        for item in repository.list_journal("session-1")
-    ) == 1
+    assert (
+        sum(
+            item["event_type"] == "invocation.dispatched"
+            for item in repository.list_journal("session-1")
+        )
+        == 1
+    )
     frames = [
         decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1)),
         decode_frame(registry.require("runtime-1").connection.pop_outbound(0.1)),
     ]
-    assert [frame.type.value for frame in frames] == ["runtime.resolve_approval", "tool.result"]
+    assert [frame.type.value for frame in frames] == [
+        "runtime.resolve_approval",
+        "tool.result",
+    ]
 
 
 @pytest.mark.asyncio
-async def test_worker_loss_after_command_approval_never_replays_the_command(tmp_path: Path) -> None:
+async def test_worker_loss_after_command_approval_never_replays_the_command(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider, invocation, part_id = await _suspend_execute(
         tmp_path,
         "echo must-not-run",
@@ -490,7 +595,9 @@ async def test_worker_loss_after_command_approval_never_replays_the_command(tmp_
 
 
 @pytest.mark.asyncio
-async def test_node_restart_restores_original_tool_call_before_result(tmp_path: Path) -> None:
+async def test_node_restart_restores_original_tool_call_before_result(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider, invocation, part_id = await _suspend_write(tmp_path)
     assert registry.disconnect("runtime-1", "connection-1") is True
     await provider.handle_worker_disconnect("runtime-1")
@@ -501,14 +608,15 @@ async def test_node_restart_restores_original_tool_call_before_result(tmp_path: 
 
     frames = [
         decode_frame(registry.require("runtime-2").connection.pop_outbound(0.1))
-        for _ in range(3)
+        for _ in range(4)
     ]
     assert [frame.type.value for frame in frames] == [
+        "model.grant",
         "runtime.restore",
         "runtime.resolve_approval",
         "tool.result",
     ]
-    restore = frames[0].payload.restore_state
+    restore = frames[1].payload.restore_state
     assert restore is not None
     assert restore.pending_invocation.invocation_id == invocation.invocation_id
     assert restore.messages[-1]["role"] == "assistant"
@@ -516,7 +624,9 @@ async def test_node_restart_restores_original_tool_call_before_result(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_restart_after_committed_approval_never_replays_unknown_mutation(tmp_path: Path) -> None:
+async def test_restart_after_committed_approval_never_replays_unknown_mutation(
+    tmp_path: Path,
+) -> None:
     repository, registry, provider, invocation, part_id = await _suspend_write(tmp_path)
     provider.prepare_approval(part_id, approved=True)
     restarted = PiRuntimeProvider(registry=registry, repository=repository)
