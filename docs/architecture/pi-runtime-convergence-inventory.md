@@ -1,5 +1,16 @@
 # Pi Runtime Convergence Inventory — Phase A Freeze
 
+> **Phase F implementation (2026-08-27, appended):** the Phase E baseline
+> `b90e7dc` now has a reviewed, separately committed Phase F implementation
+> on `codex/pi-runtime-convergence-phase-f` (not merged by this task).
+> Python selects bounded user/Workspace memory read-only, freezes it atomically
+> per admitted turn, and supplies it to Pi as request-only low-trust user data.
+> Recovery uses the frozen image, not a fresh search. See
+> `pi-memory-context.md` and `../acceptance/pi-memory-phase-f-2026-08-27.md`
+> for exact evidence and the independently reproduced baseline test failures.
+> Older "Phase E–I have not started" notes below are historical snapshots.
+> Phase D's grep blocker and Task 16D's waived/not-pass status are unchanged.
+
 > **Phase B outcome (2026-08-22, appended):** every residual recorded below
 > has been deleted or repaired on branch `codex/pi-runtime-convergence-phase-b`
 > (baseline `4190783`): B0 completed the worker frame directions

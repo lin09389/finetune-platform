@@ -42,3 +42,13 @@ Restore memory by session/turn with user/workspace/digest verification on reconn
 ## F4 — Review, regression and acceptance
 
 Review the complete diff against the above boundary matrix, add adversarial regressions for each discovered defect, and rerun focused + adjacent Python suites, full desktop, architecture standard/audit, client typecheck/build as integration evidence, Ruff/Black for changed Python, and diff-check. Record exact red/green counts, skips and limitations in `docs/acceptance/pi-memory-phase-f-2026-08-27.md`; publish small append-only commits. No merge/push, dependencies/lockfiles, Phase D grep workaround, Task16D status rewrite or Phase G work.
+
+## Completion audit — 2026-08-27
+
+F0–F4 are implemented and locally verified. Phase F tests: Python 23 passed,
+Node 7 passed. Desktop: 162 passed / 1 historical skip. Broad Python: 436
+passed / 22 independently reproduced baseline failures / 1 Windows skip.
+Architecture dual-mode, Pi build, client typecheck/build and changed-code
+checks pass within the limitations recorded in the acceptance report.
+This is scoped completion, not an all-green repository or a remote CI claim.
+No merge, push, automatic memory write, or later-phase work was performed.
