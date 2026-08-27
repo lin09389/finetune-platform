@@ -665,6 +665,15 @@ class MemoryService:
 _memory_service: MemoryService | None = None
 
 
+def get_memory_read_store() -> MemoryFileStore:
+    """Use the configured store without initializing/writing default memory."""
+    return (
+        _memory_service.store
+        if _memory_service is not None
+        else MemoryFileStore(DEFAULT_MEMORY_ROOT)
+    )
+
+
 def get_memory_service() -> MemoryService:
     global _memory_service
     if _memory_service is None:
