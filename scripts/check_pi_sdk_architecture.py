@@ -69,8 +69,9 @@ NATIVE_TOOL_DEFINITIONS_MODULE = "electron/pi-runtime/native-tool-definitions.ts
 NATIVE_TOOL_NAMES_MODULE = "electron/pi-runtime/native-tool-names.ts"
 # The only production module allowed to reference native tool factories —
 # and only the six delegable ones. createGrepToolDefinition can never
-# delegate its search through GrepOperations (BLOCKED BY PINNED SDK
-# OPERATIONS SEAM), so wiring it anywhere is a finding.
+# delegate its search through GrepOperations (SDK operations seam is incomplete),
+# so wiring it anywhere is a finding. Grep is intentionally Python Gateway
+# (see grep-python-gateway-architecture-decision.md).
 ALLOWED_NATIVE_TOOL_FACTORIES = frozenset(
     {
         "createReadToolDefinition",

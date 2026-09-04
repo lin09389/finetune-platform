@@ -31,8 +31,8 @@ Frozen policy (this file is the cross-language golden for the mapping):
    data contract (owned in production by
    ``electron/pi-runtime/native-tool-definitions.ts``). It is NOT a
    legacy-state compatibility alias and must not be edited via metadata.
-3. ``grep`` is BLOCKED BY PINNED SDK OPERATIONS SEAM and keeps its
-   Python-Gateway-backed projection name ``workspace.grep``.
+3. ``grep`` is intentionally Python Gateway (SDK operations seam incomplete)
+   and keeps its Python-Gateway-backed projection name ``workspace.grep``.
 4. Platform-only tools (``workspace.read_result``, ``workspace.run_tests``,
    ``workflow.update_plan``, ``workspace.git.*``, ``git.status/diff/log``)
    are never native-mapped.
@@ -79,7 +79,7 @@ PLATFORM_ONLY_TOOLS = frozenset(
         "workspace.read_result",
         "workspace.run_tests",
         "workflow.update_plan",
-        "workspace.grep",
+        "workspace.grep",  # Intentionally Python Gateway (not native)
     }
 )
 

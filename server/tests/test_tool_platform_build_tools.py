@@ -142,17 +142,17 @@ async def test_filesystem_handlers_read_list_glob_grep(tmp_path: Path):
     assert "pkg/util.py" in glob_out.matches
 
     grep_files = await handlers["workspace.grep"](
-        GrepInput(pattern="hello", path="/workspace/", output_mode="files_with_matches")
+        GrepInput(pattern="hello", path="/workspace/", output_mode="files_with_matches", limit=100)
     )
     assert "app.py" in grep_files.matches
 
     grep_count = await handlers["workspace.grep"](
-        GrepInput(pattern="hello", path="/workspace/", output_mode="count")
+        GrepInput(pattern="hello", path="/workspace/", output_mode="count", limit=100)
     )
     assert grep_count.count == 2
 
     grep_content = await handlers["workspace.grep"](
-        GrepInput(pattern="hello", path="/workspace/", output_mode="content")
+        GrepInput(pattern="hello", path="/workspace/", output_mode="content", limit=100)
     )
     assert any("app.py:" in line for line in grep_content.matches)
 

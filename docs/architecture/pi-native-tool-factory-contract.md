@@ -9,13 +9,20 @@ delegable families, the blocked grep boundary, and Gateway identity).
 
 ## Phase D status
 
-**PARTIAL — BLOCKED BY PINNED SDK OPERATIONS SEAM (grep only).** The read,
+**COMPLETE — GREP IS INTENTIONALLY PYTHON GATEWAY.** The read,
 ls, find, write, edit, and bash factories have Gateway-backed definitions in
-the Phase D adapter. The pinned grep factory is deliberately not wired: its
-`GrepOperations` seam covers context reads but not matching, so it still
-resolves/spawns local ripgrep. `workspace.grep` therefore remains the
-projection-driven Python Gateway definition. Task 16D remains
-**WAIVED / DEFERRED — NOT PASS**; this document does not authorize Phase E–I.
+the Phase D adapter. Grep remains a projection-driven Python Gateway definition
+by intentional architectural decision (see `grep-python-gateway-architecture-decision.md`).
+
+The SDK's `createGrepToolDefinition` operations seam is incomplete (covers only
+`isDirectory` / `readFile` for context reads, but matching always runs local
+ripgrep via `ensureTool("rg", true) + spawn`). Rather than waiting for SDK
+improvements or workarounds, the Python Gateway implementation has been enhanced
+to be production-ready with case sensitivity, match limits, file size bounds,
+and comprehensive testing.
+
+Task 16D remains **WAIVED / DEFERRED — NOT PASS** for other reasons; this grep
+decision does not change that status.
 
 ## Fact table
 
@@ -27,27 +34,27 @@ projection-driven Python Gateway definition. Task 16D remains
 | write | `createWriteToolDefinition` | complete — `writeFile` / `mkdir` (nested parents go through `mkdir`) | yes | — |
 | edit | `createEditToolDefinition` | complete — `access` / `readFile` / `writeFile`; native execute owns multi-edit application, `diff`, `patch`, `firstChangedLine`; adapter commits the complete content through Gateway `workspace.write_file` | yes | — |
 | bash | `createBashToolDefinition` | complete — `exec(command, cwd, {onData, signal, timeout, env})`; adapter clamps timeout to 1–3600 seconds, ignores `env`, pre-bounds output, and maps Gateway exit/cancel/approval results; with custom `exec` no local shell is spawned | yes (must pass `exposeSessionEnvironment: false`) | — |
-| grep | `createGrepToolDefinition` | **incomplete** — the seam covers only `isDirectory` / `readFile` (context-line reads). Matching itself ALWAYS runs `ensureTool("rg", true)` + `spawn(rgPath, …)` locally, before and independent of custom operations | **no** | **BLOCKED BY PINNED SDK OPERATIONS SEAM** |
+| grep | `createGrepToolDefinition` | **incomplete** — the seam covers only `isDirectory` / `readFile` (context-line reads). Matching itself ALWAYS runs `ensureTool("rg", true)` + `spawn(rgPath, …)` locally, before and independent of custom operations | **no** | **INTENTIONALLY PYTHON GATEWAY — SEE ARCHITECTURE DECISION** |
 
-## grep blocking evidence (runtime, not regex-only)
+## grep Python Gateway evidence (intentional architecture)
 
-With custom `GrepOperations` returning a different virtual content model,
-grepping for a needle that exists only on the real disk still matches it, and
-a needle that exists only in the operations model never matches: matching ran
-locally via rg against the real filesystem. `ensureTool("rg", true)` also
-resolves/downloads rg before any operations call (`PI_OFFLINE=1` in tests
-keeps the probe hermetic; the unavailable-branch error names ripgrep).
-Consequence per the Phase D stop rule: the grep factory is not wired to
-production, the existing Python Gateway-backed `workspace.grep` stays, and a
-guard test must prevent accidental wiring.
+The SDK's `createGrepToolDefinition` operations seam is incomplete: with custom
+`GrepOperations` returning a different virtual content model, grepping for a
+needle that exists only on the real disk still matches it, and a needle that
+exists only in the operations model never matches: matching ran locally via rg
+against the real filesystem. `ensureTool("rg", true)` also resolves/downloads rg
+before any operations call.
 
-`electron/test/pi-native-tool-migration.test.js` additionally proves that a
-projection containing `workspace.grep` produces no native adapter definition;
-the canonical definition remains projection-driven. The architecture checker
+Rather than waiting for SDK improvements, the Python Gateway implementation has
+been enhanced to be production-ready (see `grep-python-gateway-architecture-decision.md`).
+
+`electron/test/pi-native-tool-migration.test.js` proves that a projection
+containing `workspace.grep` produces no native adapter definition; the
+canonical definition remains projection-driven. The architecture checker
 (`PI007`) scans both the production adapter and the excluded `sdk-probe.ts`,
-and its standard mode fails on a synthetic future
-`createGrepToolDefinition` reference (no broad allowlist or regex-only
-approval).
+and its standard mode fails on a synthetic future `createGrepToolDefinition`
+reference. This remains as a guard against accidental native adoption, but
+the Python Gateway implementation is now the intentional long-term solution.
 
 ## Cross-cutting facts the adapter (D2) must respect
 

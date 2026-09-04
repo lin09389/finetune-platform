@@ -18,8 +18,9 @@ export type NativeToolFamily = "read" | "ls" | "find" | "write" | "edit" | "bash
 /**
  * Explicit, immutable, versioned native→Gateway mapping. This is a data
  * contract for NEW sessions — never a legacy-state alias. `grep` is absent:
- * its pinned-SDK operations seam cannot delegate the search (BLOCKED BY
- * PINNED SDK OPERATIONS SEAM).
+ * its pinned-SDK operations seam cannot delegate the search (SDK operations
+ * seam is incomplete). Grep is intentionally Python Gateway (see
+ * grep-python-gateway-architecture-decision.md).
  */
 export const NATIVE_TOOL_GATEWAY_NAMES: Readonly<Record<NativeToolFamily, string>> = Object.freeze({
   read: "workspace.read_file",

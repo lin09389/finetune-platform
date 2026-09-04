@@ -79,10 +79,13 @@ class GlobOutput(_StrictModel):
 
 
 class GrepInput(_StrictModel):
-    pattern: str
+    pattern: str = Field(min_length=1, max_length=1000)
     path: str = "/workspace/"
     glob: str | None = None
     output_mode: Literal["files_with_matches", "content", "count"] = "files_with_matches"
+    ignore_case: bool = False
+    limit: int = Field(default=100, ge=1, le=10000)
+    max_file_size_mb: float = Field(default=10.0, ge=0.1, le=100.0)
 
 
 class GrepOutput(_StrictModel):
@@ -248,36 +251,67 @@ def make_filesystem_handlers(project_root: str | Path) -> dict[str, Any]:
         return GlobOutput(matches=matches)
 
     async def grep(request: GrepInput) -> GrepOutput:
+        """Enhanced grep with case sensitivity, limits, and file size bounds."""
         base = resolve_workspace_path(request.path, root)
         if not base.exists():
             return GrepOutput(matches=(), count=0)
+        
         try:
-            regex = re.compile(request.pattern)
+            flags = re.IGNORECASE if request.ignore_case else 0
+            regex = re.compile(request.pattern, flags)
         except re.error as exc:
-            raise ValueError(f"invalid regex: {exc}") from exc
+            raise ValueError(f"invalid regex pattern: {request.pattern!r}: {exc}") from exc
+        
+        max_file_bytes = int(request.max_file_size_mb * 1024 * 1024)
         files = [p for p in base.rglob(request.glob or "*") if p.is_file()]
+        
         file_matches: list[str] = []
         content_lines: list[str] = []
         total = 0
+        match_limit = request.limit
+        
         for path in sorted(files):
+            # Early termination conditions based on output mode
+            if request.output_mode == "files_with_matches" and len(file_matches) >= match_limit:
+                break
+            if request.output_mode == "content" and len(content_lines) >= match_limit:
+                break
+            # For count mode, we process all files but limit total matches in output
+                
             rel = str(path.relative_to(root)).replace("\\", "/")
+            
+            # Skip files that are too large
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                if path.stat().st_size > max_file_bytes:
+                    continue
             except OSError:
                 continue
+            
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, UnicodeDecodeError):
+                continue
+            
             hit_lines = [line for line in text.splitlines() if regex.search(line)]
             if not hit_lines:
                 continue
+            
             total += len(hit_lines)
+            
             if request.output_mode == "files_with_matches":
                 file_matches.append(rel)
             elif request.output_mode == "content":
-                for line in hit_lines:
+                # Respect line limit for content mode
+                remaining_limit = match_limit - len(content_lines)
+                for line in hit_lines[:remaining_limit]:
                     content_lines.append(f"{rel}:{line}")
+                    if len(content_lines) >= match_limit:
+                        break
             elif request.output_mode == "count":
                 file_matches.append(rel)
+        
         if request.output_mode == "content":
-            return GrepOutput(matches=tuple(content_lines), count=total)
+            return GrepOutput(matches=tuple(content_lines), count=min(total, match_limit))
         return GrepOutput(matches=tuple(file_matches), count=total)
 
     return {
