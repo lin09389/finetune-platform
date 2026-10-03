@@ -85,7 +85,7 @@ _rate_limiter = get_rate_limiter()
 # 认证端点专用限流（防暴力破解）：键含 client_ip 与端点路径的独立滑动窗口实例。
 # 该检查只受 settings.auth_rate_limit_enabled 控制，绝不读取 ENABLE_RATE_LIMIT——
 # 全局限流关闭时认证端点仍受保护。
-_AUTH_RATE_LIMIT_PATHS = frozenset({"/auth/login", "/auth/register"})
+_AUTH_RATE_LIMIT_PATHS = frozenset({"/auth/login", "/auth/register", "/auth/refresh"})
 
 
 def build_auth_rate_limiter() -> RateLimiter:
@@ -97,6 +97,9 @@ def build_auth_rate_limiter() -> RateLimiter:
     )
     limiter.api_limits["/auth/register"] = RateLimitConfig(
         requests=settings.auth_register_rate_limit, window=window
+    )
+    limiter.api_limits["/auth/refresh"] = RateLimitConfig(
+        requests=settings.auth_login_rate_limit, window=window
     )
     return limiter
 
@@ -223,7 +226,10 @@ def _allows_local_agent_auth_fallback(path: str) -> bool:
 
     if not allow_local_agent_auth(settings):
         return False
-    return path.startswith(_LOCAL_AGENT_AUTH_FALLBACK_PREFIXES)
+    return any(
+        path == prefix or path.startswith(prefix + "/")
+        for prefix in _LOCAL_AGENT_AUTH_FALLBACK_PREFIXES
+    )
 
 
 def _authentication_error_response(request: Request, message: str) -> JSONResponse:

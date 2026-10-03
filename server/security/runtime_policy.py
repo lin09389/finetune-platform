@@ -15,6 +15,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_INFERENCE_INTERNAL_API_KEY = "finetune-local-inference-dev-key"
 MIN_PRODUCTION_SECRET_BYTES = 32
+# 公开示例占位密钥：长度可达标但必须拒绝上生产
+BLOCKED_EXAMPLE_JWT_SECRETS = frozenset(
+    {
+        "dev-only-local-secret-change-me-now",
+        "change-me-now",
+        "your-super-secret-key-change-me",
+        "changeme",
+    }
+)
 
 # Agent middleware + synthetic desktop user only when explicitly opted in.
 ALLOW_LOCAL_AGENT_AUTH_ENV = "ALLOW_LOCAL_AGENT_AUTH"
@@ -83,14 +92,22 @@ def require_configured_jwt_secret(
             f"environment={env!r} enable_auth={enable_auth}. "
             "Copy server/.env.example and set a stable local secret for development/tests."
         )
-    if (
-        is_production_environment(cfg)
-        and len(value.encode("utf-8")) < MIN_PRODUCTION_SECRET_BYTES
-    ):
-        raise RuntimeError(
-            f"{source}: JWT secret must be at least "
-            f"{MIN_PRODUCTION_SECRET_BYTES} bytes in production/staging"
-        )
+    if is_production_environment(cfg):
+        lowered = value.lower()
+        if (
+            lowered in BLOCKED_EXAMPLE_JWT_SECRETS
+            or "change-me" in lowered
+            or "dev-only-local-secret" in lowered
+        ):
+            raise RuntimeError(
+                f"{source}: JWT secret uses a public example/placeholder value; "
+                "generate a strong random secret for production/staging"
+            )
+        if len(value.encode("utf-8")) < MIN_PRODUCTION_SECRET_BYTES:
+            raise RuntimeError(
+                f"{source}: JWT secret must be at least "
+                f"{MIN_PRODUCTION_SECRET_BYTES} bytes in production/staging"
+            )
     return value
 
 
